@@ -132,7 +132,7 @@ The analysis also reports unweighted medians of 2D `dy`, 2D response, and tile p
 
 ## Required expected direction
 
-Every library comparison requires an expected image-motion direction. The caller supplies the known reference position using this mapping:
+Every library comparison requires an expected image-motion direction. `deskeye compare` requires `--reference-position` to select the direction using this mapping:
 
 | Reference state | Expected background image motion | Expected `dy` sign |
 |---|---|---:|

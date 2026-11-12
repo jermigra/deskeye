@@ -8,5 +8,6 @@ repository = "https://github.com/jermigra/deskeye"
 readme = "README.md"
 
 [dependencies]
+clap = { version = "4", features = ["derive"] }
 opencv = { version = "0.94", default-features = false, features = ["imgcodecs", "imgproc"] }
 rayon = "1"

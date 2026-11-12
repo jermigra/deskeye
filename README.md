@@ -51,15 +51,32 @@ for `x86_64-linux` and `aarch64-linux`.
 Optional automatic shell activation uses `.envrc` with direnv and nix-direnv;
 review it before running `direnv allow`.
 
-## License
+## Compare two frames
 
-DeskEye is licensed under the [MIT License](LICENSE).
+Provide two same-sized image files and the known position of the reference frame:
+
+```sh
+cargo run --locked --bin deskeye -- compare \
+  --reference path/to/sitting-frame.jpg \
+  --comparison path/to/other-frame.jpg \
+  --reference-position sitting
+```
+
+Use `standing` when the reference frame was captured with the desk standing.
+The command prints the estimate and per-tile diagnostics. See
+[Vertical Translation Detection](translation-detection.md) for how to interpret
+the measurements and confidence. Run `cargo run --locked --bin deskeye -- compare --help`
+for command options.
 
 ## Tests
 
-Run the synthetic library tests in the development shell; no camera or external
+Run the library and CLI tests in the development shell; no camera or external
 image collection is required:
 
 ```sh
 cargo test --locked
 ```
+
+## License
+
+DeskEye is licensed under the [MIT License](LICENSE).
