@@ -9,6 +9,7 @@ readme = "README.md"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
 csv = "1"
-opencv = { version = "0.94", default-features = false, features = ["imgcodecs", "imgproc"] }
+opencv = { version = "0.94", default-features = false, features = ["imgcodecs", "imgproc", "videoio"] }
 rayon = "1"

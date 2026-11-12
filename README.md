@@ -2,9 +2,9 @@
 
 DeskEye is an experimental Ubuntu application intended to help break up long
 periods of sitting at a sit/stand desk. It uses a camera mounted on the desk to
-estimate desk position. Detection, calibration, and evaluation tools are being
-introduced incrementally. Scheduled sampling and desktop notifications are
-planned, not yet implemented.
+estimate desk position. **The current project implements image comparison,
+position calibration, and evaluation tools; scheduled sampling and desktop
+notifications are planned, not yet implemented.**
 
 Runtime camera frames must be processed locally and kept in memory, not saved.
 DeskEye tracks desk position, not whether a person is present.
@@ -15,6 +15,10 @@ The detection library compares two same-sized frames using a known reference
 position. For the method, sign conventions, confidence interpretation,
 limitations, and evaluation details, see
 [Vertical Translation Detection](translation-detection.md).
+
+The live command asks for the current desk position, captures 10 frames during a
+two-second window, and estimates subsequent samples relative to that calibration.
+Captured runtime frames are held in memory and are not saved by the application.
 
 ## Product goals and roadmap
 
@@ -57,8 +61,8 @@ Provide two same-sized image files and the known position of the reference frame
 
 ```sh
 cargo run --locked --bin deskeye -- compare \
-  --reference path/to/sitting-frame.jpg \
-  --comparison path/to/other-frame.jpg \
+  --reference tests/fixtures/public/sitting_bg_only.jpg \
+  --comparison tests/fixtures/public/standing_bg_only.jpg \
   --reference-position sitting
 ```
 
@@ -68,14 +72,18 @@ The command prints the estimate and per-tile diagnostics. See
 the measurements and confidence. Run `cargo run --locked --bin deskeye -- compare --help`
 for command options.
 
-## Tests
-
-Run the library, CLI, and report tests in the development shell; no camera or
-external image collection is required:
+## Calibrate with live camera frames
 
 ```sh
-cargo test --locked
+cargo run --locked --bin deskeye -- live --device 0
 ```
+
+Use another device index if the camera is not device `0`. Live capture uses
+Linux V4L2. The camera's default negotiated resolution is used, which may be
+lower than its maximum. Press any key to capture another sample and estimate
+position relative to calibration; press `q`, Escape, or Ctrl+C to quit. See
+[Vertical Translation Detection](translation-detection.md) for how to interpret
+estimates and confidence.
 
 ## Evaluate labeled images
 
@@ -101,6 +109,21 @@ and evaluation limitations, see
 `tests/fixtures/local/` is ignored by Git and is not included in the repository;
 create it with your own labeled images or supply another directory. Only commit
 images after reviewing their contents, metadata, and licensing.
+
+## Tests
+
+Run checks from the repository root in the development shell:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+The tests use synthetic images and the two included public fixtures; no camera
+or private image collection is required. See [Image fixtures](tests/fixtures/README.md)
+for the public/local data layout. Actual camera capture requires a manual test
+on an Ubuntu host with an available camera.
 
 ## License
 

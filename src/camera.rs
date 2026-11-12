@@ -1,0 +1,120 @@
+use std::{
+    error::Error,
+    io,
+    time::{Duration, Instant},
+};
+
+use opencv::{
+    core::Mat,
+    prelude::{MatTraitConst, VideoCaptureTrait, VideoCaptureTraitConst},
+    videoio,
+};
+
+const CAPTURE_DURATION: Duration = Duration::from_secs(2);
+const SAMPLE_COUNT: usize = 10;
+
+pub struct CaptureBatch {
+    pub frames: Vec<Mat>,
+    pub elapsed: Duration,
+}
+
+pub fn capture_batch(device_index: i32) -> Result<CaptureBatch, Box<dyn Error>> {
+    if device_index < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "camera device index must be zero or greater",
+        )
+        .into());
+    }
+
+    // Ubuntu camera device indices map to V4L2. Selecting it directly avoids
+    // CAP_ANY probing GStreamer and logging a warning before falling back.
+    let mut camera = videoio::VideoCapture::new(device_index, videoio::CAP_V4L2)?;
+    if !camera.is_opened()? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "could not open camera device {device_index}; it may be in use by another application. Close other camera apps and retry, or check the device index and permissions"
+            ),
+        )
+        .into());
+    }
+
+    let sample_interval = CAPTURE_DURATION / SAMPLE_COUNT as u32;
+    let mut frames = Vec::with_capacity(SAMPLE_COUNT);
+    let first_frame = read_frame(&mut camera, device_index)?;
+    let dimensions = frame_dimensions(&first_frame, device_index)?;
+    frames.push(first_frame.try_clone()?);
+
+    // Start timing once the camera has returned its first valid frame. This
+    // gives a 5 FPS camera enough time to provide ten samples across the window.
+    let started = Instant::now();
+    let mut next_sample_at = sample_interval;
+
+    while started.elapsed() < CAPTURE_DURATION {
+        let frame = read_frame(&mut camera, device_index)?;
+
+        let elapsed = started.elapsed();
+        if elapsed >= CAPTURE_DURATION {
+            break;
+        }
+
+        if elapsed >= next_sample_at && frames.len() < SAMPLE_COUNT {
+            if frame_dimensions(&frame, device_index)? != dimensions {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("camera device {device_index} changed frame dimensions during capture"),
+                )
+                .into());
+            }
+
+            frames.push(frame.try_clone()?);
+            next_sample_at += sample_interval;
+        }
+    }
+
+    if frames.len() != SAMPLE_COUNT {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "camera device {device_index} supplied only {} of {SAMPLE_COUNT} frames in two seconds",
+                frames.len()
+            ),
+        )
+        .into());
+    }
+
+    camera.release()?;
+
+    Ok(CaptureBatch {
+        frames,
+        elapsed: started.elapsed(),
+    })
+}
+
+fn read_frame(
+    camera: &mut videoio::VideoCapture,
+    device_index: i32,
+) -> Result<Mat, Box<dyn Error>> {
+    let mut frame = Mat::default();
+    if !camera.read(&mut frame)? || frame.empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("camera device {device_index} did not return a frame"),
+        )
+        .into());
+    }
+    Ok(frame)
+}
+
+fn frame_dimensions(frame: &Mat, device_index: i32) -> Result<(i32, i32), Box<dyn Error>> {
+    let size = frame.size()?;
+    if size.width <= 0 || size.height <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("camera device {device_index} returned a frame with invalid dimensions"),
+        )
+        .into());
+    }
+    Ok((size.width, size.height))
+}

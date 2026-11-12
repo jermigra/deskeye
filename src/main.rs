@@ -3,6 +3,9 @@ use std::{error::Error, path::PathBuf};
 use clap::{Parser, Subcommand, ValueEnum};
 use deskeye::translation;
 
+mod camera;
+mod session;
+
 #[derive(Debug, Parser)]
 #[command(name = "deskeye", about = "Analyze desk-camera frame movement")]
 struct Cli {
@@ -41,6 +44,12 @@ enum Command {
         #[arg(long, value_enum, value_name = "POSITION")]
         reference_position: ReferencePosition,
     },
+    /// Calibrate the current desk position and capture reference frames.
+    Live {
+        /// Camera device index (usually 0 for the default camera).
+        #[arg(long, default_value_t = 0, value_name = "INDEX")]
+        device: i32,
+    },
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -54,6 +63,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &comparison,
             reference_position.expected_vertical_direction(),
         ),
+        Command::Live { device } => session::run_interactive(device),
     }
 }
 
@@ -96,8 +106,20 @@ mod tests {
             .unwrap();
             let Command::Compare {
                 reference_position, ..
-            } = cli.command;
+            } = cli.command
+            else {
+                panic!("expected compare command");
+            };
             assert_eq!(reference_position.expected_vertical_direction(), expected);
         }
+    }
+
+    #[test]
+    fn live_defaults_to_camera_zero_and_accepts_a_device_index() {
+        let default_cli = Cli::try_parse_from(["deskeye", "live"]).unwrap();
+        assert!(matches!(default_cli.command, Command::Live { device: 0 }));
+
+        let selected_cli = Cli::try_parse_from(["deskeye", "live", "--device", "2"]).unwrap();
+        assert!(matches!(selected_cli.command, Command::Live { device: 2 }));
     }
 }
