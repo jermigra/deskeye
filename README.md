@@ -1,0 +1,49 @@
+# DeskEye
+
+DeskEye is an experimental Ubuntu application intended to help break up long
+periods of sitting at a sit/stand desk. It uses a camera mounted on the desk to
+estimate desk position. Detection, calibration, and evaluation tools are being
+introduced incrementally. Scheduled sampling and desktop notifications are
+planned, not yet implemented.
+
+Runtime camera frames must be processed locally and kept in memory, not saved.
+DeskEye tracks desk position, not whether a person is present.
+
+## Product goals and roadmap
+
+### Problem and intended users
+
+The initial goal is to help the creator break up long stretches of sitting while
+working at a sit/stand desk on Ubuntu. Future users and supported environments
+have not yet been defined.
+
+### Planned experience
+
+1. Sample the camera approximately once every two minutes and estimate desk
+   position.
+2. Count time in the sitting position even when the user is away from the desk.
+3. After 45 minutes sitting, send an Ubuntu notification, repeating every five
+   minutes while the desk remains in that position.
+4. Stop reminders when standing is detected; a later sitting period starts a
+   new timer.
+
+Detection and reminders may lag position changes by about one sampling interval.
+
+## Development setup
+
+The development shell provides Rust, OpenCV, and native build dependencies. With
+Nix installed, enter it from the repository root:
+
+```sh
+nix develop
+```
+
+The project targets Ubuntu Linux. The Nix development shell is currently defined
+for `x86_64-linux` and `aarch64-linux`.
+
+Optional automatic shell activation uses `.envrc` with direnv and nix-direnv;
+review it before running `direnv allow`.
+
+## License
+
+DeskEye is licensed under the [MIT License](LICENSE).
