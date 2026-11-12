@@ -1,5 +1,9 @@
 # DeskEye
 
+<p align="center">
+  <img src="assets/logo.svg" alt="Standing Desk Monitor" width="250">
+</p>
+
 DeskEye is an experimental Ubuntu application intended to help break up long
 periods of sitting at a sit/stand desk. It uses a camera mounted on the desk to
 estimate desk position. **The current project implements image comparison,
