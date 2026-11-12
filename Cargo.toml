@@ -13,3 +13,5 @@ crossterm = "0.28"
 csv = "1"
 opencv = { version = "0.94", default-features = false, features = ["imgcodecs", "imgproc", "videoio"] }
 rayon = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

@@ -7,7 +7,11 @@ use std::{
 };
 
 use clap::Parser;
-use deskeye::translation::{self, FrameAnalysis, TileMeasurement};
+use deskeye::translation_detection::{
+    analysis,
+    frame::PreparedFrame,
+    types::{self, ExpectedVerticalDirection, FrameAnalysis, TileMeasurement},
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,10 +59,10 @@ impl Position {
         }
     }
 
-    fn expected_vertical_direction(self) -> translation::ExpectedVerticalDirection {
+    fn expected_vertical_direction(self) -> ExpectedVerticalDirection {
         match self {
-            Self::Sitting => translation::ExpectedVerticalDirection::Down,
-            Self::Standing => translation::ExpectedVerticalDirection::Up,
+            Self::Sitting => ExpectedVerticalDirection::Down,
+            Self::Standing => ExpectedVerticalDirection::Up,
         }
     }
 }
@@ -102,7 +106,7 @@ impl Status {
 struct Frame {
     path: PathBuf,
     position: Position,
-    grayscale: opencv::core::Mat,
+    prepared: PreparedFrame,
 }
 
 struct PairIndices {
@@ -152,6 +156,13 @@ struct ImageProblem {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
     let started = Instant::now();
     let result = run();
     eprintln!(
@@ -182,9 +193,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     for pair in pairs {
         let reference = &frames[pair.reference];
         let comparison = &frames[pair.comparison];
-        let analysis = translation::analyze_grayscale_frames(
-            &reference.grayscale,
-            &comparison.grayscale,
+        let analysis = analysis::analyze_frames(
+            &reference.prepared,
+            &comparison.prepared,
             reference.position.expected_vertical_direction(),
         )
         .map_err(|error| {
@@ -278,13 +289,13 @@ fn discover_frames(directory: &Path) -> Result<(Vec<Frame>, usize), Box<dyn Erro
             continue;
         };
 
-        let grayscale = translation::load_grayscale(&path).map_err(|error| {
+        let prepared = PreparedFrame::load(&path).map_err(|error| {
             io::Error::other(format!("failed loading '{}': {error}", path.display()))
         })?;
         frames.push(Frame {
             path,
             position,
-            grayscale,
+            prepared,
         });
     }
 
@@ -377,7 +388,7 @@ fn classify_results(results: &mut [PairResult]) {
 }
 
 fn classify_dy(dy: Option<f64>, expected: Expected, reference_position: Position) -> Status {
-    let threshold = translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX;
+    let threshold = types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX;
     match (dy, expected) {
         (None, _) => Status::Unavailable,
         (Some(dy), _) if !dy.is_finite() => Status::Unavailable,
@@ -401,7 +412,7 @@ fn signed_support_weights(tiles: &[TileMeasurement], reference_position: Positio
             continue;
         };
         if !dy.is_finite()
-            || dy.abs() < translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX
+            || dy.abs() < types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX
             || !tile.weight.is_finite()
             || tile.weight <= 0.0
         {
@@ -681,10 +692,10 @@ fn write_filtered_csv(
             result.retained_tiles.to_string(),
             format_option(result.dy, 3),
             format_option(result.dy.map(f64::abs), 3),
-            format!("{:.1}", translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX),
+            format!("{:.1}", types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX),
             result
                 .dy
-                .map(|dy| (dy.abs() >= translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX).to_string())
+                .map(|dy| (dy.abs() >= types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX).to_string())
                 .unwrap_or_default(),
         ])?;
     }
@@ -725,7 +736,7 @@ fn print_summary(
     );
     println!(
         "Algorithm: direction-aware profile weighted median; {:.1} px shift threshold; confidence is separate.",
-        translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX
+        types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX
     );
     println!(
         "Expected direction: sitting reference favors positive dy; standing reference favors negative dy. Opposite-sign tile votes are zeroed before aggregation."
@@ -756,7 +767,7 @@ fn print_summary(
         .count();
     println!(
         "At |dy| >= {:.1}px: {false_positives} false shifts, {false_negatives} missed transitions, {unavailable} unavailable.",
-        translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX
+        types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX
     );
     println!("Most problematic images (ranked by non-expected pair results):");
     print_problematic_images(results, Position::Sitting);
@@ -942,7 +953,7 @@ mod tests {
 
     #[test]
     fn fixed_threshold_prioritizes_false_shift_detection() {
-        let threshold = translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX;
+        let threshold = types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX;
         let mut results = vec![
             test_result(Expected::NearZero, Some(threshold - 0.1)),
             test_result(Expected::NearZero, Some(threshold)),
@@ -1049,11 +1060,11 @@ mod tests {
     fn reference_position_selects_expected_vertical_direction() {
         assert_eq!(
             Position::Sitting.expected_vertical_direction(),
-            translation::ExpectedVerticalDirection::Down
+            ExpectedVerticalDirection::Down
         );
         assert_eq!(
             Position::Standing.expected_vertical_direction(),
-            translation::ExpectedVerticalDirection::Up
+            ExpectedVerticalDirection::Up
         );
     }
 
@@ -1110,7 +1121,16 @@ mod tests {
         Frame {
             path: PathBuf::new(),
             position,
-            grayscale: opencv::core::Mat::default(),
+            prepared: PreparedFrame::from_mat(
+                &opencv::core::Mat::new_rows_cols_with_default(
+                    2,
+                    2,
+                    opencv::core::CV_8UC1,
+                    opencv::core::Scalar::all(0.0),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
         }
     }
 
@@ -1149,8 +1169,7 @@ mod tests {
             expected_sign_support_weight: 0.0,
             opposite_sign_support_weight: 0.0,
             confidence: 0.5,
-            has_vertical_shift: dy
-                .map(|dy| dy.abs() >= translation::MIN_MEANINGFUL_VERTICAL_SHIFT_PX),
+            has_vertical_shift: dy.map(|dy| dy.abs() >= types::MIN_MEANINGFUL_VERTICAL_SHIFT_PX),
             supporting_tiles: tiles.iter().filter(|tile| tile.supports_result).count(),
             tile_count: tiles.len(),
             support_weight: 0.5,

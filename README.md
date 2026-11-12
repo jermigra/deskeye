@@ -67,7 +67,8 @@ cargo run --locked --bin deskeye -- compare \
 ```
 
 Use `standing` when the reference frame was captured with the desk standing.
-The command prints the estimate and per-tile diagnostics. See
+The command logs the estimate at `info` level and per-tile diagnostics at `debug`
+level (set `RUST_LOG=debug` to include them). See
 [Vertical Translation Detection](translation-detection.md) for how to interpret
 the measurements and confidence. Run `cargo run --locked --bin deskeye -- compare --help`
 for command options.

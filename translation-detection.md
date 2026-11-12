@@ -1,6 +1,6 @@
 # Vertical Translation Detection
 
-This document describes the algorithm currently implemented in `src/translation.rs`. It estimates the vertical motion of **image content** between two same-sized frames from a camera mounted on a sitting/standing desk. Positive `dy` means image content moved down; negative `dy` means it moved up. This is the image-motion sign, not the physical camera/desk-motion sign.
+This document describes the algorithm currently implemented in `src/translation_detection/`. It estimates the vertical motion of **image content** between two same-sized frames from a camera mounted on a sitting/standing desk. Positive `dy` means image content moved down; negative `dy` means it moved up. This is the image-motion sign, not the physical camera/desk-motion sign.
 
 The result contains a direction-aware signed `dy` and a separate confidence score in `[0, 1]`. Each tile's raw signed measurement remains available; measurements opposing the required expected direction vote as zero in the result. Confidence is a relative reliability score, **not a calibrated probability**. It does not change the reported `dy` or the shift/no-shift decision. In the current code, a result is considered a meaningful shift when `abs(dy) >= 3 px`.
 
@@ -8,7 +8,7 @@ False shift reports are considered more costly than missed shifts for evaluation
 
 ## Current workflow
 
-`compare_frames` loads both images as grayscale and calls `analyze_grayscale_frames` with a required expected direction. The analysis:
+`compare_frames` prepares both input images privately and calls `analyze_frames` with a required expected direction. Callers that reuse images can prepare them once as opaque `PreparedFrame` values. The analysis:
 
 1. Requires matching image dimensions and rejects images too small to create tiles at least 2 pixels wide and high.
 2. Divides each frame into overlapping rectangular tiles. The nominal tile layout is 4 columns by 2 rows, with a stride of half a tile. For a 512×480 frame this yields 7 columns by 3 rows (21 windows); the final start position is adjusted so the last tile reaches the image edge.
@@ -17,7 +17,7 @@ False shift reports are considered more costly than missed shifts for evaluation
    - Up to four vertical-profile estimates. Each tile is split into horizontal strips; each strip is converted to a row-mean profile, normalized, and correlated across vertical shifts. Strip estimates are combined into a tile profile estimate.
 4. Keeps each tile's raw signed profile estimate for diagnostics, then converts an estimate opposing the expected direction to a zero-valued vote. These effective votes feed the final weighted median. The 2D `dx` affects tile weight; 2D `dy` and 2D response are diagnostic only.
 5. Computes a separate confidence score from weighted support, spatial coverage, overlap discounting, and a small magnitude-spread penalty.
-6. Prints per-tile and per-strip measurements, weight components, support status, the profile-based result, confidence, and 2D diagnostic summaries.
+6. Reports the profile-based result and confidence through tracing; debug and trace levels include tile and strip measurements.
 
 There is no clustering stage, hard 2D-response cutoff, minimum number of supporting tiles, or tight magnitude-agreement requirement in the current implementation.
 
@@ -145,7 +145,7 @@ The pair and tile CSVs report the aggregate based on effective votes and retain 
 
 ## Current implementation constants
 
-| Setting in `src/translation.rs` | Current value/behavior |
+| Setting in `src/translation_detection/` | Current value/behavior |
 |---|---:|
 | `BASE_TILE_COLUMNS`, `BASE_TILE_ROWS` | `4`, `2` |
 | `TILE_STRIDE_DIVISOR` | `2` (half-tile stride) |
@@ -167,7 +167,7 @@ The pair and tile CSVs report the aggregate based on effective votes and retain 
 | Profile flatness test | Standard deviation must be finite and greater than `f64::EPSILON` |
 | 2D phase-correlation window | Hanning window |
 
-The old settings for 2D-response rejection, hard profile-response rejection, tight `dy` clustering, spatially separated tile minimums, and minimum cluster support are not part of the current `src/translation.rs` algorithm.
+The old settings for 2D-response rejection, hard profile-response rejection, tight `dy` clustering, spatially separated tile minimums, and minimum cluster support are not part of the current algorithm.
 
 ## Historical data and evaluation
 

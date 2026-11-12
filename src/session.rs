@@ -8,15 +8,12 @@ use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     terminal::{disable_raw_mode, enable_raw_mode},
 };
-use opencv::{
-    core::{AlgorithmHint, Mat},
-    imgproc,
-    prelude::MatTraitConst,
-};
+use opencv::{core::Mat, prelude::MatTraitConst};
 
-use crate::{
-    camera,
-    translation::{self, ExpectedVerticalDirection},
+use crate::camera;
+
+use deskeye::translation_detection::{
+    analysis, frame::PreparedFrame, types::ExpectedVerticalDirection,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +40,7 @@ impl DeskPosition {
 
 struct Calibration {
     position: DeskPosition,
-    reference_frames: Vec<Mat>,
+    reference_frames: Vec<PreparedFrame>,
     capture_elapsed: Duration,
     width: i32,
     height: i32,
@@ -113,7 +110,7 @@ fn capture_calibration(device_index: i32) -> Result<Calibration, Box<dyn Error>>
         )
     })?;
     let size = first_frame.size()?;
-    let reference_frames = to_grayscale_frames(&capture.frames)?;
+    let reference_frames = prepare_frames(&capture.frames)?;
 
     Ok(Calibration {
         position,
@@ -159,7 +156,7 @@ fn capture_and_estimate(
     device_index: i32,
 ) -> Result<PositionEstimate, Box<dyn Error>> {
     let capture = camera::capture_batch(device_index)?;
-    let current_frames = to_grayscale_frames(&capture.frames)?;
+    let current_frames = prepare_frames(&capture.frames)?;
     println!(
         "Analyzing {} frame pairs...",
         calibration.reference_frames.len() * current_frames.len()
@@ -167,43 +164,13 @@ fn capture_and_estimate(
     estimate_position(calibration, &current_frames)
 }
 
-fn to_grayscale_frames(frames: &[Mat]) -> Result<Vec<Mat>, Box<dyn Error>> {
-    frames
-        .iter()
-        .map(|frame| {
-            let mut grayscale = Mat::default();
-            match frame.channels() {
-                1 => frame.copy_to(&mut grayscale)?,
-                3 => imgproc::cvt_color(
-                    frame,
-                    &mut grayscale,
-                    imgproc::COLOR_BGR2GRAY,
-                    0,
-                    AlgorithmHint::ALGO_HINT_DEFAULT,
-                )?,
-                4 => imgproc::cvt_color(
-                    frame,
-                    &mut grayscale,
-                    imgproc::COLOR_BGRA2GRAY,
-                    0,
-                    AlgorithmHint::ALGO_HINT_DEFAULT,
-                )?,
-                channels => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("unsupported camera frame with {channels} color channels"),
-                    )
-                    .into())
-                }
-            }
-            Ok(grayscale)
-        })
-        .collect()
+fn prepare_frames(frames: &[Mat]) -> Result<Vec<PreparedFrame>, Box<dyn Error>> {
+    frames.iter().map(PreparedFrame::from_mat).collect()
 }
 
 fn estimate_position(
     calibration: &Calibration,
-    current_frames: &[Mat],
+    current_frames: &[PreparedFrame],
 ) -> Result<PositionEstimate, Box<dyn Error>> {
     let expected_direction = match calibration.position {
         DeskPosition::Sitting => ExpectedVerticalDirection::Down,
@@ -214,8 +181,7 @@ fn estimate_position(
 
     for reference in &calibration.reference_frames {
         for current in current_frames {
-            let analysis =
-                translation::analyze_grayscale_frames(reference, current, expected_direction)?;
+            let analysis = analysis::analyze_frames(reference, current, expected_direction)?;
             measurements.push(PairMeasurement {
                 has_vertical_shift: analysis.has_vertical_shift,
                 dy: analysis.dy,
@@ -355,11 +321,9 @@ fn wait_for_action() -> Result<UserAction, Box<dyn Error>> {
 mod tests {
     use std::{error::Error, path::Path, time::Duration};
 
-    use opencv::prelude::MatTraitConst;
-
     use super::{aggregate_measurements, median, parse_position, DeskPosition, PairMeasurement};
     use super::{estimate_position, Calibration};
-    use crate::translation;
+    use deskeye::translation_detection::frame::PreparedFrame;
 
     #[test]
     fn parses_sitting_and_standing_case_insensitively() {
@@ -438,18 +402,18 @@ mod tests {
         Ok(())
     }
 
-    fn load_fixture(name: &str) -> Result<opencv::core::Mat, Box<dyn Error>> {
+    fn load_fixture(name: &str) -> Result<PreparedFrame, Box<dyn Error>> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/public")
             .join(name);
-        translation::load_grayscale(&path)
+        PreparedFrame::load(&path)
     }
 
-    fn calibration(position: DeskPosition, frame: opencv::core::Mat) -> Calibration {
+    fn calibration(position: DeskPosition, frame: PreparedFrame) -> Calibration {
         Calibration {
             position,
-            width: frame.cols(),
-            height: frame.rows(),
+            width: frame.width().unwrap(),
+            height: frame.height().unwrap(),
             reference_frames: vec![frame],
             capture_elapsed: Duration::ZERO,
         }
