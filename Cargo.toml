@@ -1,0 +1,12 @@
+[package]
+name = "deskeye"
+version = "0.1.0"
+edition = "2021"
+description = "Camera-based sit/stand desk position detection"
+license = "MIT"
+repository = "https://github.com/jermigra/deskeye"
+readme = "README.md"
+
+[dependencies]
+opencv = { version = "0.94", default-features = false, features = ["imgcodecs", "imgproc"] }
+rayon = "1"

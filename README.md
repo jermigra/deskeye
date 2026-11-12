@@ -9,6 +9,13 @@ planned, not yet implemented.
 Runtime camera frames must be processed locally and kept in memory, not saved.
 DeskEye tracks desk position, not whether a person is present.
 
+## Current status
+
+The detection library compares two same-sized frames using a known reference
+position. For the method, sign conventions, confidence interpretation,
+limitations, and evaluation details, see
+[Vertical Translation Detection](translation-detection.md).
+
 ## Product goals and roadmap
 
 ### Problem and intended users
@@ -47,3 +54,12 @@ review it before running `direnv allow`.
 ## License
 
 DeskEye is licensed under the [MIT License](LICENSE).
+
+## Tests
+
+Run the synthetic library tests in the development shell; no camera or external
+image collection is required:
+
+```sh
+cargo test --locked
+```
