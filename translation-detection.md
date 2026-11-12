@@ -132,7 +132,7 @@ The analysis also reports unweighted medians of 2D `dy`, 2D response, and tile p
 
 ## Required expected direction
 
-Every library comparison requires an expected image-motion direction. `deskeye compare` requires `--reference-position` to select the direction using this mapping:
+Every library and CLI comparison requires an expected image-motion direction. `deskeye compare` requires `--reference-position`; `dy-report` derives the direction from the reference frame's label. The mapping is:
 
 | Reference state | Expected background image motion | Expected `dy` sign |
 |---|---|---:|
@@ -190,4 +190,4 @@ The report recorded these median absolute shifts:
 
 With the report's P20 response filter, profile medians were `0.07 px` for same-position pairs and `16.23 px` for sitting-to-standing pairs. These historical results motivated using profile `dy` as the primary measurement. They do not, by themselves, establish the accuracy of every current weighting and confidence choice. Evaluation should report both false shifts and missed transitions.
 
-After adding direction-aware zero votes, `dy-report` was run on the current 52-frame `from_video/` set (30 sitting, 22 standing; 1,326 pairs) with `--response-percentile 20`. The same-position median `|dy|` was `0.00 px`; the sitting-to-standing median was `46.50 px`. The P20 filtered medians were `0.00 px` and `35.27 px`, respectively. At the 3 px threshold, this run reported 0 false shifts, 0 missed transitions, and 0 unavailable pairs. The pooled P20 response cutoff was `0.6818`, retaining 15,576 of 27,846 supporting tile estimates. These are exploratory pair-level results because frames and overlapping tiles are reused.
+After adding direction-aware zero votes, `dy-report` was run on the local 52-frame `from_video/` set (30 sitting, 22 standing; 1,326 pairs) with `--response-percentile 20`. The same-position median `|dy|` was `0.00 px`; the sitting-to-standing median was `46.50 px`. The P20 filtered medians were `0.00 px` and `35.27 px`, respectively. At the 3 px threshold, this run reported 0 false shifts, 0 missed transitions, and 0 unavailable pairs. The pooled P20 response cutoff was `0.6818`, retaining 15,576 of 27,846 supporting tile estimates. These are exploratory pair-level results because frames and overlapping tiles are reused.

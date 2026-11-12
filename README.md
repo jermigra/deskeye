@@ -70,12 +70,37 @@ for command options.
 
 ## Tests
 
-Run the library and CLI tests in the development shell; no camera or external
-image collection is required:
+Run the library, CLI, and report tests in the development shell; no camera or
+external image collection is required:
 
 ```sh
 cargo test --locked
 ```
+
+## Evaluate labeled images
+
+The `dy-report` tool recursively reads JPG, JPEG, or PNG images. Filename stems
+must be exactly `sitting` or `standing`, or start with those labels followed by
+`_` or `-` (for example, `sitting-001.jpg`). Other image names are skipped;
+videos and other file types are ignored. Supply at least two sitting and two
+standing images, all with matching dimensions.
+
+```sh
+cargo run --locked --bin dy-report -- \
+  --frames-dir tests/fixtures/local \
+  --response-percentile 40 \
+  --output dy-report.csv \
+  --filtered-output dy-filtered-report.csv
+```
+
+The tool writes pairwise and response-filtered CSV reports. Request per-tile
+measurements with `--tile-output path/to/tiles.csv`. For report interpretation
+and evaluation limitations, see
+[Vertical Translation Detection](translation-detection.md).
+
+`tests/fixtures/local/` is ignored by Git and is not included in the repository;
+create it with your own labeled images or supply another directory. Only commit
+images after reviewing their contents, metadata, and licensing.
 
 ## License
 
