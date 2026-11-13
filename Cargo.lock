@@ -234,11 +234,18 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "crossterm",
- "csv",
+ "deskeye-engine",
  "opencv",
- "rayon",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "deskeye-engine"
+version = "0.1.0"
+dependencies = [
+ "opencv",
+ "rayon",
 ]
 
 [[package]]
@@ -246,6 +253,18 @@ name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
+
+[[package]]
+name = "dy-report"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "csv",
+ "deskeye-engine",
+ "opencv",
+ "tracing",
+ "tracing-subscriber",
+]
 
 [[package]]
 name = "either"

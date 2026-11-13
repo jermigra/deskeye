@@ -14,7 +14,9 @@ tests and a single `compare` example. They are not a complete evaluation dataset
 
 Keep personal captures and larger evaluation collections in `local/`, which is
 ignored by Git. Use sitting/standing filename labels as described in the main
-README. Never rely on local fixtures for the default test suite.
+README. Never rely on local fixtures for the default test suite. To evaluate
+labeled frames, use the standalone `dy-report` command documented in the main
+README.
 
 Before adding public images, review visible personal information and embedded
 metadata, confirm redistribution rights, and document their provenance and any

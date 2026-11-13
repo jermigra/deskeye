@@ -4,9 +4,10 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
-use deskeye::translation_detection::{analysis, frame::PreparedFrame, types};
+use deskeye_engine::{Analysis, ImagesLoaded, VerticalPixelDirection};
 
 mod camera;
+mod report;
 mod session;
 
 #[derive(Debug, Parser)]
@@ -23,10 +24,10 @@ enum ReferencePosition {
 }
 
 impl ReferencePosition {
-    fn expected_vertical_direction(self) -> types::ExpectedVerticalDirection {
+    fn expected_vertical_direction(self) -> VerticalPixelDirection {
         match self {
-            Self::Sitting => types::ExpectedVerticalDirection::Down,
-            Self::Standing => types::ExpectedVerticalDirection::Up,
+            Self::Sitting => VerticalPixelDirection::Down,
+            Self::Standing => VerticalPixelDirection::Up,
         }
     }
 }
@@ -46,6 +47,10 @@ enum Command {
         /// Known reference position; opposite-direction tile estimates vote as zero.
         #[arg(long, value_enum, value_name = "POSITION")]
         reference_position: ReferencePosition,
+
+        /// Write a self-contained HTML report with tile votes and profile diagnostics.
+        #[arg(long, value_name = "HTML")]
+        html_report: Option<PathBuf>,
     },
     /// Calibrate the current desk position and capture reference frames.
     Live {
@@ -68,10 +73,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             reference,
             comparison,
             reference_position,
+            html_report,
         } => compare_frames(
             &reference,
             &comparison,
             reference_position.expected_vertical_direction(),
+            html_report.as_deref(),
         ),
         Command::Live { device } => session::run_interactive(device),
     }
@@ -80,64 +87,23 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn compare_frames(
     reference_path: &Path,
     comparison_path: &Path,
-    expected_direction: types::ExpectedVerticalDirection,
+    expected_direction: VerticalPixelDirection,
+    html_report: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let reference = PreparedFrame::load(reference_path)?;
-    let comparison = PreparedFrame::load(comparison_path)?;
-    let result = analysis::analyze_frames(&reference, &comparison, expected_direction)?;
+    let result = Analysis::<ImagesLoaded>::new(reference_path, comparison_path)?
+        .analyze(expected_direction)?;
+    let estimate = result.estimate();
 
     tracing::info!(
         expected_direction = ?expected_direction,
-        dy = ?result.dy,
-        has_vertical_shift = ?result.has_vertical_shift,
-        confidence = result.confidence,
-        supporting_tiles = result.supporting_tiles,
-        tile_count = result.tiles.len(),
-        tile_width = result.tile_width,
-        tile_height = result.tile_height,
-        columns = result.columns,
-        rows = result.rows,
-        support_weight = result.support_weight,
-        potential_support_weight = result.potential_support_weight,
-        median_2d_dy = ?result.median_2d_dy,
-        median_2d_response = ?result.median_2d_response,
-        median_profile_response = ?result.median_profile_response,
+        dy = ?estimate.dy,
+        has_vertical_shift = ?estimate.has_vertical_shift(),
+        confidence = estimate.confidence,
         "Frame translation analysis"
     );
-    for tile in &result.tiles {
-        tracing::debug!(
-            row = tile.row + 1,
-            column = tile.column + 1,
-            x = tile.x,
-            y = tile.y,
-            dx = tile.dx,
-            dy_2d = tile.dy,
-            profile_dy = ?tile.profile_dy,
-            dy_vote = ?tile.dy_vote,
-            profile_response = ?tile.profile_response,
-            location_weight = tile.location_weight,
-            dx_weight = tile.dx_weight,
-            profile_response_weight = tile.profile_response_weight,
-            weight = tile.weight,
-            dy_estimate_weight = tile.dy_estimate_weight,
-            overlap_confidence_weight = tile.overlap_confidence_weight,
-            supports_result = tile.supports_result,
-            "Tile translation measurement"
-        );
-        for strip in &tile.profile_strips {
-            tracing::trace!(
-                row = tile.row + 1,
-                column = tile.column + 1,
-                strip = strip.index + 1,
-                x = strip.x,
-                width = strip.width,
-                profile_dy = ?strip.profile_dy,
-                profile_response = ?strip.profile_response,
-                response_weight = strip.response_weight,
-                estimate_weight = strip.estimate_weight,
-                "Profile strip measurement"
-            );
-        }
+    if let Some(path) = html_report {
+        report::write_html_report(&result, reference_path, comparison_path, path)?;
+        tracing::info!(report = %path.display(), "Wrote HTML tile diagnostics");
     }
     Ok(())
 }
@@ -146,7 +112,8 @@ fn compare_frames(
 mod tests {
     use super::{Cli, Command};
     use clap::Parser;
-    use deskeye::translation_detection::types::ExpectedVerticalDirection;
+    use deskeye_engine::VerticalPixelDirection;
+    use std::path::PathBuf;
 
     #[test]
     fn compare_requires_reference_position() {
@@ -165,8 +132,8 @@ mod tests {
     #[test]
     fn compare_maps_reference_positions_to_expected_directions() {
         for (position, expected) in [
-            ("sitting", ExpectedVerticalDirection::Down),
-            ("standing", ExpectedVerticalDirection::Up),
+            ("sitting", VerticalPixelDirection::Down),
+            ("standing", VerticalPixelDirection::Up),
         ] {
             let cli = Cli::try_parse_from([
                 "deskeye",
@@ -187,6 +154,27 @@ mod tests {
             };
             assert_eq!(reference_position.expected_vertical_direction(), expected);
         }
+    }
+
+    #[test]
+    fn compare_accepts_optional_html_report() {
+        let cli = Cli::try_parse_from([
+            "deskeye",
+            "compare",
+            "--reference",
+            "tests/fixtures/public/sitting_bg_only.jpg",
+            "--comparison",
+            "tests/fixtures/public/standing_bg_only.jpg",
+            "--reference-position",
+            "sitting",
+            "--html-report",
+            "target/pair-report.html",
+        ])
+        .unwrap();
+        let Command::Compare { html_report, .. } = cli.command else {
+            panic!("expected compare command");
+        };
+        assert_eq!(html_report, Some(PathBuf::from("target/pair-report.html")));
     }
 
     #[test]

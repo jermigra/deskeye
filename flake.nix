@@ -29,6 +29,7 @@
 
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             PKG_CONFIG_PATH = "${pkgs.opencv}/lib/pkgconfig";
+            RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
 
             shellHook = ''
               export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.opencv ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

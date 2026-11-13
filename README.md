@@ -16,9 +16,7 @@ DeskEye tracks desk position, not whether a person is present.
 ## Current status
 
 The detection library compares two same-sized frames using a known reference
-position. For the method, sign conventions, confidence interpretation,
-limitations, and evaluation details, see
-[Vertical Translation Detection](translation-detection.md).
+position.
 
 The live command asks for the current desk position, captures 10 frames during a
 two-second window, and estimates subsequent samples relative to that calibration.
@@ -53,6 +51,11 @@ Nix installed, enter it from the repository root:
 nix develop
 ```
 
+The repository is a Cargo workspace: the root package is the application,
+`crates/deskeye-engine` is its unpublished implementation crate, and
+`tools/dy-report` is a standalone developer utility. The engine's Rust API is
+an internal workspace boundary, not a supported public DeskEye API.
+
 The project targets Ubuntu Linux. The Nix development shell is currently defined
 for `x86_64-linux` and `aarch64-linux`.
 
@@ -71,8 +74,20 @@ cargo run --locked --bin deskeye -- compare \
 ```
 
 Use `standing` when the reference frame was captured with the desk standing.
-The command logs the estimate at `info` level and per-tile diagnostics at `debug`
-level (set `RUST_LOG=debug` to include them). See
+The command logs the estimate at `info` level. To write a self-contained report
+with tile votes, influence, profile strips, and embedded crops, add
+`--html-report target/pair-diagnostics/compare.html`:
+
+```sh
+cargo run --locked --bin deskeye -- compare \
+  --reference tests/fixtures/local/small-set/standing-video-frame-008.jpg \
+  --comparison tests/fixtures/local/small-set/standing-video-frame-011.jpg \
+  --reference-position standing \
+  --html-report target/pair-diagnostics/standing-008-to-011.html
+```
+
+The report is a single HTML file and can be opened in a browser; image crops are
+embedded. It renders the diagnostic measurements returned by the engine. See
 [Vertical Translation Detection](translation-detection.md) for how to interpret
 the measurements and confidence. Run `cargo run --locked --bin deskeye -- compare --help`
 for command options.
@@ -99,15 +114,19 @@ videos and other file types are ignored. Supply at least two sitting and two
 standing images, all with matching dimensions.
 
 ```sh
-cargo run --locked --bin dy-report -- \
+cargo run --locked -p dy-report -- \
   --frames-dir tests/fixtures/local \
-  --response-percentile 40 \
-  --output dy-report.csv \
-  --filtered-output dy-filtered-report.csv
+  --output dy-report.csv
 ```
 
-The tool writes pairwise and response-filtered CSV reports. Request per-tile
-measurements with `--tile-output path/to/tiles.csv`. For report interpretation
+The tool evaluates both reference directions for every non-identical frame pair
+because direction-aware voting makes pair order relevant. The pair-level CSV
+includes the signed displacement, relative confidence, and outcome. Report
+classification uses a fixed 3 px shift threshold. Engine diagnostics expose its
+tile, profile-strip, phase, and vote measurements; the application renders them
+in the optional HTML report. Horizontal-motion weighting always accounts for phase-correlation
+reliability: weak phase responses reduce the influence of the horizontal-motion
+penalty, while strong responses retain the full penalty. For report interpretation
 and evaluation limitations, see
 [Vertical Translation Detection](translation-detection.md).
 
@@ -117,12 +136,13 @@ images after reviewing their contents, metadata, and licensing.
 
 ## Tests
 
-Run checks from the repository root in the development shell:
+Run checks from the repository root in the development shell. The workspace
+check includes the DeskEye application, internal engine, and developer tools:
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
 
 The tests use synthetic images and the two included public fixtures; no camera

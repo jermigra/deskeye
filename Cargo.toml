@@ -1,17 +1,29 @@
 [package]
 name = "deskeye"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Camera-based sit/stand desk position detection"
 license = "MIT"
 repository = "https://github.com/jermigra/deskeye"
 readme = "README.md"
 
-[dependencies]
+[workspace]
+members = [".", "crates/deskeye-engine", "tools/dy-report"]
+resolver = "2"
+
+[workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 csv = "1"
-opencv = { version = "0.94", default-features = false, features = ["imgcodecs", "imgproc", "videoio"] }
+opencv = { version = "0.94", default-features = false }
 rayon = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dependencies]
+clap.workspace = true
+crossterm.workspace = true
+deskeye-engine = { path = "crates/deskeye-engine" }
+opencv = { workspace = true, features = ["imgcodecs", "videoio"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

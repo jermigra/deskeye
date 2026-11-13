@@ -12,9 +12,7 @@ use opencv::{core::Mat, prelude::MatTraitConst};
 
 use crate::camera;
 
-use deskeye::translation_detection::{
-    analysis, frame::PreparedFrame, types::ExpectedVerticalDirection,
-};
+use deskeye_engine::{Analysis, ImagesLoaded, VerticalPixelDirection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeskPosition {
@@ -40,7 +38,7 @@ impl DeskPosition {
 
 struct Calibration {
     position: DeskPosition,
-    reference_frames: Vec<PreparedFrame>,
+    reference_frames: Vec<Mat>,
     capture_elapsed: Duration,
     width: i32,
     height: i32,
@@ -164,28 +162,34 @@ fn capture_and_estimate(
     estimate_position(calibration, &current_frames)
 }
 
-fn prepare_frames(frames: &[Mat]) -> Result<Vec<PreparedFrame>, Box<dyn Error>> {
-    frames.iter().map(PreparedFrame::from_mat).collect()
+fn prepare_frames(frames: &[Mat]) -> Result<Vec<Mat>, Box<dyn Error>> {
+    frames
+        .iter()
+        .map(Mat::try_clone)
+        .collect::<opencv::Result<_>>()
+        .map_err(Into::into)
 }
 
 fn estimate_position(
     calibration: &Calibration,
-    current_frames: &[PreparedFrame],
+    current_frames: &[Mat],
 ) -> Result<PositionEstimate, Box<dyn Error>> {
     let expected_direction = match calibration.position {
-        DeskPosition::Sitting => ExpectedVerticalDirection::Down,
-        DeskPosition::Standing => ExpectedVerticalDirection::Up,
+        DeskPosition::Sitting => VerticalPixelDirection::Down,
+        DeskPosition::Standing => VerticalPixelDirection::Up,
     };
     let mut measurements =
         Vec::with_capacity(calibration.reference_frames.len() * current_frames.len());
 
     for reference in &calibration.reference_frames {
         for current in current_frames {
-            let analysis = analysis::analyze_frames(reference, current, expected_direction)?;
+            let analysis = Analysis::<ImagesLoaded>::from_mats(reference, current)?
+                .analyze(expected_direction)?;
+            let estimate = analysis.estimate();
             measurements.push(PairMeasurement {
-                has_vertical_shift: analysis.has_vertical_shift,
-                dy: analysis.dy,
-                confidence: analysis.confidence,
+                has_vertical_shift: estimate.has_vertical_shift(),
+                dy: estimate.dy,
+                confidence: estimate.confidence,
             });
         }
     }
@@ -294,10 +298,10 @@ fn wait_for_action() -> Result<UserAction, Box<dyn Error>> {
 
     let key_result = (|| -> io::Result<KeyEvent> {
         loop {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    return Ok(key);
-                }
+            if let Event::Key(key) = event::read()?
+                && key.kind == KeyEventKind::Press
+            {
+                return Ok(key);
             }
         }
     })();
@@ -319,11 +323,11 @@ fn wait_for_action() -> Result<UserAction, Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, path::Path, time::Duration};
+    use std::{error::Error, io, path::Path, time::Duration};
 
-    use super::{aggregate_measurements, median, parse_position, DeskPosition, PairMeasurement};
-    use super::{estimate_position, Calibration};
-    use deskeye::translation_detection::frame::PreparedFrame;
+    use super::{Calibration, estimate_position};
+    use super::{DeskPosition, PairMeasurement, aggregate_measurements, median, parse_position};
+    use opencv::{core::Mat, imgcodecs, prelude::MatTraitConst};
 
     #[test]
     fn parses_sitting_and_standing_case_insensitively() {
@@ -402,18 +406,24 @@ mod tests {
         Ok(())
     }
 
-    fn load_fixture(name: &str) -> Result<PreparedFrame, Box<dyn Error>> {
+    fn load_fixture(name: &str) -> Result<Mat, Box<dyn Error>> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/public")
             .join(name);
-        PreparedFrame::load(&path)
+        let image = imgcodecs::imread(&path.to_string_lossy(), imgcodecs::IMREAD_COLOR)?;
+        if image.empty() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "fixture image is empty").into(),
+            );
+        }
+        Ok(image)
     }
 
-    fn calibration(position: DeskPosition, frame: PreparedFrame) -> Calibration {
+    fn calibration(position: DeskPosition, frame: Mat) -> Calibration {
         Calibration {
             position,
-            width: frame.width().unwrap(),
-            height: frame.height().unwrap(),
+            width: frame.cols(),
+            height: frame.rows(),
             reference_frames: vec![frame],
             capture_elapsed: Duration::ZERO,
         }

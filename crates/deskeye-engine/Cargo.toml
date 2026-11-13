@@ -1,0 +1,9 @@
+[package]
+name = "deskeye-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+opencv = { workspace = true, features = ["imgcodecs", "imgproc"] }
+rayon.workspace = true
