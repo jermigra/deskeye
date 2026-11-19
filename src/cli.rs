@@ -1,0 +1,1600 @@
+//! Terminal interface for interactive live monitoring.
+
+use std::{
+    error::Error,
+    fmt::Display,
+    io::{self, IsTerminal, Write},
+    time::{Duration, Instant, SystemTime},
+};
+
+use crate::{
+    monitor::{CalibrationInfo, DeskPosition, MonitorState, PositionEstimate},
+    runtime::{MonitorRuntime, Operation, RuntimeCommand, RuntimeEvent, SamplingKind},
+};
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::{
+    Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    symbols::Marker,
+    text::{Line, Span},
+    widgets::{
+        Block, Borders, Paragraph,
+        canvas::{Canvas, Circle, Context, Line as CanvasLine},
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserAction {
+    Sample,
+    ForcePosition,
+    ToggleReport,
+    ScrollReportUp,
+    ScrollReportDown,
+    Back,
+    Quit,
+    Ignore,
+}
+
+pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "the live dashboard requires a terminal on stdin and stdout",
+        )
+        .into());
+    }
+
+    // OpenCV writes backend warnings directly to the terminal, bypassing the
+    // dashboard and corrupting its display. Camera failures are reported in
+    // the dashboard status instead.
+    opencv::core::set_log_level(opencv::core::LogLevel::LOG_LEVEL_SILENT)?;
+
+    let mut runtime = MonitorRuntime::start(device_index)?;
+    let mut terminal = None;
+    let mut dashboard = Dashboard::default();
+    let mut last_elapsed_redraw = Instant::now();
+    loop {
+        loop {
+            match runtime.try_recv() {
+                Ok(event) => {
+                    if !handle_runtime_event(event, &mut runtime, &mut terminal, &mut dashboard)? {
+                        return Ok(());
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "monitor runtime stopped unexpectedly",
+                    )
+                    .into());
+                }
+            }
+        }
+
+        if terminal.is_some() && last_elapsed_redraw.elapsed() >= Duration::from_secs(1) {
+            redraw_dashboard(&mut terminal, &dashboard)?;
+            last_elapsed_redraw = Instant::now();
+        }
+
+        if terminal.is_some() {
+            if event::poll(Duration::from_millis(50))? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        match user_action(key, dashboard.show_report) {
+                            UserAction::Quit => {
+                                terminal.take();
+                                runtime.stop();
+                                return Ok(());
+                            }
+                            UserAction::Back => {
+                                if dashboard.show_report {
+                                    dashboard.show_report = false;
+                                    redraw_dashboard(&mut terminal, &dashboard)?;
+                                } else {
+                                    terminal.take();
+                                    runtime.stop();
+                                    return Ok(());
+                                }
+                            }
+                            UserAction::ToggleReport => {
+                                dashboard.show_report = !dashboard.show_report;
+                                dashboard.report_scroll = 0;
+                                redraw_dashboard(&mut terminal, &dashboard)?;
+                            }
+                            UserAction::ScrollReportUp => {
+                                dashboard.report_scroll = dashboard.report_scroll.saturating_sub(1);
+                                redraw_dashboard(&mut terminal, &dashboard)?;
+                            }
+                            UserAction::ScrollReportDown => {
+                                dashboard.report_scroll = dashboard.report_scroll.saturating_add(1);
+                                redraw_dashboard(&mut terminal, &dashboard)?;
+                            }
+                            UserAction::Sample => {
+                                dashboard.show_report = false;
+                                dashboard.status = "Capturing a manual 2-second sample…".to_owned();
+                                redraw_dashboard(&mut terminal, &dashboard)?;
+                                runtime.send(RuntimeCommand::SampleNow)?;
+                            }
+                            UserAction::ForcePosition => {
+                                dashboard.status = "Forcing current position…".to_owned();
+                                redraw_dashboard(&mut terminal, &dashboard)?;
+                                runtime.send(RuntimeCommand::ForceCurrentPosition)?;
+                            }
+                            UserAction::Ignore => {}
+                        }
+                    }
+                    Event::Resize(_, _) => redraw_dashboard(&mut terminal, &dashboard)?,
+                    _ => {}
+                }
+            }
+        } else {
+            match runtime.recv_timeout(Duration::from_millis(50)) {
+                Ok(event) => {
+                    if !handle_runtime_event(event, &mut runtime, &mut terminal, &mut dashboard)? {
+                        return Ok(());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "monitor runtime stopped unexpectedly",
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+}
+
+struct TerminalGuard {
+    terminal: Terminal<CrosstermBackend<io::Stdout>>,
+}
+
+impl TerminalGuard {
+    fn enable() -> io::Result<Self> {
+        enable_raw_mode()?;
+        if let Err(error) = crossterm::execute!(io::stdout(), EnterAlternateScreen, Hide) {
+            let _ = disable_raw_mode();
+            return Err(error);
+        }
+        match Terminal::new(CrosstermBackend::new(io::stdout())) {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(error) => {
+                let _ = crossterm::execute!(io::stdout(), Show, LeaveAlternateScreen);
+                let _ = disable_raw_mode();
+                Err(error)
+            }
+        }
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = self.terminal.show_cursor();
+        let _ = crossterm::execute!(io::stdout(), Show, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+fn handle_runtime_event(
+    event: RuntimeEvent,
+    runtime: &mut MonitorRuntime,
+    terminal: &mut Option<TerminalGuard>,
+    dashboard: &mut Dashboard,
+) -> Result<bool, Box<dyn Error>> {
+    match event {
+        RuntimeEvent::CalibrationRequired => {
+            terminal.take();
+            let position = select_position()?;
+            runtime.send(RuntimeCommand::Calibrate(position))?;
+        }
+        RuntimeEvent::SamplingStarted { kind } => {
+            match kind {
+                SamplingKind::Calibration => {
+                    terminal_line("Capturing the 2-second calibration sample...")?
+                }
+                SamplingKind::Manual => {
+                    dashboard.status = "Capturing a manual 2-second sample…".to_owned()
+                }
+                SamplingKind::Scheduled => {
+                    dashboard.status = "Capturing the scheduled 2-second sample…".to_owned()
+                }
+            }
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            }
+        }
+        RuntimeEvent::CalibrationCompleted { info, state } => {
+            print_calibration(&info);
+            dashboard.update_state(&state);
+            dashboard.status = ready_status();
+            if terminal.is_none() {
+                *terminal = Some(TerminalGuard::enable()?);
+            }
+            redraw_dashboard(terminal, dashboard)?;
+        }
+        RuntimeEvent::EstimateUpdated { estimate, state } => {
+            dashboard.update_state(&state);
+            dashboard.estimate = Some(estimate);
+            dashboard.status = ready_status();
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            }
+        }
+        RuntimeEvent::PositionConfirmationRequired { estimate, state } => {
+            dashboard.update_state(&state);
+            dashboard.estimate = Some(estimate);
+            dashboard.status =
+                "Estimate was uncertain or below 60% confidence; confirm your current position."
+                    .to_owned();
+            terminal.take();
+            let position = select_position()?;
+            runtime.send(RuntimeCommand::Calibrate(position))?;
+        }
+        RuntimeEvent::PositionForced { position, state } => {
+            dashboard.update_state(&state);
+            dashboard.estimate = None;
+            dashboard.status = format!("Position forced to {}", position.as_str());
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            }
+        }
+        RuntimeEvent::OperationFailed {
+            operation,
+            message,
+            state,
+        } => {
+            dashboard.update_state(&state);
+            let action = match operation {
+                Operation::Calibration => "Calibration failed",
+                Operation::Sampling => {
+                    "Sampling failed; calibration and last known position are unchanged"
+                }
+            };
+            dashboard.status = format!("{action}: {}", single_line(&message));
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            } else {
+                terminal_error_line(format_args!("{}", dashboard.status))?;
+            }
+        }
+        RuntimeEvent::CaptureFailed {
+            operation: _,
+            state,
+        } => {
+            dashboard.update_state(&state);
+            dashboard.status = ready_status();
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            }
+        }
+        RuntimeEvent::ActivityChanged { active } => {
+            dashboard.position_timer_paused = !active;
+            dashboard.position_established_at = if active && dashboard.position.is_some() {
+                Some(SystemTime::now())
+            } else {
+                None
+            };
+            dashboard.status = if active {
+                ready_status()
+            } else {
+                "Idle · position timer reset; activity will restart it".to_owned()
+            };
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            }
+        }
+        RuntimeEvent::ActivityUnavailable { message } => {
+            dashboard.activity_warning = Some(single_line(&message));
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            } else {
+                terminal_error_line(format_args!("Activity tracking unavailable: {message}"))?;
+            }
+        }
+        RuntimeEvent::Stopped => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn select_position() -> io::Result<DeskPosition> {
+    let mut terminal = TerminalGuard::enable()?;
+    let mut selected = DeskPosition::Sitting;
+    loop {
+        terminal.terminal.draw(|frame| {
+            let choices = [DeskPosition::Sitting, DeskPosition::Standing]
+                .into_iter()
+                .map(|position| position_choice_line(position, selected));
+            let mut lines = vec![
+                Line::from("Use ↑ / ↓ to choose your current desk position."),
+                Line::from(""),
+            ];
+            lines.extend(choices);
+            lines.extend([
+                Line::from(""),
+                Line::from("Press Enter to confirm · Esc to quit"),
+            ]);
+            let selector = Paragraph::new(lines)
+                .alignment(ratatui::layout::Alignment::Center)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Current desk position "),
+                );
+            frame.render_widget(selector, frame.area());
+        })?;
+
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+
+        match key.code {
+            KeyCode::Up | KeyCode::Left | KeyCode::Down | KeyCode::Right => {
+                selected = next_position_selection(selected, key.code);
+            }
+            KeyCode::Enter => return Ok(selected),
+            KeyCode::Esc => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "desk-position selection cancelled",
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn next_position_selection(selected: DeskPosition, key: KeyCode) -> DeskPosition {
+    match key {
+        KeyCode::Up | KeyCode::Left | KeyCode::Down | KeyCode::Right => match selected {
+            DeskPosition::Sitting => DeskPosition::Standing,
+            DeskPosition::Standing => DeskPosition::Sitting,
+        },
+        _ => selected,
+    }
+}
+
+fn position_choice_line(position: DeskPosition, selected: DeskPosition) -> Line<'static> {
+    let (marker, style) = if position == selected {
+        (
+            "❯ ✓ ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        ("    ", Style::default().fg(Color::DarkGray))
+    };
+    Line::from(vec![
+        Span::styled(marker, style),
+        Span::styled(position.as_str(), style),
+    ])
+}
+
+fn print_calibration(info: &CalibrationInfo) {
+    println!(
+        "Calibration captured for {}: {} reference frames in {:.2} seconds ({}x{}); frames are held in memory.",
+        info.position.as_str(),
+        info.frame_count,
+        info.capture_elapsed.as_secs_f64(),
+        info.width,
+        info.height,
+    );
+}
+
+#[derive(Default)]
+struct Dashboard {
+    position: Option<DeskPosition>,
+    position_established_at: Option<SystemTime>,
+    estimate: Option<PositionEstimate>,
+    last_successful_capture_at: Option<SystemTime>,
+    last_capture_error: Option<String>,
+    activity_warning: Option<String>,
+    position_timer_paused: bool,
+    status: String,
+    show_report: bool,
+    report_scroll: u16,
+}
+
+impl Dashboard {
+    fn update_state(&mut self, state: &MonitorState) {
+        self.position = state.last_known_position;
+        self.position_established_at = state.position_established_at;
+        self.last_successful_capture_at = state.last_successful_capture_at;
+        self.last_capture_error = state.last_capture_error.clone();
+    }
+}
+
+fn redraw_dashboard(terminal: &mut Option<TerminalGuard>, dashboard: &Dashboard) -> io::Result<()> {
+    if let Some(terminal) = terminal {
+        draw_dashboard(terminal, dashboard)?;
+    }
+    Ok(())
+}
+
+fn draw_dashboard(terminal: &mut TerminalGuard, dashboard: &Dashboard) -> io::Result<()> {
+    terminal
+        .terminal
+        .draw(|frame| {
+            if dashboard.show_report {
+                let report_lines = dashboard_report_lines(dashboard);
+                let visible_height = frame.area().height.saturating_sub(2) as usize;
+                let max_scroll = report_lines.len().saturating_sub(visible_height) as u16;
+                let report = Paragraph::new(report_lines.join("\n"))
+                    .scroll((dashboard.report_scroll.min(max_scroll), 0))
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(" Last analysis report "),
+                    );
+                frame.render_widget(report, frame.area());
+                return;
+            }
+
+            let areas = Layout::vertical([
+                Constraint::Length(6),
+                Constraint::Min(5),
+                Constraint::Length(5),
+            ])
+            .split(frame.area());
+
+            let position = dashboard
+                .position
+                .map(DeskPosition::as_str)
+                .unwrap_or("unknown");
+            let position_color = match dashboard.position {
+                Some(DeskPosition::Sitting) => Color::Cyan,
+                Some(DeskPosition::Standing) => Color::Green,
+                None => Color::Yellow,
+            };
+            let header = Block::default()
+                .borders(Borders::ALL)
+                .title(Line::from(vec![
+                    Span::raw(" DESKEYE · "),
+                    Span::styled(
+                        position.to_ascii_uppercase(),
+                        Style::default()
+                            .fg(position_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]));
+            let info = Paragraph::new(dashboard_info_lines(dashboard).join("\n")).block(header);
+            frame.render_widget(info, areas[0]);
+
+            let art_block = Block::default().borders(Borders::ALL).title(" Posture ");
+            let art_inner = art_block.inner(areas[1]);
+            frame.render_widget(art_block, areas[1]);
+            let timer = dashboard_timer_label(dashboard, SystemTime::now());
+            let timer_height = u16::from(timer.is_some()).min(art_inner.height);
+            let drawing_area = Rect::new(
+                art_inner.x,
+                art_inner.y + timer_height,
+                art_inner.width,
+                art_inner.height.saturating_sub(timer_height),
+            );
+            if let Some(timer) = timer {
+                let timer_header = Paragraph::new(timer)
+                    .alignment(ratatui::layout::Alignment::Center)
+                    .style(
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                frame.render_widget(
+                    timer_header,
+                    Rect::new(
+                        art_inner.x,
+                        art_inner.y,
+                        art_inner.width,
+                        1.min(art_inner.height),
+                    ),
+                );
+            }
+            render_posture_with_activity(
+                frame,
+                drawing_area,
+                dashboard.position,
+                !dashboard.position_timer_paused,
+            );
+
+            let status_line = dashboard_status_line(dashboard);
+            let status_line =
+                if dashboard.last_capture_error.is_some() || dashboard.activity_warning.is_some() {
+                    Line::from(Span::styled(
+                        status_line,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                } else {
+                    Line::from(status_line)
+                };
+            let last_success_line = format!(
+                "Last successful capture: {}",
+                format_capture_timestamp(dashboard.last_successful_capture_at)
+            );
+            let footer = Paragraph::new(vec![
+                status_line,
+                Line::from(last_success_line),
+                Line::from("Any key: sample   ·   f: flip position   ·   r: report   ·   q / Esc / Ctrl+C: quit"),
+            ])
+            .block(Block::default().borders(Borders::ALL).title(" Status "));
+            frame.render_widget(footer, areas[2]);
+        })
+        .map(|_| ())
+}
+
+fn format_capture_timestamp(captured_at: Option<SystemTime>) -> String {
+    let Some(captured_at) = captured_at else {
+        return "never".to_owned();
+    };
+    let Ok(seconds) = captured_at.duration_since(SystemTime::UNIX_EPOCH) else {
+        return "unknown".to_owned();
+    };
+    let Ok(seconds) = i64::try_from(seconds.as_secs()) else {
+        return "unknown".to_owned();
+    };
+
+    let days = seconds.div_euclid(86_400);
+    let day_seconds = seconds.rem_euclid(86_400);
+    let shifted_days = days + 719_468;
+    let era = shifted_days.div_euclid(146_097);
+    let day_of_era = shifted_days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    let hour = day_seconds / 3_600;
+    let minute = day_seconds % 3_600 / 60;
+    let second = day_seconds % 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+fn dashboard_status_line(dashboard: &Dashboard) -> String {
+    if let Some(warning) = dashboard.activity_warning.as_deref() {
+        return format!("WARNING · activity tracking unavailable: {warning}");
+    }
+    dashboard
+        .last_capture_error
+        .as_deref()
+        .map(|error| format!("WARNING · last capture failed: {}", single_line(error)))
+        .unwrap_or_else(|| dashboard.status.clone())
+}
+
+fn dashboard_info_lines(dashboard: &Dashboard) -> Vec<String> {
+    if let Some(estimate) = &dashboard.estimate {
+        let result = estimate
+            .position
+            .map(DeskPosition::as_str)
+            .unwrap_or("uncertain");
+        vec![
+            format!("Estimate: {result}"),
+            format!(
+                "Votes: sitting {} · standing {} · unavailable {} / {}",
+                estimate.sitting_votes,
+                estimate.standing_votes,
+                estimate.unavailable_pairs,
+                estimate.total_pairs,
+            ),
+            format!(
+                "Shift: {} px · confidence: {}",
+                format_optional(estimate.median_dy, 2),
+                format_optional(estimate.median_confidence, 3),
+            ),
+        ]
+    } else {
+        vec![
+            "Estimate: waiting for first sample".to_owned(),
+            "Votes: unavailable".to_owned(),
+            "Shift / confidence: unavailable".to_owned(),
+        ]
+    }
+}
+
+fn dashboard_report_lines(dashboard: &Dashboard) -> Vec<String> {
+    let Some(estimate) = &dashboard.estimate else {
+        return vec![
+            "No analysis has completed yet.".to_owned(),
+            String::new(),
+            "Press Esc or r to return to the dashboard.".to_owned(),
+        ];
+    };
+
+    let result = estimate
+        .position
+        .map(DeskPosition::as_str)
+        .unwrap_or("uncertain");
+    let mut lines = vec![
+        format!("Result: {result}"),
+        format!("Pair measurements: {}", estimate.total_pairs),
+        format!("Sitting votes: {}", estimate.sitting_votes),
+        format!("Standing votes: {}", estimate.standing_votes),
+        format!("Unavailable pairs: {}", estimate.unavailable_pairs),
+        format!(
+            "Median vertical shift: {} px",
+            format_optional(estimate.median_dy, 2)
+        ),
+        format!(
+            "Median confidence: {}",
+            format_optional(estimate.median_confidence, 3)
+        ),
+        format!(
+            "Total impact: Standing {} · Sitting {} · unavailable {}",
+            format_percent(impact_total(estimate, Some(DeskPosition::Standing))),
+            format_percent(impact_total(estimate, Some(DeskPosition::Sitting))),
+            format_percent(impact_total(estimate, None)),
+        ),
+        String::new(),
+        "Pair results (highest confidence first)".to_owned(),
+    ];
+    let mut pair_order: Vec<_> = estimate.pair_results.iter().enumerate().collect();
+    pair_order.sort_by(|(_, left), (_, right)| {
+        match (left.confidence.is_finite(), right.confidence.is_finite()) {
+            (true, true) => right.confidence.total_cmp(&left.confidence),
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            (false, false) => std::cmp::Ordering::Equal,
+        }
+    });
+    let rows: Vec<_> = pair_order
+        .into_iter()
+        .map(|(index, pair)| {
+            [
+                (index + 1).to_string(),
+                pair.position
+                    .map(DeskPosition::as_str)
+                    .unwrap_or("unavailable")
+                    .to_owned(),
+                pair.confidence
+                    .is_finite()
+                    .then(|| format!("{:.3}", pair.confidence))
+                    .unwrap_or_else(|| "n/a".to_owned()),
+                pair.impact_ratio_percent
+                    .filter(|value| value.is_finite())
+                    .map(|ratio| format!("{ratio:.1}%"))
+                    .unwrap_or_else(|| "n/a".to_owned()),
+                pair.dy
+                    .filter(|value| value.is_finite())
+                    .map(|dy| format!("{dy:.2}"))
+                    .unwrap_or_else(|| "n/a".to_owned()),
+            ]
+        })
+        .collect();
+    let headers = ["Pair", "Result", "Confidence", "Impact", "dy (px)"].map(str::to_owned);
+    let mut widths: [usize; 5] = std::array::from_fn(|index| headers[index].len());
+    for row in &rows {
+        for (width, value) in widths.iter_mut().zip(row) {
+            *width = (*width).max(value.len());
+        }
+    }
+    let format_row = |row: &[String; 5]| {
+        format!(
+            "{:>pair_width$} | {:<result_width$} | {:>confidence_width$} | {:>impact_width$} | {:>dy_width$}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            row[4],
+            pair_width = widths[0],
+            result_width = widths[1],
+            confidence_width = widths[2],
+            impact_width = widths[3],
+            dy_width = widths[4],
+        )
+    };
+    lines.push(format_row(&headers));
+    lines.push(
+        widths
+            .iter()
+            .map(|width| "-".repeat(*width))
+            .collect::<Vec<_>>()
+            .join("-+-"),
+    );
+    lines.extend(rows.iter().map(format_row));
+    lines.extend([
+        String::new(),
+        "Impact ratio is this pair's share of total confidence across the sample; shares sum to 100%.".to_owned(),
+        "Unavailable pairs have no positional vote, but their confidence share is still shown.".to_owned(),
+        "↑/↓: scroll · Esc or r: dashboard · q: quit".to_owned(),
+    ]);
+    lines
+}
+
+fn impact_total(estimate: &PositionEstimate, position: Option<DeskPosition>) -> Option<f64> {
+    let total = estimate
+        .pair_results
+        .iter()
+        .filter(|pair| pair.position == position)
+        .filter_map(|pair| pair.impact_ratio_percent)
+        .reduce(|total, impact| total + impact);
+    total
+}
+
+fn format_percent(value: Option<f64>) -> String {
+    value
+        .map(|value| format!("{value:.1}%"))
+        .unwrap_or_else(|| "unavailable".to_owned())
+}
+
+fn dashboard_timer_label(dashboard: &Dashboard, now: SystemTime) -> Option<String> {
+    if dashboard.position_timer_paused && dashboard.position.is_some() {
+        return Some("IDLE · 0 MIN".to_owned());
+    }
+    let established_at = dashboard.position_established_at?;
+    dashboard.position?;
+    let minutes = now
+        .duration_since(established_at)
+        .unwrap_or_default()
+        .as_secs()
+        / 60;
+    Some(if minutes == 0 {
+        "<1 MIN".to_owned()
+    } else {
+        format!("{minutes} MIN")
+    })
+}
+
+const POSTURE_FLOOR_Y: f64 = 6.0;
+const EYE_SCALE: f64 = 0.85;
+const FLAME_OUTLINE: [(f64, f64); 11] = [
+    (0.0, -5.0),
+    (-8.0, 0.0),
+    (-9.0, 5.0),
+    (-5.0, 3.0),
+    (-5.0, 7.0),
+    (0.0, 5.0),
+    (4.0, 8.0),
+    (5.0, 3.0),
+    (9.0, 5.0),
+    (8.0, 0.0),
+    (0.0, -5.0),
+];
+
+struct PostureGeometry {
+    desktop_y: f64,
+    head_y: f64,
+    hip_y: f64,
+    visible_back_bottom_y: f64,
+}
+
+impl PostureGeometry {
+    fn new(position: DeskPosition) -> Self {
+        match position {
+            DeskPosition::Sitting => Self {
+                desktop_y: 36.0,
+                head_y: 54.0,
+                hip_y: 28.0,
+                // The chair back hides the lower part of the seated torso.
+                visible_back_bottom_y: 41.0,
+            },
+            DeskPosition::Standing => Self {
+                desktop_y: 50.0,
+                head_y: 68.0,
+                hip_y: 36.0,
+                visible_back_bottom_y: 36.0,
+            },
+        }
+    }
+
+    fn eye_center(&self) -> (f64, f64) {
+        (70.0, self.desktop_y + 10.0)
+    }
+
+    fn eye_point(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let (center_x, center_y) = self.eye_center();
+        (center_x + x * EYE_SCALE, center_y + y * EYE_SCALE)
+    }
+
+    fn eye_fixture(&self, side: f64) -> [(f64, f64); 3] {
+        let (x, _) = self.eye_center();
+        [
+            (x, self.desktop_y),
+            self.eye_point((0.0, -7.0)),
+            self.eye_point((side * 6.0, 0.0)),
+        ]
+    }
+
+    fn pupil_outline(&self) -> [(f64, f64); 25] {
+        std::array::from_fn(|index| {
+            let angle = (index % 24) as f64 * std::f64::consts::TAU / 24.0;
+            self.eye_point((0.7 * angle.cos(), 2.4 * angle.sin()))
+        })
+    }
+
+    fn back_outline(&self) -> [(f64, f64); 8] {
+        [
+            (48.0, self.head_y - 5.0),
+            (48.0, self.head_y - 9.0),
+            (39.0, self.head_y - 11.0),
+            (42.0, self.visible_back_bottom_y),
+            (58.0, self.visible_back_bottom_y),
+            (61.0, self.head_y - 11.0),
+            (52.0, self.head_y - 9.0),
+            (52.0, self.head_y - 5.0),
+        ]
+    }
+}
+
+fn posture_bounds(area: Rect) -> ([f64; 2], [f64; 2]) {
+    // Braille has 2×4 dots per cell. Expand the viewport, not the scene,
+    // to keep circles round on terminals with roughly 1:2 character cells.
+    let dot_width = (f64::from(area.width) * 2.0 - 1.0).max(1.0);
+    let dot_height = (f64::from(area.height) * 4.0 - 1.0).max(1.0);
+    let aspect = dot_width / dot_height;
+    let width = 100.0_f64.max(80.0 * aspect);
+    let height = 80.0_f64.max(100.0 / aspect);
+    (
+        [50.0 - width / 2.0, 50.0 + width / 2.0],
+        [40.0 - height / 2.0, 40.0 + height / 2.0],
+    )
+}
+
+fn render_posture_with_activity(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    position: Option<DeskPosition>,
+    user_active: bool,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let canvas_area = if position.is_none() {
+        let label_area = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        frame.render_widget(
+            Paragraph::new("awaiting estimate")
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(Style::default().fg(Color::Yellow)),
+            label_area,
+        );
+        Rect::new(area.x, area.y, area.width, area.height - 1)
+    } else {
+        area
+    };
+    if canvas_area.is_empty() {
+        return;
+    }
+    let (x_bounds, y_bounds) = posture_bounds(canvas_area);
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .x_bounds(x_bounds)
+        .y_bounds(y_bounds)
+        .paint(|ctx| match position {
+            Some(position) => paint_posture(ctx, position, user_active),
+            None => {
+                ctx.draw(&Circle {
+                    x: 50.0,
+                    y: 40.0,
+                    radius: 16.0,
+                    color: Color::Yellow,
+                });
+                draw_path(
+                    ctx,
+                    &[
+                        (44.0, 46.0),
+                        (47.0, 50.0),
+                        (53.0, 50.0),
+                        (56.0, 46.0),
+                        (56.0, 43.0),
+                        (50.0, 38.0),
+                        (50.0, 35.0),
+                    ],
+                    Color::Yellow,
+                );
+                ctx.draw(&Circle {
+                    x: 50.0,
+                    y: 30.0,
+                    radius: 1.0,
+                    color: Color::Yellow,
+                });
+            }
+        });
+    frame.render_widget(canvas, canvas_area);
+}
+
+fn draw_path(ctx: &mut Context<'_>, points: &[(f64, f64)], color: Color) {
+    for segment in points.windows(2) {
+        ctx.draw(&CanvasLine {
+            x1: segment[0].0,
+            y1: segment[0].1,
+            x2: segment[1].0,
+            y2: segment[1].1,
+            color,
+        });
+    }
+}
+
+fn paint_posture(ctx: &mut Context<'_>, position: DeskPosition, user_active: bool) {
+    let pose = PostureGeometry::new(position);
+    let person_color = match position {
+        DeskPosition::Sitting => Color::Cyan,
+        DeskPosition::Standing => Color::Green,
+    };
+    draw_path(
+        ctx,
+        &[(10.0, POSTURE_FLOOR_Y), (94.0, POSTURE_FLOOR_Y)],
+        Color::DarkGray,
+    );
+    if user_active {
+        // The desk is behind the person; leave the middle of its edge occluded.
+        for side in [-1.0, 1.0] {
+            draw_path(
+                ctx,
+                &[
+                    (50.0 + side * 10.0, pose.desktop_y),
+                    (50.0 + side * 34.0, pose.desktop_y),
+                    (50.0 + side * 34.0, pose.desktop_y - 2.0),
+                    (50.0 + side * 10.0, pose.desktop_y - 2.0),
+                ],
+                Color::Gray,
+            );
+        }
+    } else {
+        draw_path(
+            ctx,
+            &[
+                (16.0, pose.desktop_y),
+                (84.0, pose.desktop_y),
+                (84.0, pose.desktop_y - 2.0),
+                (16.0, pose.desktop_y - 2.0),
+                (16.0, pose.desktop_y),
+            ],
+            Color::Gray,
+        );
+    }
+    for x in [22.0, 78.0] {
+        draw_path(
+            ctx,
+            &[(x, pose.desktop_y - 2.0), (x, POSTURE_FLOOR_Y)],
+            Color::Gray,
+        );
+        draw_path(
+            ctx,
+            &[(x - 4.0, POSTURE_FLOOR_Y), (x + 4.0, POSTURE_FLOOR_Y)],
+            Color::Gray,
+        );
+    }
+    ctx.layer();
+
+    if user_active {
+        // No facial features: the viewer sees the back of the head and shoulders.
+        ctx.draw(&Circle {
+            x: 50.0,
+            y: pose.head_y,
+            radius: 5.0,
+            color: person_color,
+        });
+        draw_path(ctx, &pose.back_outline(), person_color);
+        let leg_top_y = match position {
+            DeskPosition::Sitting => 26.0,
+            DeskPosition::Standing => pose.hip_y,
+        };
+        for side in [-1.0, 1.0] {
+            draw_path(
+                ctx,
+                &[
+                    (50.0 + side * 11.0, pose.head_y - 11.0),
+                    (50.0 + side * 16.0, pose.desktop_y + 2.0),
+                    (50.0 + side * 8.0, pose.desktop_y + 2.0),
+                ],
+                person_color,
+            );
+            draw_path(
+                ctx,
+                &[
+                    (50.0 + side * 6.0, leg_top_y),
+                    (50.0 + side * 8.0, POSTURE_FLOOR_Y),
+                    (50.0 + side * 14.0, POSTURE_FLOOR_Y),
+                ],
+                person_color,
+            );
+        }
+    }
+    ctx.layer();
+    if position == DeskPosition::Sitting {
+        // Foreground chair back makes the seated pose read as a rear view.
+        draw_path(
+            ctx,
+            &[
+                (39.0, 26.0),
+                (39.0, 37.0),
+                (42.0, 40.0),
+                (58.0, 40.0),
+                (61.0, 37.0),
+                (61.0, 26.0),
+                (39.0, 26.0),
+            ],
+            Color::Gray,
+        );
+        draw_path(
+            ctx,
+            &[(50.0, 26.0), (50.0, POSTURE_FLOOR_Y)],
+            Color::DarkGray,
+        );
+        draw_path(
+            ctx,
+            &[(38.0, POSTURE_FLOOR_Y), (62.0, POSTURE_FLOOR_Y)],
+            Color::DarkGray,
+        );
+    }
+    ctx.layer();
+
+    for side in [-1.0, 1.0] {
+        draw_path(ctx, &pose.eye_fixture(side), Color::Gray);
+    }
+    ctx.layer();
+    let flame = FLAME_OUTLINE.map(|point| pose.eye_point(point));
+    draw_path(ctx, &flame, Color::Rgb(255, 90, 35));
+    ctx.layer();
+    let eye = [
+        (-6.0, 0.0),
+        (-3.0, 3.0),
+        (3.0, 3.0),
+        (6.0, 0.0),
+        (3.0, -3.0),
+        (-3.0, -3.0),
+        (-6.0, 0.0),
+    ];
+    let eye = eye.map(|point| pose.eye_point(point));
+    draw_path(ctx, &eye, Color::Rgb(255, 179, 35));
+    draw_path(ctx, &pose.pupil_outline(), Color::Rgb(255, 179, 35));
+}
+
+fn single_line(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn terminal_line(message: impl Display) -> io::Result<()> {
+    let stdout = io::stdout();
+    write_terminal_line(stdout.lock(), message)
+}
+
+fn terminal_error_line(message: impl Display) -> io::Result<()> {
+    let stderr = io::stderr();
+    write_terminal_line(stderr.lock(), message)
+}
+
+fn write_terminal_line(mut writer: impl Write, message: impl Display) -> io::Result<()> {
+    write!(writer, "{message}\r\n")?;
+    writer.flush()
+}
+
+fn format_optional(value: Option<f64>, precision: usize) -> String {
+    value
+        .map(|value| format!("{value:.precision$}"))
+        .unwrap_or_else(|| "unavailable".to_owned())
+}
+
+fn user_action(key: KeyEvent, report_open: bool) -> UserAction {
+    if matches!(key.code, KeyCode::Esc) {
+        UserAction::Back
+    } else if matches!(key.code, KeyCode::Char('q' | 'Q'))
+        || (matches!(key.code, KeyCode::Char('c' | 'C'))
+            && key.modifiers.contains(KeyModifiers::CONTROL))
+    {
+        UserAction::Quit
+    } else if matches!(key.code, KeyCode::Char('r' | 'R')) {
+        UserAction::ToggleReport
+    } else if !report_open && matches!(key.code, KeyCode::Char('f' | 'F')) {
+        UserAction::ForcePosition
+    } else if report_open && matches!(key.code, KeyCode::Up) {
+        UserAction::ScrollReportUp
+    } else if report_open && matches!(key.code, KeyCode::Down) {
+        UserAction::ScrollReportDown
+    } else {
+        match key.code {
+            KeyCode::Char(_)
+            | KeyCode::Enter
+            | KeyCode::Tab
+            | KeyCode::Backspace
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Insert
+            | KeyCode::Delete
+            | KeyCode::F(_) => UserAction::Sample,
+            _ => UserAction::Ignore,
+        }
+    }
+}
+
+fn ready_status() -> String {
+    "Ready · any key: sample · f: flip position · q / Esc / Ctrl+C: quit".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Dashboard, EYE_SCALE, FLAME_OUTLINE, POSTURE_FLOOR_Y, PostureGeometry, UserAction,
+        dashboard_info_lines, dashboard_report_lines, dashboard_timer_label,
+        format_capture_timestamp, next_position_selection, position_choice_line, posture_bounds,
+        render_posture_with_activity, user_action, write_terminal_line,
+    };
+    use crate::monitor::{DeskPosition, PairResult, PositionEstimate};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn position_selector_moves_with_arrows_and_marks_the_selection() {
+        assert_eq!(
+            next_position_selection(DeskPosition::Sitting, KeyCode::Down),
+            DeskPosition::Standing
+        );
+        assert_eq!(
+            next_position_selection(DeskPosition::Standing, KeyCode::Up),
+            DeskPosition::Sitting
+        );
+        assert_eq!(
+            next_position_selection(DeskPosition::Sitting, KeyCode::Enter),
+            DeskPosition::Sitting
+        );
+        assert!(
+            position_choice_line(DeskPosition::Standing, DeskPosition::Standing)
+                .spans
+                .iter()
+                .any(|span| span.content.contains('✓'))
+        );
+    }
+
+    #[test]
+    fn any_regular_key_requests_sampling_but_quit_keys_exit() {
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), false),
+            UserAction::Sample
+        );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false),
+            UserAction::Back
+        );
+        assert_eq!(
+            user_action(
+                KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+                false
+            ),
+            UserAction::Quit
+        );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), false),
+            UserAction::ToggleReport
+        );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), false),
+            UserAction::ForcePosition
+        );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE), false),
+            UserAction::ForcePosition
+        );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), false),
+            UserAction::Sample
+        );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), true),
+            UserAction::ScrollReportDown
+        );
+    }
+
+    #[test]
+    fn report_shows_last_analysis_details_or_explains_when_unavailable() {
+        let dashboard = Dashboard {
+            estimate: Some(PositionEstimate {
+                position: Some(DeskPosition::Standing),
+                pair_results: vec![
+                    PairResult {
+                        position: Some(DeskPosition::Sitting),
+                        dy: Some(-0.25),
+                        confidence: 0.4,
+                        impact_ratio_percent: Some(26.7),
+                    },
+                    PairResult {
+                        position: Some(DeskPosition::Standing),
+                        dy: Some(123456.5),
+                        confidence: 0.9,
+                        impact_ratio_percent: Some(60.0),
+                    },
+                    PairResult {
+                        position: None,
+                        dy: None,
+                        confidence: 0.2,
+                        impact_ratio_percent: Some(13.3),
+                    },
+                ],
+                sitting_votes: 2,
+                standing_votes: 3,
+                unavailable_pairs: 1,
+                total_pairs: 6,
+                median_dy: Some(1.25),
+                median_confidence: Some(0.75),
+            }),
+            ..Dashboard::default()
+        };
+        let report = dashboard_report_lines(&dashboard).join("\n");
+        assert!(report.contains("Result: standing"));
+        assert!(report.contains("Pair measurements: 6"));
+        assert!(report.contains("Median vertical shift: 1.25 px"));
+        assert!(report.contains("Median confidence: 0.750"));
+        assert!(
+            report.contains("Total impact: Standing 60.0% · Sitting 26.7% · unavailable 13.3%")
+        );
+        let table: Vec<_> = report.lines().filter(|line| line.contains(" | ")).collect();
+        let cells: Vec<Vec<_>> = table
+            .iter()
+            .map(|line| line.split('|').map(str::trim).collect())
+            .collect();
+        assert_eq!(
+            cells[0],
+            ["Pair", "Result", "Confidence", "Impact", "dy (px)"]
+        );
+        assert_eq!(cells[1], ["2", "standing", "0.900", "60.0%", "123456.50"]);
+        assert_eq!(cells[2], ["1", "sitting", "0.400", "26.7%", "-0.25"]);
+        assert_eq!(cells[3], ["3", "unavailable", "0.200", "13.3%", "n/a"]);
+        let separators = |line: &str| {
+            line.match_indices('|')
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        for row in &table[1..] {
+            assert_eq!(row.len(), table[0].len());
+            assert_eq!(separators(row), separators(table[0]));
+        }
+        assert!(report.contains("share of total confidence"));
+
+        let mut invalid_dashboard = dashboard;
+        let estimate = invalid_dashboard.estimate.as_mut().unwrap();
+        estimate.pair_results.push(PairResult {
+            position: None,
+            dy: Some(f64::INFINITY),
+            confidence: f64::NAN,
+            impact_ratio_percent: None,
+        });
+        let invalid_report = dashboard_report_lines(&invalid_dashboard);
+        let last_row = invalid_report
+            .iter()
+            .filter(|line| line.contains(" | "))
+            .last()
+            .unwrap();
+        assert_eq!(
+            last_row.split('|').map(str::trim).collect::<Vec<_>>(),
+            ["4", "unavailable", "n/a", "n/a", "n/a"]
+        );
+
+        let empty_report = dashboard_report_lines(&Dashboard::default()).join("\n");
+        assert!(empty_report.contains("No analysis has completed yet."));
+    }
+
+    #[test]
+    fn raw_terminal_output_uses_carriage_return_line_feed() {
+        let mut output = Vec::new();
+
+        write_terminal_line(&mut output, "sample complete").unwrap();
+
+        assert_eq!(output, b"sample complete\r\n");
+    }
+
+    #[test]
+    fn standing_desk_is_higher_than_sitting_desk_on_the_same_floor() {
+        let sitting = PostureGeometry::new(DeskPosition::Sitting);
+        let standing = PostureGeometry::new(DeskPosition::Standing);
+
+        assert!(standing.desktop_y > sitting.desktop_y);
+        assert!(standing.head_y > sitting.head_y);
+        assert!(sitting.desktop_y > POSTURE_FLOOR_Y);
+        assert!(standing.desktop_y > POSTURE_FLOOR_Y);
+        let sitting = posture_buffer(Some(DeskPosition::Sitting));
+        let standing = posture_buffer(Some(DeskPosition::Standing));
+        let last_drawn_row = |buffer: &Buffer| {
+            (0..buffer.area.height)
+                .rev()
+                .find(|&y| (0..buffer.area.width).any(|x| buffer[(x, y)].symbol() != " "))
+        };
+        assert_eq!(last_drawn_row(&sitting), last_drawn_row(&standing));
+    }
+
+    #[test]
+    fn flame_eye_is_mounted_above_the_desktop_in_both_positions() {
+        for position in [DeskPosition::Sitting, DeskPosition::Standing] {
+            let pose = PostureGeometry::new(position);
+            let (eye_x, _) = pose.eye_center();
+            assert!((16.0..84.0).contains(&eye_x));
+            for (x, y) in FLAME_OUTLINE {
+                assert!((-5.0..=8.0).contains(&y));
+                let (_, scaled_y) = pose.eye_point((x, y));
+                assert!(scaled_y > pose.desktop_y);
+                assert!(scaled_y < 80.0);
+            }
+            let buffer = posture_buffer(Some(position));
+            for color in [Color::Rgb(255, 90, 35), Color::Rgb(255, 179, 35)] {
+                assert!(
+                    buffer
+                        .content
+                        .iter()
+                        .any(|cell| cell.fg == color && cell.symbol() != " ")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flame_eye_fixture_is_a_y_with_a_shared_stem_and_two_side_branches() {
+        for position in [DeskPosition::Sitting, DeskPosition::Standing] {
+            let pose = PostureGeometry::new(position);
+            let (eye_x, eye_y) = pose.eye_center();
+            let left = pose.eye_fixture(-1.0);
+            let right = pose.eye_fixture(1.0);
+            assert_eq!(left[..2], right[..2]);
+            for side in [-1.0, 1.0] {
+                let fixture = pose.eye_fixture(side);
+                assert_eq!(fixture[0], (eye_x, pose.desktop_y));
+                assert_eq!(fixture[1].0, eye_x);
+                assert!(fixture[1].1 > pose.desktop_y && fixture[1].1 < eye_y);
+                assert_eq!(fixture[2], pose.eye_point((side * 6.0, 0.0)));
+                assert!((fixture[2].0 - eye_x) * side > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn flame_eye_shrinks_uniformly_in_both_positions() {
+        for position in [DeskPosition::Sitting, DeskPosition::Standing] {
+            let pose = PostureGeometry::new(position);
+            let (eye_x, eye_y) = pose.eye_center();
+            for (x, y) in FLAME_OUTLINE.into_iter().chain([(6.0, 0.0), (3.0, 3.0)]) {
+                let (scaled_x, scaled_y) = pose.eye_point((x, y));
+                assert!((scaled_x - eye_x - x * 0.85).abs() < 1e-9);
+                assert!((scaled_y - eye_y - y * 0.85).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn flame_eye_pupil_is_a_closed_slim_oval_in_both_positions() {
+        for position in [DeskPosition::Sitting, DeskPosition::Standing] {
+            let pose = PostureGeometry::new(position);
+            let (eye_x, eye_y) = pose.eye_center();
+            let pupil = pose.pupil_outline();
+            assert_eq!(pupil.first(), pupil.last());
+            assert!(pupil.iter().any(|(x, _)| *x < eye_x - 0.5));
+            assert!(pupil.iter().any(|(x, _)| *x > eye_x + 0.5));
+            assert!(pupil.iter().any(|(_, y)| *y < eye_y - 2.0));
+            assert!(pupil.iter().any(|(_, y)| *y > eye_y + 2.0));
+            for (x, y) in pupil {
+                assert!((x - eye_x).abs() <= 0.7 * EYE_SCALE + 1e-9);
+                let ellipse = ((x - eye_x) / (0.7 * EYE_SCALE)).powi(2)
+                    + ((y - eye_y) / (2.4 * EYE_SCALE)).powi(2);
+                assert!((ellipse - 1.0).abs() < 1e-9);
+            }
+        }
+    }
+
+    fn posture_buffer(position: Option<DeskPosition>) -> Buffer {
+        posture_buffer_with_activity(position, true)
+    }
+
+    fn posture_buffer_with_activity(position: Option<DeskPosition>, user_active: bool) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(80, 32)).unwrap();
+        terminal
+            .draw(|frame| render_posture_with_activity(frame, frame.area(), position, user_active))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn rear_view_has_two_shoulders_and_centers_the_person_at_the_desk() {
+        for (position, color) in [
+            (DeskPosition::Sitting, Color::Cyan),
+            (DeskPosition::Standing, Color::Green),
+        ] {
+            let pose = PostureGeometry::new(position);
+            let back = pose.back_outline();
+            for (left, right) in back.iter().zip(back.iter().rev()) {
+                assert_eq!(left.0 + right.0, 100.0);
+                assert_eq!(left.1, right.1);
+            }
+            assert!(back[2].0 < 50.0 && back[5].0 > 50.0);
+
+            let buffer = posture_buffer(Some(position));
+            let person_columns: Vec<_> = (0..buffer.area.width)
+                .filter(|&x| {
+                    (0..buffer.area.height).any(|y| {
+                        let cell = &buffer[(x, y)];
+                        cell.fg == color && cell.symbol() != " "
+                    })
+                })
+                .collect();
+            let left = *person_columns.first().unwrap();
+            let right = *person_columns.last().unwrap();
+            assert!((i32::from(left + right) - i32::from(buffer.area.width - 1)).abs() <= 2);
+        }
+    }
+
+    #[test]
+    fn posture_drawings_use_distinct_colored_braille_poses_and_an_unknown_state() {
+        let sitting = posture_buffer(Some(DeskPosition::Sitting));
+        let standing = posture_buffer(Some(DeskPosition::Standing));
+        assert_ne!(sitting, standing);
+        for (buffer, color) in [(&sitting, Color::Cyan), (&standing, Color::Green)] {
+            assert!(buffer.content.iter().any(|cell| {
+                cell.fg == color
+                    && cell
+                        .symbol()
+                        .chars()
+                        .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+            }));
+        }
+        let unknown = posture_buffer(None);
+        let text: String = unknown.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("awaiting estimate"));
+        assert!(
+            !unknown
+                .content
+                .iter()
+                .any(|cell| matches!(cell.fg, Color::Cyan | Color::Green))
+        );
+    }
+
+    #[test]
+    fn idle_posture_hides_person_but_keeps_chair_and_logo() {
+        let sitting = posture_buffer_with_activity(Some(DeskPosition::Sitting), false);
+        let standing = posture_buffer_with_activity(Some(DeskPosition::Standing), false);
+
+        assert_ne!(sitting, standing);
+        for buffer in [&sitting, &standing] {
+            assert!(buffer.content.iter().any(|cell| {
+                cell.fg == Color::Gray
+                    && cell
+                        .symbol()
+                        .chars()
+                        .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+            }));
+            assert!(
+                !buffer
+                    .content
+                    .iter()
+                    .any(|cell| matches!(cell.fg, Color::Cyan | Color::Green))
+            );
+            assert!(buffer.content.iter().any(|cell| {
+                matches!(cell.fg, Color::Rgb(255, 90, 35) | Color::Rgb(255, 179, 35))
+            }));
+        }
+        assert!(sitting.content.iter().any(|cell| {
+            cell.fg == Color::DarkGray
+                && cell
+                    .symbol()
+                    .chars()
+                    .any(|ch| ('\u{2801}'..='\u{28ff}').contains(&ch))
+        }));
+    }
+
+    #[test]
+    fn posture_viewport_preserves_proportions_and_centers_the_whole_scene() {
+        for (width, height) in [(80, 32), (160, 10), (10, 40), (1, 1)] {
+            let (x, y) = posture_bounds(Rect::new(0, 0, width, height));
+            assert!(x[0] <= 0.0 && x[1] >= 100.0);
+            assert!(y[0] <= 0.0 && y[1] >= 80.0);
+            assert!((x[0] + x[1] - 100.0).abs() < 1e-9);
+            assert!((y[0] + y[1] - 80.0).abs() < 1e-9);
+            let x_scale = (f64::from(width) * 2.0 - 1.0) / (x[1] - x[0]);
+            let y_scale = (f64::from(height) * 4.0 - 1.0) / (y[1] - y[0]);
+            assert!((x_scale - y_scale).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn posture_rendering_handles_tiny_and_empty_areas_without_drawing_outside_them() {
+        for position in [
+            None,
+            Some(DeskPosition::Sitting),
+            Some(DeskPosition::Standing),
+        ] {
+            for (width, height) in [(0, 0), (0, 2), (2, 0), (1, 1), (2, 2)] {
+                let mut terminal = Terminal::new(TestBackend::new(4, 4)).unwrap();
+                let area = Rect::new(1, 1, width, height);
+                terminal
+                    .draw(|frame| render_posture_with_activity(frame, area, position, true))
+                    .unwrap();
+                for y in 0..4 {
+                    for x in 0..4 {
+                        if x < area.x || x >= area.right() || y < area.y || y >= area.bottom() {
+                            assert_eq!(terminal.backend().buffer()[(x, y)].symbol(), " ");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_shows_estimate_stats_and_preserves_pose_when_uncertain() {
+        let dashboard = Dashboard {
+            position: Some(DeskPosition::Standing),
+            estimate: Some(PositionEstimate {
+                position: None,
+                pair_results: Vec::new(),
+                sitting_votes: 2,
+                standing_votes: 3,
+                unavailable_pairs: 1,
+                total_pairs: 6,
+                median_dy: Some(1.25),
+                median_confidence: Some(0.75),
+            }),
+            status: "uncertain sample".to_owned(),
+            ..Dashboard::default()
+        };
+        let output = dashboard_info_lines(&dashboard).join("\n");
+
+        assert!(output.contains("Estimate: uncertain"));
+        assert!(output.contains("sitting 2 · standing 3 · unavailable 1 / 6"));
+        assert!(output.contains("1.25 px"));
+    }
+
+    #[test]
+    fn dashboard_timer_label_formats_elapsed_minutes() {
+        let established_at = SystemTime::UNIX_EPOCH;
+        let dashboard = Dashboard {
+            position: Some(DeskPosition::Sitting),
+            position_established_at: Some(established_at),
+            ..Dashboard::default()
+        };
+
+        assert_eq!(
+            dashboard_timer_label(&dashboard, established_at + Duration::from_secs(45 * 60)),
+            Some("45 MIN".to_owned())
+        );
+        assert_eq!(
+            dashboard_timer_label(&dashboard, established_at + Duration::from_secs(30)),
+            Some("<1 MIN".to_owned())
+        );
+    }
+
+    #[test]
+    fn capture_status_reports_failure_and_last_success_timestamp() {
+        let captured_at = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        assert_eq!(format_capture_timestamp(None), "never");
+        assert_eq!(
+            format_capture_timestamp(Some(SystemTime::UNIX_EPOCH)),
+            "1970-01-01 00:00:00 UTC"
+        );
+
+        let dashboard = Dashboard {
+            last_capture_error: Some("camera unavailable".to_owned()),
+            last_successful_capture_at: Some(captured_at),
+            ..Dashboard::default()
+        };
+        assert_eq!(
+            super::dashboard_status_line(&dashboard),
+            "WARNING · last capture failed: camera unavailable"
+        );
+        assert_eq!(
+            format_capture_timestamp(dashboard.last_successful_capture_at),
+            "1970-01-01 02:46:40 UTC"
+        );
+    }
+}

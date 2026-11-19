@@ -18,7 +18,13 @@ pub struct CaptureBatch {
     pub elapsed: Duration,
 }
 
-pub fn capture_batch(device_index: i32) -> Result<CaptureBatch, Box<dyn Error>> {
+pub(crate) fn capture_batch(
+    device_index: i32,
+    mut should_cancel: impl FnMut() -> bool,
+) -> Result<CaptureBatch, Box<dyn Error>> {
+    if should_cancel() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into());
+    }
     if device_index < 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -40,6 +46,10 @@ pub fn capture_batch(device_index: i32) -> Result<CaptureBatch, Box<dyn Error>> 
         .into());
     }
 
+    if should_cancel() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into());
+    }
+
     let sample_interval = CAPTURE_DURATION / SAMPLE_COUNT as u32;
     let mut frames = Vec::with_capacity(SAMPLE_COUNT);
     let first_frame = read_frame(&mut camera, device_index)?;
@@ -52,7 +62,18 @@ pub fn capture_batch(device_index: i32) -> Result<CaptureBatch, Box<dyn Error>> 
     let mut next_sample_at = sample_interval;
 
     while started.elapsed() < CAPTURE_DURATION {
+        if should_cancel() {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into(),
+            );
+        }
         let frame = read_frame(&mut camera, device_index)?;
+
+        if should_cancel() {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into(),
+            );
+        }
 
         let elapsed = started.elapsed();
         if elapsed >= CAPTURE_DURATION {

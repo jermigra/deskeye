@@ -4,11 +4,10 @@ use std::{
 };
 
 use clap::{Parser, Subcommand, ValueEnum};
+use deskeye::cli;
 use deskeye_engine::{Analysis, ImagesLoaded, VerticalPixelDirection};
 
-mod camera;
 mod report;
-mod session;
 
 #[derive(Debug, Parser)]
 #[command(name = "deskeye", about = "Analyze desk-camera frame movement")]
@@ -61,6 +60,26 @@ enum Command {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    match Cli::parse().command {
+        Command::Compare {
+            reference,
+            comparison,
+            reference_position,
+            html_report,
+        } => {
+            init_tracing();
+            compare_frames(
+                &reference,
+                &comparison,
+                reference_position.expected_vertical_direction(),
+                html_report.as_deref(),
+            )
+        }
+        Command::Live { device } => cli::run_interactive(device),
+    }
+}
+
+fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -68,20 +87,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
         .with_writer(std::io::stderr)
         .init();
-    match Cli::parse().command {
-        Command::Compare {
-            reference,
-            comparison,
-            reference_position,
-            html_report,
-        } => compare_frames(
-            &reference,
-            &comparison,
-            reference_position.expected_vertical_direction(),
-            html_report.as_deref(),
-        ),
-        Command::Live { device } => session::run_interactive(device),
-    }
 }
 
 fn compare_frames(

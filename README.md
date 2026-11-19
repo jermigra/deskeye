@@ -6,12 +6,12 @@
 
 DeskEye is an experimental Ubuntu application intended to help break up long
 periods of sitting at a sit/stand desk. It uses a camera mounted on the desk to
-estimate desk position. **The current project implements image comparison,
-position calibration, and evaluation tools; scheduled sampling and desktop
-notifications are planned, not yet implemented.**
+estimate desk position. The CLI currently supports calibration and scheduled
+sampling; desktop frontends and reminders are planned, not yet implemented.
 
 Runtime camera frames must be processed locally and kept in memory, not saved.
-DeskEye tracks desk position, not whether a person is present.
+DeskEye tracks keyboard and pointer activity to pause the position timer when the
+user is away; it does not record keystrokes or track whether a person is present.
 
 ## Current status
 
@@ -20,7 +20,10 @@ position.
 
 The live command asks for the current desk position, captures 10 frames during a
 two-second window, and estimates subsequent samples relative to that calibration.
-Captured runtime frames are held in memory and are not saved by the application.
+It samples automatically every two minutes and also supports manual sampling.
+Calibration must be repeated each time the process starts: reference frames are
+held in memory and are not persisted. Captured runtime frames are never saved by
+the application.
 
 ## Product goals and roadmap
 
@@ -30,11 +33,13 @@ The initial goal is to help the creator break up long stretches of sitting while
 working at a sit/stand desk on Ubuntu. Future users and supported environments
 have not yet been defined.
 
-### Planned experience
+### Experience roadmap
 
-1. Sample the camera approximately once every two minutes and estimate desk
-   position.
-2. Count time in the sitting position even when the user is away from the desk.
+1. **Implemented in the live CLI:** sample the camera approximately once every
+   two minutes and estimate desk position.
+2. Count time in the sitting position while the user is active; after five
+   minutes without keyboard or pointer input, reset and pause the counter until
+   activity resumes.
 3. After 45 minutes sitting, send an Ubuntu notification, repeating every five
    minutes while the desk remains in that position.
 4. Stop reminders when standing is detected; a later sitting period starts a
@@ -50,6 +55,12 @@ Nix installed, enter it from the repository root:
 ```sh
 nix develop
 ```
+
+The root package provides a shared Rust library for monitoring and runtime
+orchestration, with the command-line interface as its first frontend. Camera
+capture currently uses Linux V4L2; other frontends and platform camera backends
+have not yet been implemented. There is no background service, so each running
+frontend owns its monitoring runtime.
 
 The repository is a Cargo workspace: the root package is the application,
 `crates/deskeye-engine` is its unpublished implementation crate, and
@@ -100,10 +111,22 @@ cargo run --locked --bin deskeye -- live --device 0
 
 Use another device index if the camera is not device `0`. Live capture uses
 Linux V4L2. The camera's default negotiated resolution is used, which may be
-lower than its maximum. Press any key to capture another sample and estimate
-position relative to calibration; press `q`, Escape, or Ctrl+C to quit. See
+lower than its maximum. After calibration, DeskEye samples automatically every
+two minutes. Press any key to request an immediate sample, or press `f` to flip
+the current position and relabel the rolling reference without a camera capture;
+press `q`, Escape, or Ctrl+C to quit. Live monitoring uses a fixed terminal dashboard with a person-only
+pose illustration for the last known desk position; uncertain estimates and
+sampling errors do not clear that position. Calibration is not saved, so a new
+process start asks for the current desk position again. See
 [Vertical Translation Detection](translation-detection.md) for how to interpret
 estimates and confidence.
+
+On X11, the live command checks desktop-wide keyboard/pointer idle time once per
+second through the XScreenSaver extension. After five minutes idle, the position
+timer resets to zero and remains paused until input resumes. Activity detection
+is isolated behind a provider interface for a future Wayland implementation; if
+the X11 display or extension is unavailable, DeskEye reports a warning and
+continues monitoring without inactivity resets.
 
 ## Evaluate labeled images
 
