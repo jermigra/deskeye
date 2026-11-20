@@ -1,12 +1,10 @@
-use super::{
-    TileMeasurements, TileVote,
-    constants::{MAX_MAGNITUDE_SPREAD_CONFIDENCE_PENALTY, MIN_MEANINGFUL_VERTICAL_SHIFT_PX},
-};
+use super::{AnalysisConfig, TileMeasurements, TileVote};
 
 pub(super) fn calculate(
     dy: Option<f64>,
     measurements: &[TileMeasurements],
     votes: &[TileVote],
+    config: &AnalysisConfig,
 ) -> f64 {
     let Some(dy) = dy.filter(|dy| dy.is_finite()) else {
         return 0.0;
@@ -26,7 +24,7 @@ pub(super) fn calculate(
         })
         .collect::<Vec<_>>();
 
-    let supports_meaningful_shift = dy.abs() >= MIN_MEANINGFUL_VERTICAL_SHIFT_PX;
+    let supports_meaningful_shift = dy.abs() >= config.min_meaningful_vertical_shift_px;
     let mut supporting_deviations = Vec::new();
     let mut support_weight = 0.0;
     let mut potential_support_weight = 0.0;
@@ -41,10 +39,10 @@ pub(super) fn calculate(
             continue;
         };
         let supports = if supports_meaningful_shift {
-            vote_dy.abs() >= MIN_MEANINGFUL_VERTICAL_SHIFT_PX
+            vote_dy.abs() >= config.min_meaningful_vertical_shift_px
                 && vote_dy.is_sign_positive() == dy.is_sign_positive()
         } else {
-            vote_dy.abs() < MIN_MEANINGFUL_VERTICAL_SHIFT_PX
+            vote_dy.abs() < config.min_meaningful_vertical_shift_px
         };
         let evidence_weight = vote.evidence_weight();
         if !supports || !evidence_weight.is_finite() || evidence_weight <= 0.0 {
@@ -68,7 +66,7 @@ pub(super) fn calculate(
     let spread_penalty = if tile_height > 0 {
         weighted_median(&supporting_deviations)
             .map(|mad| {
-                MAX_MAGNITUDE_SPREAD_CONFIDENCE_PENALTY
+                config.max_magnitude_spread_confidence_penalty
                     * (mad / f64::from(tile_height)).clamp(0.0, 1.0)
             })
             .unwrap_or(0.0)
@@ -121,6 +119,7 @@ fn weighted_median(values: &[(f64, f64)]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translation_detection::analysis::AnalysisConfig;
     use crate::translation_detection::analysis::{PhaseTranslation, ProfileTranslation};
 
     fn measurement(x: i32, width: i32) -> TileMeasurements {
@@ -165,7 +164,16 @@ mod tests {
             vote(None, 0.0),
         ];
 
-        assert!((calculate(Some(10.0), &measurements, &votes) - 0.25).abs() < 1e-12);
+        assert!(
+            (calculate(
+                Some(10.0),
+                &measurements,
+                &votes,
+                &AnalysisConfig::default()
+            ) - 0.25)
+                .abs()
+                < 1e-12
+        );
     }
 
     #[test]
@@ -174,13 +182,46 @@ mod tests {
         let measurements = [measurement.clone(), measurement];
         let votes = [vote(Some(10.0), 1.0); 2];
 
-        assert!((calculate(Some(10.0), &measurements, &votes) - 1.0).abs() < 1e-12);
+        assert!(
+            (calculate(
+                Some(10.0),
+                &measurements,
+                &votes,
+                &AnalysisConfig::default()
+            ) - 1.0)
+                .abs()
+                < 1e-12
+        );
     }
 
     #[test]
     fn unavailable_estimate_has_zero_confidence() {
         let measurements = [measurement(0, 10)];
         let votes = [vote(None, 0.0)];
-        assert_eq!(calculate(None, &measurements, &votes), 0.0);
+        assert_eq!(
+            calculate(None, &measurements, &votes, &AnalysisConfig::default()),
+            0.0
+        );
+    }
+
+    #[test]
+    fn configured_shift_threshold_changes_confidence_support_classification() {
+        let measurements = [measurement(0, 20)];
+        let votes = [vote(Some(0.0), 1.0)];
+        let config = AnalysisConfig {
+            min_meaningful_vertical_shift_px: 11.0,
+            ..AnalysisConfig::default()
+        };
+
+        assert!((calculate(Some(10.0), &measurements, &votes, &config) - 0.95).abs() < 1e-12);
+        assert_eq!(
+            calculate(
+                Some(10.0),
+                &measurements,
+                &votes,
+                &AnalysisConfig::default()
+            ),
+            0.0
+        );
     }
 }

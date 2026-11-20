@@ -14,12 +14,79 @@ use std::{
 use crate::{
     activity::{ActivitySource, X11ActivitySource},
     camera,
-    monitor::{CalibrationInfo, DeskPosition, Monitor, MonitorState, PositionEstimate},
+    monitor::{
+        CalibrationInfo, DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT, DeskPosition, Monitor,
+        MonitorState, PositionEstimate,
+    },
 };
+use deskeye_engine::AnalysisConfig;
 
-const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(120);
-const ACTIVITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeConfig {
+    pub device_index: i32,
+    pub sample_interval: Duration,
+    pub activity_poll_interval: Duration,
+    pub inactivity_timeout: Duration,
+    pub capture_duration: Duration,
+    pub sample_count: usize,
+    pub minimum_position_confidence_percent: f64,
+    pub analysis: AnalysisConfig,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            device_index: 0,
+            sample_interval: Duration::from_secs(120),
+            activity_poll_interval: Duration::from_secs(1),
+            inactivity_timeout: Duration::from_secs(300),
+            capture_duration: Duration::from_secs(2),
+            sample_count: 10,
+            minimum_position_confidence_percent: DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT,
+            analysis: AnalysisConfig::default(),
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.device_index < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "camera device index must be zero or greater",
+            ));
+        }
+        for (name, duration) in [
+            ("sample interval", self.sample_interval),
+            ("activity poll interval", self.activity_poll_interval),
+            ("inactivity timeout", self.inactivity_timeout),
+            ("camera capture duration", self.capture_duration),
+        ] {
+            if duration.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} must be greater than zero"),
+                ));
+            }
+        }
+        if self.sample_count == 0 || self.sample_count > u32::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "camera sample count must be between 1 and u32::MAX",
+            ));
+        }
+        if !self.minimum_position_confidence_percent.is_finite()
+            || !(0.0..=100.0).contains(&self.minimum_position_confidence_percent)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "minimum position confidence must be between 0 and 100 percent",
+            ));
+        }
+        self.analysis.validate()?;
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingKind {
@@ -39,6 +106,9 @@ pub enum RuntimeCommand {
     Calibrate(DeskPosition),
     SampleNow,
     ForceCurrentPosition,
+    PauseMonitoring,
+    ResumeMonitoring,
+    UpdateConfig(Box<RuntimeConfig>),
     Stop,
 }
 
@@ -79,6 +149,12 @@ pub enum RuntimeEvent {
     ActivityUnavailable {
         message: String,
     },
+    ConfigurationApplied {
+        camera_changed: bool,
+    },
+    ConfigurationRejected {
+        message: String,
+    },
     Stopped,
 }
 
@@ -94,13 +170,17 @@ pub struct MonitorRuntime {
 }
 
 impl MonitorRuntime {
-    /// Start monitoring with the standard two-minute sample interval.
+    /// Start monitoring with the default settings.
     pub fn start(device_index: i32) -> io::Result<Self> {
-        Self::start_with_interval(device_index, DEFAULT_SAMPLE_INTERVAL)
+        let config = RuntimeConfig {
+            device_index,
+            ..RuntimeConfig::default()
+        };
+        Self::start_with_config(config)
     }
 
-    fn start_with_interval(device_index: i32, interval: Duration) -> io::Result<Self> {
-        validate_interval(interval)?;
+    pub fn start_with_config(config: RuntimeConfig) -> io::Result<Self> {
+        config.validate()?;
 
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -108,7 +188,7 @@ impl MonitorRuntime {
         let worker_stop = Arc::clone(&stop_requested);
         let worker = thread::Builder::new()
             .name("deskeye-monitor".to_owned())
-            .spawn(move || run_worker(device_index, interval, command_rx, event_tx, worker_stop))?;
+            .spawn(move || run_worker(config, command_rx, event_tx, worker_stop))?;
 
         Ok(Self {
             commands: command_tx,
@@ -157,18 +237,21 @@ struct PendingCommands {
     calibration: Option<DeskPosition>,
     sample_now: bool,
     force_position: bool,
+    monitoring_paused: Option<bool>,
     stop: bool,
+    configuration: Option<RuntimeConfig>,
 }
 
 fn run_worker(
-    device_index: i32,
-    interval: Duration,
+    mut config: RuntimeConfig,
     commands: Receiver<RuntimeCommand>,
     events: Sender<RuntimeEvent>,
     stop_requested: Arc<AtomicBool>,
 ) {
-    let mut monitor = Monitor::new();
+    let mut monitor =
+        Monitor::with_config(config.minimum_position_confidence_percent, config.analysis);
     let mut next_sample_at = None;
+    let mut monitoring_paused = false;
     let mut pending = PendingCommands::default();
     let mut activity_source: Option<Box<dyn ActivitySource>> = None;
     let mut user_active = true;
@@ -192,6 +275,57 @@ fn run_worker(
             break;
         }
 
+        if let Some(paused) = pending.monitoring_paused.take() {
+            monitoring_paused = paused;
+            if paused {
+                pending.sample_now = false;
+                next_sample_at = None;
+            } else if monitor.calibration_info().is_some() {
+                // Start with a full interval after resuming instead of trying to
+                // catch up on samples skipped while monitoring was paused.
+                next_sample_at = Some(Instant::now() + config.sample_interval);
+            }
+        }
+
+        if let Some(updated) = pending.configuration.take() {
+            if let Err(error) = updated.validate() {
+                if !send_event(
+                    &events,
+                    RuntimeEvent::ConfigurationRejected {
+                        message: error.to_string(),
+                    },
+                ) {
+                    break;
+                }
+                continue;
+            }
+            let camera_changed = config.device_index != updated.device_index;
+            let had_calibration = monitor.calibration_info().is_some();
+            monitor.set_minimum_position_confidence(updated.minimum_position_confidence_percent);
+            monitor.set_analysis_config(updated.analysis);
+            config = updated;
+            next_activity_poll = Instant::now();
+            if camera_changed {
+                monitor.clear_calibration();
+                next_sample_at = None;
+            } else if !monitoring_paused && monitor.calibration_info().is_some() {
+                next_sample_at = Some(Instant::now() + config.sample_interval);
+            }
+            if !send_event(
+                &events,
+                RuntimeEvent::ConfigurationApplied { camera_changed },
+            ) {
+                break;
+            }
+            if camera_changed
+                && had_calibration
+                && !send_event(&events, RuntimeEvent::CalibrationRequired)
+            {
+                break;
+            }
+            continue;
+        }
+
         if pending.force_position {
             pending.force_position = false;
             if let Some(position) = monitor.force_opposite_position()
@@ -208,12 +342,11 @@ fn run_worker(
             continue;
         }
 
-        if let Some(position) = pending.calibration.take() {
+        if !monitoring_paused && let Some(position) = pending.calibration.take() {
             pending.sample_now = false;
             if !calibrate(
                 position,
-                device_index,
-                interval,
+                &config,
                 &mut monitor,
                 &events,
                 &stop_requested,
@@ -224,12 +357,11 @@ fn run_worker(
             continue;
         }
 
-        if pending.sample_now {
+        if pending.sample_now && !monitoring_paused {
             pending.sample_now = false;
             if !sample(
                 SamplingKind::Manual,
-                device_index,
-                interval,
+                &config,
                 &mut monitor,
                 &events,
                 &stop_requested,
@@ -244,7 +376,7 @@ fn run_worker(
             if let Some(source) = activity_source.as_mut() {
                 match source.idle_duration() {
                     Ok(idle) => {
-                        let active = is_user_active(idle);
+                        let active = is_user_active(idle, config.inactivity_timeout);
                         if active != user_active {
                             user_active = active;
                             monitor.set_position_timer_active(active);
@@ -261,7 +393,7 @@ fn run_worker(
                     }
                 }
             }
-            next_activity_poll = Instant::now() + ACTIVITY_POLL_INTERVAL;
+            next_activity_poll = Instant::now() + config.activity_poll_interval;
         }
 
         let sample_timeout = next_sample_at
@@ -272,11 +404,11 @@ fn run_worker(
         match commands.recv_timeout(timeout) {
             Ok(command) => accept_command(command, &mut pending, &stop_requested),
             Err(RecvTimeoutError::Timeout) => {
-                if next_sample_at.is_some_and(|deadline| Instant::now() >= deadline)
+                if !monitoring_paused
+                    && next_sample_at.is_some_and(|deadline| Instant::now() >= deadline)
                     && !sample(
                         SamplingKind::Scheduled,
-                        device_index,
-                        interval,
+                        &config,
                         &mut monitor,
                         &events,
                         &stop_requested,
@@ -300,12 +432,22 @@ fn accept_command(
 ) {
     match command {
         RuntimeCommand::Calibrate(position) => pending.calibration = Some(position),
-        RuntimeCommand::SampleNow => pending.sample_now = true,
+        RuntimeCommand::SampleNow => {
+            if pending.monitoring_paused != Some(true) {
+                pending.sample_now = true;
+            }
+        }
         RuntimeCommand::ForceCurrentPosition => pending.force_position = true,
+        RuntimeCommand::PauseMonitoring => {
+            pending.monitoring_paused = Some(true);
+            pending.sample_now = false;
+        }
+        RuntimeCommand::ResumeMonitoring => pending.monitoring_paused = Some(false),
         RuntimeCommand::Stop => {
             stop_requested.store(true, Ordering::Release);
             pending.stop = true;
         }
+        RuntimeCommand::UpdateConfig(config) => pending.configuration = Some(*config),
     }
 }
 
@@ -324,8 +466,7 @@ fn collect_pending(
 
 fn calibrate(
     position: DeskPosition,
-    device_index: i32,
-    interval: Duration,
+    config: &RuntimeConfig,
     monitor: &mut Monitor,
     events: &Sender<RuntimeEvent>,
     stop_requested: &AtomicBool,
@@ -340,7 +481,12 @@ fn calibrate(
         return false;
     }
 
-    let capture = camera::capture_batch(device_index, || stop_requested.load(Ordering::Acquire));
+    let capture = camera::capture_batch(
+        config.device_index,
+        config.capture_duration,
+        config.sample_count,
+        || stop_requested.load(Ordering::Acquire),
+    );
     if stop_requested.load(Ordering::Acquire) {
         return false;
     }
@@ -371,7 +517,10 @@ fn calibrate(
     match monitor.calibrate(position, capture.frames, capture.elapsed) {
         Ok(info) => {
             let completed_at = Instant::now();
-            *next_sample_at = Some(deadline_after_calibration(completed_at, interval));
+            *next_sample_at = Some(deadline_after_calibration(
+                completed_at,
+                config.sample_interval,
+            ));
             let state = monitor.state().clone();
             send_event(events, RuntimeEvent::CalibrationCompleted { info, state })
         }
@@ -394,8 +543,7 @@ fn calibrate(
 
 fn sample(
     kind: SamplingKind,
-    device_index: i32,
-    interval: Duration,
+    config: &RuntimeConfig,
     monitor: &mut Monitor,
     events: &Sender<RuntimeEvent>,
     stop_requested: &AtomicBool,
@@ -417,7 +565,12 @@ fn sample(
         return false;
     }
     let capture_started_at = Instant::now();
-    let capture = camera::capture_batch(device_index, || stop_requested.load(Ordering::Acquire));
+    let capture = camera::capture_batch(
+        config.device_index,
+        config.capture_duration,
+        config.sample_count,
+        || stop_requested.load(Ordering::Acquire),
+    );
     if stop_requested.load(Ordering::Acquire) {
         return false;
     }
@@ -442,12 +595,12 @@ fn sample(
     *next_sample_at = Some(deadline_after_sample(
         capture_started_at,
         completed_at,
-        interval,
+        config.sample_interval,
     ));
 
     match result {
         Ok((estimate, state)) => {
-            if estimate.has_confident_position(60.0) {
+            if estimate.has_confident_position(config.minimum_position_confidence_percent) {
                 send_event(events, RuntimeEvent::EstimateUpdated { estimate, state })
             } else {
                 *next_sample_at = None;
@@ -501,32 +654,17 @@ fn deadline_after_calibration(completed_at: Instant, interval: Duration) -> Inst
     completed_at + interval
 }
 
-fn validate_interval(interval: Duration) -> io::Result<()> {
-    if interval.is_zero() {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "sample interval must be greater than zero",
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-fn is_user_active(idle: Duration) -> bool {
-    idle < INACTIVITY_TIMEOUT
+fn is_user_active(idle: Duration, inactivity_timeout: Duration) -> bool {
+    idle < inactivity_timeout
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io,
-        time::{Duration, Instant},
-    };
+    use std::time::{Duration, Instant};
 
     use super::{
-        MonitorRuntime, PendingCommands, RuntimeCommand, RuntimeEvent, SamplingKind,
-        accept_command, deadline_after_calibration, deadline_after_sample, is_user_active,
-        validate_interval,
+        MonitorRuntime, PendingCommands, RuntimeCommand, accept_command,
+        deadline_after_calibration, deadline_after_sample, is_user_active,
     };
     use crate::monitor::DeskPosition;
     use std::sync::atomic::AtomicBool;
@@ -592,6 +730,28 @@ mod tests {
     }
 
     #[test]
+    fn pausing_clears_pending_manual_samples_and_ignores_new_sample_requests() {
+        let mut pending = PendingCommands::default();
+        let stop_requested = AtomicBool::new(false);
+        accept_command(RuntimeCommand::SampleNow, &mut pending, &stop_requested);
+        accept_command(RuntimeCommand::PauseMonitoring, &mut pending, &stop_requested);
+        accept_command(RuntimeCommand::SampleNow, &mut pending, &stop_requested);
+
+        assert_eq!(pending.monitoring_paused, Some(true));
+        assert!(!pending.sample_now);
+    }
+
+    #[test]
+    fn resume_replaces_pending_pause() {
+        let mut pending = PendingCommands::default();
+        let stop_requested = AtomicBool::new(false);
+        accept_command(RuntimeCommand::PauseMonitoring, &mut pending, &stop_requested);
+        accept_command(RuntimeCommand::ResumeMonitoring, &mut pending, &stop_requested);
+
+        assert_eq!(pending.monitoring_paused, Some(false));
+    }
+
+    #[test]
     fn repeated_force_position_commands_coalesce() {
         let mut pending = PendingCommands::default();
         let stop_requested = AtomicBool::new(false);
@@ -636,57 +796,53 @@ mod tests {
     }
 
     #[test]
-    fn interval_must_be_nonzero() {
-        assert_eq!(
-            validate_interval(Duration::ZERO).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert!(validate_interval(Duration::from_secs(1)).is_ok());
+    fn runtime_config_rejects_zero_intervals() {
+        let config = super::RuntimeConfig {
+            sample_interval: Duration::ZERO,
+            ..super::RuntimeConfig::default()
+        };
+        assert!(config.validate().is_err());
+        assert!(super::RuntimeConfig::default().validate().is_ok());
     }
 
     #[test]
     fn user_becomes_inactive_at_five_minutes_without_input() {
-        assert!(is_user_active(Duration::from_secs(299)));
-        assert!(!is_user_active(Duration::from_secs(300)));
-        assert!(!is_user_active(Duration::from_secs(301)));
+        let timeout = Duration::from_secs(300);
+        assert!(is_user_active(Duration::from_secs(299), timeout));
+        assert!(!is_user_active(Duration::from_secs(300), timeout));
+        assert!(!is_user_active(Duration::from_secs(301), timeout));
     }
 
     #[test]
-    fn worker_requests_calibration_and_reports_capture_failure_without_operation_error() {
-        let mut runtime = MonitorRuntime::start(-1).unwrap();
-        assert!(matches!(
-            runtime.recv_timeout(Duration::from_secs(1)).unwrap(),
-            RuntimeEvent::CalibrationRequired
-        ));
+    fn runtime_rejects_invalid_camera_device_index() {
+        assert_eq!(
+            MonitorRuntime::start(-1).err().unwrap().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
 
-        runtime
-            .send(RuntimeCommand::Calibrate(DeskPosition::Sitting))
-            .unwrap();
-        let event = runtime.recv_timeout(Duration::from_secs(1)).unwrap();
-        let event = if matches!(event, RuntimeEvent::ActivityUnavailable { .. }) {
-            runtime.recv_timeout(Duration::from_secs(1)).unwrap()
-        } else {
-            event
+    #[test]
+    fn live_configuration_update_is_acknowledged_by_the_worker() {
+        let mut runtime = MonitorRuntime::start(0).unwrap();
+        let _ = runtime.recv_timeout(Duration::from_secs(1)).unwrap();
+        let updated = super::RuntimeConfig {
+            sample_interval: Duration::from_secs(90),
+            ..super::RuntimeConfig::default()
         };
-        assert!(matches!(
-            event,
-            RuntimeEvent::SamplingStarted {
-                kind: SamplingKind::Calibration
-            }
-        ));
-        assert!(matches!(
-            runtime.recv_timeout(Duration::from_secs(1)).unwrap(),
-            RuntimeEvent::CaptureFailed {
-                operation: super::Operation::Calibration,
-                state,
-            } if state.last_capture_error.is_some()
-        ));
-        assert!(matches!(
-            runtime.recv_timeout(Duration::from_secs(1)).unwrap(),
-            RuntimeEvent::CalibrationRequired
-        ));
+        runtime
+            .send(RuntimeCommand::UpdateConfig(Box::new(updated)))
+            .unwrap();
 
+        loop {
+            if matches!(
+                runtime.recv_timeout(Duration::from_secs(1)).unwrap(),
+                super::RuntimeEvent::ConfigurationApplied {
+                    camera_changed: false
+                }
+            ) {
+                break;
+            }
+        }
         runtime.stop();
-        assert!(matches!(runtime.try_recv(), Ok(RuntimeEvent::Stopped)));
     }
 }

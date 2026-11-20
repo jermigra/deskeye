@@ -119,7 +119,49 @@ pose illustration for the last known desk position; uncertain estimates and
 sampling errors do not clear that position. Calibration is not saved, so a new
 process start asks for the current desk position again. See
 [Vertical Translation Detection](translation-detection.md) for how to interpret
-estimates and confidence.
+estimates and confidence. Press `c` in the dashboard or from the initial
+calibration prompt to configure live settings. The settings screen has **General**
+and **Algorithm** tabs (switch with Tab), grouped settings, and a details panel.
+Use Up/Down to select, Left/Right or `+`/`-` to adjust, and Enter to type a number
+directly. Press `s` to save and apply, `d` to reset after confirmation, and
+Escape to cancel (with confirmation if there are unsaved changes). Switching
+camera devices clears the old calibration and asks you to calibrate again.
+
+Live monitoring reads optional TOML settings from
+`$XDG_CONFIG_HOME/deskeye/config.toml` (or `~/.config/deskeye/config.toml`). A
+missing default file uses the built-in defaults. Pass `--config PATH` to select
+an explicit file; `--device INDEX` overrides its camera device setting. For
+example:
+
+```toml
+[camera]
+device_index = 0
+capture_duration_ms = 2000
+sample_count = 10
+
+[runtime]
+sample_interval_secs = 120
+activity_poll_interval_ms = 1000
+inactivity_timeout_secs = 300
+
+[monitor]
+minimum_position_confidence_percent = 60.0
+
+[algorithm]
+base_tile_columns = 4
+base_tile_rows = 2
+tile_stride_divisor = 2
+profile_strips_per_tile = 4
+min_meaningful_vertical_shift_px = 3.0
+```
+
+All sections and keys are optional; omitted values use defaults. Durations must
+be positive, sample count must be positive, and confidence must be between 0 and
+100. Algorithm settings cover tile layout, profile matching, vote weights, and
+confidence thresholds; the TUI's **Algorithm** tab exposes each setting. Unknown
+keys are rejected to catch typos. The `compare` command and developer reports
+continue to use engine defaults unless they explicitly provide an
+`AnalysisConfig` through the Rust API.
 
 On X11, the live command checks desktop-wide keyboard/pointer idle time once per
 second through the XScreenSaver extension. After five minutes idle, the position
@@ -145,7 +187,7 @@ cargo run --locked -p dy-report -- \
 The tool evaluates both reference directions for every non-identical frame pair
 because direction-aware voting makes pair order relevant. The pair-level CSV
 includes the signed displacement, relative confidence, and outcome. Report
-classification uses a fixed 3 px shift threshold. Engine diagnostics expose its
+classification uses the default 3 px shift threshold. Engine diagnostics expose its
 tile, profile-strip, phase, and vote measurements; the application renders them
 in the optional HTML report. Horizontal-motion weighting always accounts for phase-correlation
 reliability: weak phase responses reduce the influence of the horizontal-motion

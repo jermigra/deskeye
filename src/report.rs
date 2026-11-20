@@ -57,6 +57,12 @@ fn render_html(
     let comparison_grid = tile_grid(comparison, tiles, "Comparison image with tile boundaries")?;
     let total_weight: f64 = tiles.iter().map(|tile| tile.vote.estimate_weight).sum();
     let estimate = analysis.estimate();
+    let shift_threshold = estimate.minimum_meaningful_shift_px();
+    let shift_threshold = if shift_threshold.fract() == 0.0 {
+        format!("{shift_threshold:.0}")
+    } else {
+        shift_threshold.to_string()
+    };
     let mut html = String::with_capacity(32_768);
     html.push_str(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -71,7 +77,7 @@ fn render_html(
          <b>Expected direction:</b> {:?}</p><p><span class=\"badge\">dy: {}</span>\
          <span class=\"badge\">confidence: {:.3}</span>\
          <span class=\"badge\">meaningful shift: {}</span>\
-         <span class=\"badge\">meaningful-shift threshold: 3 px</span></p>\
+         <span class=\"badge\">meaningful-shift threshold: {} px</span></p>\
          <p class=\"muted\">Confidence is a relative score, not a probability. Tile windows overlap; their weights are correlated evidence, not independent votes.</p>",
         escape_html(reference_label),
         escape_html(comparison_label),
@@ -82,6 +88,7 @@ fn render_html(
             .has_vertical_shift()
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unavailable".to_owned()),
+        shift_threshold,
     )?;
 
     write!(

@@ -2,7 +2,7 @@ use std::io;
 
 use opencv::{core, core::Mat, prelude::MatTraitConst};
 
-use super::constants::{BASE_TILE_COLUMNS, BASE_TILE_ROWS, TILE_STRIDE_DIVISOR};
+use super::AnalysisConfig;
 
 pub(super) struct Tile {
     pub(super) bounds: core::Rect,
@@ -40,6 +40,7 @@ struct TilePosition {
 pub(super) fn split_into_pairs(
     reference: &Mat,
     comparison: &Mat,
+    config: &AnalysisConfig,
 ) -> Result<Vec<TilePair>, Box<dyn std::error::Error>> {
     if reference.size()? != comparison.size()? {
         return Err(io::Error::new(
@@ -50,8 +51,8 @@ pub(super) fn split_into_pairs(
     }
 
     let image_size = reference.size()?;
-    let tile_width = image_size.width / BASE_TILE_COLUMNS;
-    let tile_height = image_size.height / BASE_TILE_ROWS;
+    let tile_width = image_size.width / config.base_tile_columns;
+    let tile_height = image_size.height / config.base_tile_rows;
     if tile_width < 2 || tile_height < 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -60,8 +61,8 @@ pub(super) fn split_into_pairs(
         .into());
     }
 
-    let x_starts = overlapping_starts(image_size.width, tile_width);
-    let y_starts = overlapping_starts(image_size.height, tile_height);
+    let x_starts = overlapping_starts(image_size.width, tile_width, config.tile_stride_divisor);
+    let y_starts = overlapping_starts(image_size.height, tile_height, config.tile_stride_divisor);
     let rows = y_starts.len();
     let positions = y_starts
         .iter()
@@ -97,9 +98,9 @@ fn extract_tile(image: &Mat, bounds: core::Rect) -> opencv::Result<Tile> {
     Ok(Tile { bounds, pixels })
 }
 
-fn overlapping_starts(image_extent: i32, tile_extent: i32) -> Vec<i32> {
+fn overlapping_starts(image_extent: i32, tile_extent: i32, stride_divisor: i32) -> Vec<i32> {
     let last_start = image_extent - tile_extent;
-    let stride = (tile_extent / TILE_STRIDE_DIVISOR).max(1);
+    let stride = (tile_extent / stride_divisor).max(1);
     let mut starts = Vec::new();
     let mut start = 0;
 
@@ -117,13 +118,14 @@ fn overlapping_starts(image_extent: i32, tile_extent: i32) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::split_into_pairs;
+    use crate::translation_detection::analysis::AnalysisConfig;
     use opencv::{core, prelude::MatTraitConst};
 
     #[test]
     fn overlapping_tile_grid_covers_image_edges() -> Result<(), Box<dyn std::error::Error>> {
         let image =
             core::Mat::new_rows_cols_with_default(480, 640, core::CV_8UC1, core::Scalar::all(0.0))?;
-        let pairs = split_into_pairs(&image, &image)?;
+        let pairs = split_into_pairs(&image, &image, &AnalysisConfig::default())?;
 
         assert_eq!(pairs.len(), 21);
         assert!(pairs.iter().all(|pair| pair.has_matching_geometry()));

@@ -8,7 +8,10 @@ use std::{
 
 use opencv::{core::Mat, prelude::MatTraitConst};
 
+use deskeye_engine::AnalysisConfig;
 use deskeye_engine::{Analysis, ImagesLoaded, VerticalPixelDirection};
+
+pub const DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT: f64 = 60.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeskPosition {
@@ -79,7 +82,11 @@ impl Calibration {
         })
     }
 
-    fn estimate(&self, current_frames: &[Mat]) -> Result<PositionEstimate, Box<dyn Error>> {
+    fn estimate(
+        &self,
+        current_frames: &[Mat],
+        config: &AnalysisConfig,
+    ) -> Result<PositionEstimate, Box<dyn Error>> {
         if current_frames.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -87,7 +94,7 @@ impl Calibration {
             )
             .into());
         }
-        estimate_position(self, current_frames)
+        estimate_position(self, current_frames, config)
     }
 }
 
@@ -181,16 +188,62 @@ pub struct MonitorState {
 }
 
 /// Owns the in-memory reference frames and tracks the current inferred desk state.
-#[derive(Default)]
 pub struct Monitor {
     calibration: Option<Calibration>,
     state: MonitorState,
     position_timer_paused: bool,
+    minimum_position_confidence_percent: f64,
+    analysis_config: AnalysisConfig,
+}
+
+impl Default for Monitor {
+    fn default() -> Self {
+        Self {
+            calibration: None,
+            state: MonitorState::default(),
+            position_timer_paused: false,
+            minimum_position_confidence_percent: DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT,
+            analysis_config: AnalysisConfig::default(),
+        }
+    }
 }
 
 impl Monitor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_minimum_position_confidence(minimum_percent: f64) -> Self {
+        Self {
+            minimum_position_confidence_percent: minimum_percent,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_minimum_position_confidence(&mut self, minimum_percent: f64) {
+        self.minimum_position_confidence_percent = minimum_percent;
+    }
+
+    pub fn with_config(minimum_percent: f64, analysis_config: AnalysisConfig) -> Self {
+        Self {
+            minimum_position_confidence_percent: minimum_percent,
+            analysis_config,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_analysis_config(&mut self, analysis_config: AnalysisConfig) {
+        self.analysis_config = analysis_config;
+    }
+
+    /// Clear camera-derived state after switching to a different camera.
+    pub fn clear_calibration(&mut self) {
+        self.calibration = None;
+        self.state.calibration_position = None;
+        self.state.last_known_position = None;
+        self.state.position_established_at = None;
+        self.state.latest_estimate = None;
+        self.state.last_error = None;
     }
 
     pub fn state(&self) -> &MonitorState {
@@ -280,7 +333,7 @@ impl Monitor {
     }
 
     /// Estimate from a newly captured batch and promote it to the rolling reference
-    /// only when the leading position has at least 60% of positional confidence.
+    /// only when the leading position reaches the configured confidence threshold.
     pub fn sample(&mut self, current_frames: &[Mat]) -> Result<PositionEstimate, Box<dyn Error>> {
         let Some(calibration) = self.calibration.as_ref() else {
             let error: Box<dyn Error> = io::Error::new(
@@ -293,7 +346,7 @@ impl Monitor {
         };
 
         let previous_position = calibration.position;
-        let estimate = match calibration.estimate(current_frames) {
+        let estimate = match calibration.estimate(current_frames, &self.analysis_config) {
             Ok(estimate) => estimate,
             Err(error) => {
                 self.state.last_error = Some(error.to_string());
@@ -301,7 +354,7 @@ impl Monitor {
             }
         };
         self.apply_estimate(estimate.clone());
-        if estimate.has_confident_position(60.0) {
+        if estimate.has_confident_position(self.minimum_position_confidence_percent) {
             let position = estimate
                 .position
                 .expect("confident estimate has a position");
@@ -336,7 +389,7 @@ impl Monitor {
     }
 
     fn apply_estimate(&mut self, estimate: PositionEstimate) {
-        if estimate.has_confident_position(60.0)
+        if estimate.has_confident_position(self.minimum_position_confidence_percent)
             && let Some(position) = estimate.position
             && self.state.last_known_position != Some(position)
         {
@@ -355,6 +408,7 @@ impl Monitor {
 fn estimate_position(
     calibration: &Calibration,
     current_frames: &[Mat],
+    config: &AnalysisConfig,
 ) -> Result<PositionEstimate, Box<dyn Error>> {
     let expected_direction = match calibration.position {
         DeskPosition::Sitting => VerticalPixelDirection::Down,
@@ -366,7 +420,7 @@ fn estimate_position(
     for reference in &calibration.reference_frames {
         for current in current_frames {
             let analysis = Analysis::<ImagesLoaded>::from_mats(reference, current)?
-                .analyze(expected_direction)?;
+                .analyze_with_config(expected_direction, config)?;
             let estimate = analysis.estimate();
             measurements.push(PairMeasurement {
                 has_vertical_shift: estimate.has_vertical_shift(),
@@ -497,8 +551,8 @@ mod tests {
     };
 
     use super::{
-        Calibration, DeskPosition, Monitor, MonitorState, PairMeasurement, PairResult,
-        PositionEstimate, aggregate_measurements, median,
+        AnalysisConfig, Calibration, DeskPosition, Monitor, MonitorState, PairMeasurement,
+        PairResult, PositionEstimate, aggregate_measurements, median,
     };
     use opencv::{core::Mat, imgcodecs, prelude::MatTraitConst};
 
@@ -608,6 +662,8 @@ mod tests {
                 ..MonitorState::default()
             },
             position_timer_paused: false,
+            minimum_position_confidence_percent: 60.0,
+            analysis_config: AnalysisConfig::default(),
         };
         let estimate = aggregate_measurements(
             DeskPosition::Sitting,
@@ -698,7 +754,7 @@ mod tests {
         let standing = load_fixture("standing_bg_only.jpg")?;
         let calibration = calibration(DeskPosition::Sitting, sitting)?;
 
-        let estimate = calibration.estimate(&[standing])?;
+        let estimate = calibration.estimate(&[standing], &AnalysisConfig::default())?;
 
         assert_eq!(estimate.position, Some(DeskPosition::Standing));
         Ok(())
@@ -710,7 +766,7 @@ mod tests {
         let standing = load_fixture("standing_bg_only.jpg")?;
         let calibration = calibration(DeskPosition::Standing, standing)?;
 
-        let estimate = calibration.estimate(&[sitting])?;
+        let estimate = calibration.estimate(&[sitting], &AnalysisConfig::default())?;
 
         assert_eq!(estimate.position, Some(DeskPosition::Sitting));
         Ok(())
@@ -797,6 +853,21 @@ mod tests {
     }
 
     #[test]
+    fn clearing_calibration_removes_camera_derived_state() -> Result<(), Box<dyn Error>> {
+        let sitting = load_fixture("sitting_bg_only.jpg")?;
+        let mut monitor = Monitor::new();
+        monitor.calibrate(DeskPosition::Sitting, vec![sitting], Duration::ZERO)?;
+        monitor.clear_calibration();
+
+        assert!(monitor.calibration_info().is_none());
+        assert_eq!(monitor.state().calibration_position, None);
+        assert_eq!(monitor.state().last_known_position, None);
+        assert_eq!(monitor.state().position_established_at, None);
+        assert_eq!(monitor.state().latest_estimate, None);
+        Ok(())
+    }
+
+    #[test]
     fn forcing_position_respects_paused_timer() -> Result<(), Box<dyn Error>> {
         let sitting = load_fixture("sitting_bg_only.jpg")?;
         let mut monitor = Monitor::new();
@@ -823,6 +894,8 @@ mod tests {
             calibration: None,
             state,
             position_timer_paused: false,
+            minimum_position_confidence_percent: 60.0,
+            analysis_config: AnalysisConfig::default(),
         };
 
         monitor.apply_estimate(estimate(None));

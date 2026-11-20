@@ -1,13 +1,6 @@
 use opencv::{core, core::Mat, prelude::MatTraitConst};
 
-use super::{
-    ProfileTranslation,
-    constants::{
-        MAX_PROFILE_SHIFT_FRACTION, MIN_PROFILE_OVERLAP_FRACTION, PROFILE_OVERLAP_SCORE_EXPONENT,
-        PROFILE_STRIPS_PER_TILE, SUBPIXEL_OFFSET_LIMIT,
-    },
-    tile::TilePair,
-};
+use super::{AnalysisConfig, ProfileTranslation, tile::TilePair};
 
 #[derive(Clone, Copy)]
 struct ProfileMatch {
@@ -28,10 +21,14 @@ pub(super) struct ProfileEstimate {
 
 pub(super) fn estimate_profile_translation(
     tile_pair: &TilePair,
+    config: &AnalysisConfig,
 ) -> opencv::Result<ProfileEstimate> {
     let tile_width = tile_pair.reference.bounds.width;
     let tile_height = tile_pair.reference.bounds.height;
-    let strip_count = PROFILE_STRIPS_PER_TILE.min(tile_width as usize).max(1);
+    let strip_count = config
+        .profile_strips_per_tile
+        .min(tile_width as usize)
+        .max(1);
     let mut strip_estimates = Vec::with_capacity(strip_count);
     let mut strips = Vec::with_capacity(strip_count);
 
@@ -47,7 +44,7 @@ pub(super) fn estimate_profile_translation(
             row_mean_profile(&tile_pair.reference.pixels, x_start, strip_width)?;
         let comparison_profile =
             row_mean_profile(&tile_pair.comparison.pixels, x_start, strip_width)?;
-        let estimate = correlate_profiles(&reference_profile, &comparison_profile);
+        let estimate = correlate_profiles(&reference_profile, &comparison_profile, config);
         strips.push(ProfileStripMeasurement {
             bounds: core::Rect::new(
                 tile_pair.reference.bounds.x + x_start,
@@ -97,14 +94,18 @@ fn row_mean_profile(image: &Mat, x_start: i32, width: i32) -> opencv::Result<Vec
     Ok(profile)
 }
 
-fn correlate_profiles(reference: &[f64], comparison: &[f64]) -> Option<ProfileMatch> {
+fn correlate_profiles(
+    reference: &[f64],
+    comparison: &[f64],
+    config: &AnalysisConfig,
+) -> Option<ProfileMatch> {
     if reference.len() != comparison.len() || reference.len() < 2 {
         return None;
     }
 
     let length = reference.len() as isize;
-    let max_shift = (length as f64 * MAX_PROFILE_SHIFT_FRACTION).floor() as isize;
-    let min_overlap = (length as f64 * MIN_PROFILE_OVERLAP_FRACTION).ceil() as usize;
+    let max_shift = (length as f64 * config.max_profile_shift_fraction).floor() as isize;
+    let min_overlap = (length as f64 * config.min_profile_overlap_fraction).ceil() as usize;
     let mut scores = Vec::with_capacity((max_shift * 2 + 1) as usize);
 
     for shift in -max_shift..=max_shift {
@@ -140,7 +141,7 @@ fn correlate_profiles(reference: &[f64], comparison: &[f64]) -> Option<ProfileMa
         let correlation = covariance / (reference_variance * comparison_variance).sqrt();
         let overlap_fraction = overlap as f64 / reference.len() as f64;
         scores.push(Some(
-            correlation * overlap_fraction.powf(PROFILE_OVERLAP_SCORE_EXPONENT),
+            correlation * overlap_fraction.powf(config.profile_overlap_score_exponent),
         ));
     }
 
@@ -158,7 +159,7 @@ fn correlate_profiles(reference: &[f64], comparison: &[f64]) -> Option<ProfileMa
                 let denominator = left - 2.0 * response + right;
                 if denominator.abs() > f64::EPSILON {
                     (0.5 * (left - right) / denominator)
-                        .clamp(-SUBPIXEL_OFFSET_LIMIT, SUBPIXEL_OFFSET_LIMIT)
+                        .clamp(-config.subpixel_offset_limit, config.subpixel_offset_limit)
                 } else {
                     0.0
                 }
@@ -193,6 +194,7 @@ mod tests {
         prelude::{MatTrait, MatTraitConst},
     };
 
+    use crate::translation_detection::analysis::AnalysisConfig;
     use crate::translation_detection::analysis::tile::{Tile, TilePair};
 
     fn row_patterned_image(width: i32, height: i32) -> opencv::Result<Mat> {
@@ -246,7 +248,7 @@ mod tests {
         let comparison = translate_down(&reference, 11)?;
         let pair = tile_pair(reference, comparison);
 
-        let estimate = estimate_profile_translation(&pair)?
+        let estimate = estimate_profile_translation(&pair, &AnalysisConfig::default())?
             .translation
             .expect("profiles should be usable");
         assert!((estimate.dy - 11.0).abs() < 1.5);
@@ -259,9 +261,24 @@ mod tests {
     fn flat_profiles_have_no_measurement() -> opencv::Result<()> {
         let flat = Mat::new_rows_cols_with_default(64, 64, core::CV_8UC1, Scalar::all(80.0))?;
         let pair = tile_pair(flat.try_clone()?, flat);
-        let estimate = estimate_profile_translation(&pair)?;
+        let estimate = estimate_profile_translation(&pair, &AnalysisConfig::default())?;
         assert!(estimate.translation.is_none());
         assert!(estimate.strips.iter().all(|strip| strip.profile.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_profile_strip_count_is_respected() -> opencv::Result<()> {
+        let image = row_patterned_image(256, 192)?;
+        let pair = tile_pair(image.try_clone()?, image);
+        let config = AnalysisConfig {
+            profile_strips_per_tile: 2,
+            ..AnalysisConfig::default()
+        };
+
+        let result = estimate_profile_translation(&pair, &config)?;
+
+        assert_eq!(result.strips.len(), 2);
         Ok(())
     }
 }

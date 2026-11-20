@@ -1,9 +1,9 @@
-use super::TileVote;
+use super::{AnalysisConfig, TileVote};
 
-pub(super) fn weighted_median(votes: &[TileVote]) -> Option<f64> {
+pub(super) fn weighted_median(votes: &[TileVote], config: &AnalysisConfig) -> Option<f64> {
     let mut sorted: Vec<_> = votes
         .iter()
-        .filter_map(|vote| vote.dy.map(|dy| (dy, vote.estimate_weight())))
+        .filter_map(|vote| vote.dy.map(|dy| (dy, vote.estimate_weight(config))))
         .filter(|(dy, weight)| dy.is_finite() && weight.is_finite() && *weight > 0.0)
         .collect();
     if sorted.is_empty() {
@@ -40,6 +40,7 @@ pub(super) fn weighted_median(votes: &[TileVote]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::translation_detection::analysis::AnalysisConfig;
 
     fn vote(dy: Option<f64>, weight: f64) -> TileVote {
         let evidence_weight = if dy.is_some_and(|dy| dy.abs() < 3.0) {
@@ -65,13 +66,19 @@ mod tests {
             vote(Some(200.0), 0.1),
         ];
 
-        assert_eq!(weighted_median(&votes), Some(12.0));
+        assert_eq!(
+            weighted_median(&votes, &AnalysisConfig::default()),
+            Some(12.0)
+        );
     }
 
     #[test]
     fn weighted_median_averages_an_exact_half_weight_tie() {
         let votes = [vote(Some(10.0), 1.0), vote(Some(12.0), 1.0)];
-        assert_eq!(weighted_median(&votes), Some(11.0));
+        assert_eq!(
+            weighted_median(&votes, &AnalysisConfig::default()),
+            Some(11.0)
+        );
     }
 
     #[test]
@@ -84,7 +91,10 @@ mod tests {
             vote(Some(10.0), 1.0),
         ];
 
-        assert_eq!(weighted_median(&votes), Some(0.0));
+        assert_eq!(
+            weighted_median(&votes, &AnalysisConfig::default()),
+            Some(0.0)
+        );
     }
 
     #[test]
@@ -96,7 +106,10 @@ mod tests {
             vote(Some(8.0), 1.0),
         ];
 
-        assert_eq!(weighted_median(&votes), Some(8.0));
+        assert_eq!(
+            weighted_median(&votes, &AnalysisConfig::default()),
+            Some(8.0)
+        );
     }
 
     #[test]
@@ -107,6 +120,6 @@ mod tests {
             vote(Some(3.0), 0.0),
         ];
 
-        assert_eq!(weighted_median(&votes), None);
+        assert_eq!(weighted_median(&votes, &AnalysisConfig::default()), None);
     }
 }

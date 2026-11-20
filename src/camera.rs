@@ -10,9 +10,6 @@ use opencv::{
     videoio,
 };
 
-const CAPTURE_DURATION: Duration = Duration::from_secs(2);
-const SAMPLE_COUNT: usize = 10;
-
 pub struct CaptureBatch {
     pub frames: Vec<Mat>,
     pub elapsed: Duration,
@@ -20,6 +17,8 @@ pub struct CaptureBatch {
 
 pub(crate) fn capture_batch(
     device_index: i32,
+    capture_duration: Duration,
+    sample_count: usize,
     mut should_cancel: impl FnMut() -> bool,
 ) -> Result<CaptureBatch, Box<dyn Error>> {
     if should_cancel() {
@@ -29,6 +28,13 @@ pub(crate) fn capture_batch(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "camera device index must be zero or greater",
+        )
+        .into());
+    }
+    if capture_duration.is_zero() || sample_count == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "camera capture duration and sample count must be greater than zero",
         )
         .into());
     }
@@ -50,8 +56,15 @@ pub(crate) fn capture_batch(
         return Err(io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into());
     }
 
-    let sample_interval = CAPTURE_DURATION / SAMPLE_COUNT as u32;
-    let mut frames = Vec::with_capacity(SAMPLE_COUNT);
+    let sample_interval = capture_duration / sample_count as u32;
+    if sample_interval.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "camera capture duration must be at least one nanosecond per sample",
+        )
+        .into());
+    }
+    let mut frames = Vec::with_capacity(sample_count);
     let first_frame = read_frame(&mut camera, device_index)?;
     let dimensions = frame_dimensions(&first_frame, device_index)?;
     frames.push(first_frame.try_clone()?);
@@ -61,7 +74,7 @@ pub(crate) fn capture_batch(
     let started = Instant::now();
     let mut next_sample_at = sample_interval;
 
-    while started.elapsed() < CAPTURE_DURATION {
+    while started.elapsed() < capture_duration {
         if should_cancel() {
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into(),
@@ -76,11 +89,11 @@ pub(crate) fn capture_batch(
         }
 
         let elapsed = started.elapsed();
-        if elapsed >= CAPTURE_DURATION {
+        if elapsed >= capture_duration {
             break;
         }
 
-        if elapsed >= next_sample_at && frames.len() < SAMPLE_COUNT {
+        if elapsed >= next_sample_at && frames.len() < sample_count {
             if frame_dimensions(&frame, device_index)? != dimensions {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -94,12 +107,12 @@ pub(crate) fn capture_batch(
         }
     }
 
-    if frames.len() != SAMPLE_COUNT {
+    if frames.len() != sample_count {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
-                "camera device {device_index} supplied only {} of {SAMPLE_COUNT} frames in two seconds",
-                frames.len()
+                "camera device {device_index} supplied only {} of {sample_count} frames in {capture_duration:?}",
+                frames.len(),
             ),
         )
         .into());

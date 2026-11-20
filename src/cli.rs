@@ -4,27 +4,32 @@ use std::{
     error::Error,
     fmt::Display,
     io::{self, IsTerminal, Write},
+    path::PathBuf,
     time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
+    config,
     monitor::{CalibrationInfo, DeskPosition, MonitorState, PositionEstimate},
-    runtime::{MonitorRuntime, Operation, RuntimeCommand, RuntimeEvent, SamplingKind},
+    runtime::{
+        MonitorRuntime, Operation, RuntimeCommand, RuntimeConfig, RuntimeEvent, SamplingKind,
+    },
 };
 use crossterm::{
     cursor::{Hide, Show},
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use deskeye_engine::AnalysisConfig;
 use ratatui::{
-    Terminal,
+    Frame, Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     symbols::Marker,
     text::{Line, Span},
     widgets::{
-        Block, Borders, Paragraph,
+        Block, Borders, List, ListItem, Paragraph,
         canvas::{Canvas, Circle, Context, Line as CanvasLine},
     },
 };
@@ -34,6 +39,7 @@ enum UserAction {
     Sample,
     ForcePosition,
     ToggleReport,
+    Configure,
     ScrollReportUp,
     ScrollReportDown,
     Back,
@@ -41,7 +47,7 @@ enum UserAction {
     Ignore,
 }
 
-pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
+pub fn run_interactive(config: RuntimeConfig, config_path: PathBuf) -> Result<(), Box<dyn Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
@@ -55,7 +61,8 @@ pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
     // the dashboard status instead.
     opencv::core::set_log_level(opencv::core::LogLevel::LOG_LEVEL_SILENT)?;
 
-    let mut runtime = MonitorRuntime::start(device_index)?;
+    let mut runtime = MonitorRuntime::start_with_config(config.clone())?;
+    let mut active_config = config;
     let mut terminal = None;
     let mut dashboard = Dashboard::default();
     let mut last_elapsed_redraw = Instant::now();
@@ -63,7 +70,14 @@ pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
         loop {
             match runtime.try_recv() {
                 Ok(event) => {
-                    if !handle_runtime_event(event, &mut runtime, &mut terminal, &mut dashboard)? {
+                    if !handle_runtime_event(
+                        event,
+                        &mut runtime,
+                        &mut terminal,
+                        &mut dashboard,
+                        &mut active_config,
+                        &config_path,
+                    )? {
                         return Ok(());
                     }
                 }
@@ -87,6 +101,17 @@ pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
             if event::poll(Duration::from_millis(50))? {
                 match event::read()? {
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if dashboard.settings.is_some() {
+                            handle_settings_key(
+                                key,
+                                &mut dashboard,
+                                &mut runtime,
+                                &mut active_config,
+                                &config_path,
+                            )?;
+                            redraw_dashboard(&mut terminal, &dashboard)?;
+                            continue;
+                        }
                         match user_action(key, dashboard.show_report) {
                             UserAction::Quit => {
                                 terminal.take();
@@ -96,6 +121,7 @@ pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
                             UserAction::Back => {
                                 if dashboard.show_report {
                                     dashboard.show_report = false;
+                                    runtime.send(RuntimeCommand::ResumeMonitoring)?;
                                     redraw_dashboard(&mut terminal, &dashboard)?;
                                 } else {
                                     terminal.take();
@@ -106,6 +132,22 @@ pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
                             UserAction::ToggleReport => {
                                 dashboard.show_report = !dashboard.show_report;
                                 dashboard.report_scroll = 0;
+                                runtime.send(if dashboard.show_report {
+                                    RuntimeCommand::PauseMonitoring
+                                } else {
+                                    RuntimeCommand::ResumeMonitoring
+                                })?;
+                                redraw_dashboard(&mut terminal, &dashboard)?;
+                            }
+                            UserAction::Configure => {
+                                if dashboard.show_report {
+                                    runtime.send(RuntimeCommand::ResumeMonitoring)?;
+                                }
+                                dashboard.show_report = false;
+                                dashboard.settings = Some(SettingsMenu::new(
+                                    active_config.clone(),
+                                    config_path.clone(),
+                                ));
                                 redraw_dashboard(&mut terminal, &dashboard)?;
                             }
                             UserAction::ScrollReportUp => {
@@ -118,7 +160,7 @@ pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
                             }
                             UserAction::Sample => {
                                 dashboard.show_report = false;
-                                dashboard.status = "Capturing a manual 2-second sample…".to_owned();
+                                dashboard.status = "Capturing a manual sample…".to_owned();
                                 redraw_dashboard(&mut terminal, &dashboard)?;
                                 runtime.send(RuntimeCommand::SampleNow)?;
                             }
@@ -137,7 +179,14 @@ pub fn run_interactive(device_index: i32) -> Result<(), Box<dyn Error>> {
         } else {
             match runtime.recv_timeout(Duration::from_millis(50)) {
                 Ok(event) => {
-                    if !handle_runtime_event(event, &mut runtime, &mut terminal, &mut dashboard)? {
+                    if !handle_runtime_event(
+                        event,
+                        &mut runtime,
+                        &mut terminal,
+                        &mut dashboard,
+                        &mut active_config,
+                        &config_path,
+                    )? {
                         return Ok(());
                     }
                 }
@@ -189,23 +238,30 @@ fn handle_runtime_event(
     runtime: &mut MonitorRuntime,
     terminal: &mut Option<TerminalGuard>,
     dashboard: &mut Dashboard,
+    active_config: &mut RuntimeConfig,
+    config_path: &std::path::Path,
 ) -> Result<bool, Box<dyn Error>> {
     match event {
         RuntimeEvent::CalibrationRequired => {
             terminal.take();
-            let position = select_position()?;
-            runtime.send(RuntimeCommand::Calibrate(position))?;
+            loop {
+                match select_position()? {
+                    PositionSelection::Position(position) => {
+                        runtime.send(RuntimeCommand::Calibrate(position))?;
+                        break;
+                    }
+                    PositionSelection::Configure => {
+                        run_settings_prompt(runtime, active_config, config_path)?;
+                    }
+                }
+            }
         }
         RuntimeEvent::SamplingStarted { kind } => {
             match kind {
-                SamplingKind::Calibration => {
-                    terminal_line("Capturing the 2-second calibration sample...")?
-                }
-                SamplingKind::Manual => {
-                    dashboard.status = "Capturing a manual 2-second sample…".to_owned()
-                }
+                SamplingKind::Calibration => terminal_line("Capturing the calibration sample...")?,
+                SamplingKind::Manual => dashboard.status = "Capturing a manual sample…".to_owned(),
                 SamplingKind::Scheduled => {
-                    dashboard.status = "Capturing the scheduled 2-second sample…".to_owned()
+                    dashboard.status = "Capturing the scheduled sample…".to_owned()
                 }
             }
             if terminal.is_some() {
@@ -232,12 +288,22 @@ fn handle_runtime_event(
         RuntimeEvent::PositionConfirmationRequired { estimate, state } => {
             dashboard.update_state(&state);
             dashboard.estimate = Some(estimate);
-            dashboard.status =
-                "Estimate was uncertain or below 60% confidence; confirm your current position."
-                    .to_owned();
+            dashboard.status = format!(
+                "Estimate was uncertain or below {:.1}% confidence; confirm your current position.",
+                active_config.minimum_position_confidence_percent
+            );
             terminal.take();
-            let position = select_position()?;
-            runtime.send(RuntimeCommand::Calibrate(position))?;
+            loop {
+                match select_position()? {
+                    PositionSelection::Position(position) => {
+                        runtime.send(RuntimeCommand::Calibrate(position))?;
+                        break;
+                    }
+                    PositionSelection::Configure => {
+                        run_settings_prompt(runtime, active_config, config_path)?;
+                    }
+                }
+            }
         }
         RuntimeEvent::PositionForced { position, state } => {
             dashboard.update_state(&state);
@@ -300,12 +366,33 @@ fn handle_runtime_event(
                 terminal_error_line(format_args!("Activity tracking unavailable: {message}"))?;
             }
         }
+        RuntimeEvent::ConfigurationApplied { camera_changed } => {
+            dashboard.status = if camera_changed {
+                "Configuration applied · camera changed; calibrate the new camera".to_owned()
+            } else {
+                "Configuration saved and applied".to_owned()
+            };
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            }
+        }
+        RuntimeEvent::ConfigurationRejected { message } => {
+            dashboard.status = format!("Configuration rejected: {}", single_line(&message));
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
+            }
+        }
         RuntimeEvent::Stopped => return Ok(false),
     }
     Ok(true)
 }
 
-fn select_position() -> io::Result<DeskPosition> {
+enum PositionSelection {
+    Position(DeskPosition),
+    Configure,
+}
+
+fn select_position() -> io::Result<PositionSelection> {
     let mut terminal = TerminalGuard::enable()?;
     let mut selected = DeskPosition::Sitting;
     loop {
@@ -320,7 +407,7 @@ fn select_position() -> io::Result<DeskPosition> {
             lines.extend(choices);
             lines.extend([
                 Line::from(""),
-                Line::from("Press Enter to confirm · Esc to quit"),
+                Line::from("Enter: confirm · c: configure · Esc: quit"),
             ]);
             let selector = Paragraph::new(lines)
                 .alignment(ratatui::layout::Alignment::Center)
@@ -347,7 +434,8 @@ fn select_position() -> io::Result<DeskPosition> {
             KeyCode::Up | KeyCode::Left | KeyCode::Down | KeyCode::Right => {
                 selected = next_position_selection(selected, key.code);
             }
-            KeyCode::Enter => return Ok(selected),
+            KeyCode::Enter => return Ok(PositionSelection::Position(selected)),
+            KeyCode::Char('c' | 'C') => return Ok(PositionSelection::Configure),
             KeyCode::Esc => {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -409,6 +497,46 @@ struct Dashboard {
     status: String,
     show_report: bool,
     report_scroll: u16,
+    settings: Option<SettingsMenu>,
+}
+
+#[derive(Clone, Debug)]
+struct SettingsMenu {
+    original: RuntimeConfig,
+    draft: RuntimeConfig,
+    config_path: PathBuf,
+    category: SettingsCategory,
+    selected: usize,
+    message: Option<String>,
+    editing: Option<String>,
+    confirmation: Option<SettingsConfirmation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsConfirmation {
+    Discard,
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsCategory {
+    General,
+    Algorithm,
+}
+
+impl SettingsMenu {
+    fn new(draft: RuntimeConfig, config_path: PathBuf) -> Self {
+        Self {
+            original: draft.clone(),
+            draft,
+            config_path,
+            category: SettingsCategory::General,
+            selected: 0,
+            message: None,
+            editing: None,
+            confirmation: None,
+        }
+    }
 }
 
 impl Dashboard {
@@ -427,10 +555,856 @@ fn redraw_dashboard(terminal: &mut Option<TerminalGuard>, dashboard: &Dashboard)
     Ok(())
 }
 
+const GENERAL_SETTINGS_COUNT: usize = 7;
+const ALGORITHM_SETTINGS_COUNT: usize = 21;
+
+fn settings_values(
+    config: &RuntimeConfig,
+    category: SettingsCategory,
+) -> Vec<(&'static str, String)> {
+    match category {
+        SettingsCategory::General => vec![
+            ("Camera device index", config.device_index.to_string()),
+            (
+                "Sample interval (seconds)",
+                config.sample_interval.as_secs().to_string(),
+            ),
+            (
+                "Activity poll interval (milliseconds)",
+                config.activity_poll_interval.as_millis().to_string(),
+            ),
+            (
+                "Inactivity timeout (seconds)",
+                config.inactivity_timeout.as_secs().to_string(),
+            ),
+            (
+                "Capture duration (milliseconds)",
+                config.capture_duration.as_millis().to_string(),
+            ),
+            ("Capture sample count", config.sample_count.to_string()),
+            (
+                "Minimum position confidence (percent)",
+                format!("{:.1}", config.minimum_position_confidence_percent),
+            ),
+        ],
+        SettingsCategory::Algorithm => {
+            let algorithm = config.analysis;
+            vec![
+                ("Base tile columns", algorithm.base_tile_columns.to_string()),
+                ("Base tile rows", algorithm.base_tile_rows.to_string()),
+                (
+                    "Tile stride divisor",
+                    algorithm.tile_stride_divisor.to_string(),
+                ),
+                (
+                    "Profile strips per tile",
+                    algorithm.profile_strips_per_tile.to_string(),
+                ),
+                (
+                    "Maximum profile shift (fraction)",
+                    format!("{:.2}", algorithm.max_profile_shift_fraction),
+                ),
+                (
+                    "Minimum profile overlap (fraction)",
+                    format!("{:.2}", algorithm.min_profile_overlap_fraction),
+                ),
+                (
+                    "Profile overlap score exponent",
+                    format!("{:.2}", algorithm.profile_overlap_score_exponent),
+                ),
+                (
+                    "Subpixel offset limit (pixels)",
+                    format!("{:.2}", algorithm.subpixel_offset_limit),
+                ),
+                (
+                    "Center region half-width (fraction)",
+                    format!("{:.2}", algorithm.center_region_half_width_fraction),
+                ),
+                (
+                    "Side region weight",
+                    format!("{:.2}", algorithm.side_region_weight),
+                ),
+                (
+                    "Center region weight",
+                    format!("{:.2}", algorithm.center_region_weight),
+                ),
+                (
+                    "Top tile weight",
+                    format!("{:.2}", algorithm.top_tile_weight),
+                ),
+                (
+                    "Middle tile weight",
+                    format!("{:.2}", algorithm.middle_tile_weight),
+                ),
+                (
+                    "Bottom tile weight",
+                    format!("{:.3}", algorithm.bottom_tile_weight),
+                ),
+                (
+                    "Maximum horizontal dx (fraction)",
+                    format!("{:.3}", algorithm.max_horizontal_dx_fraction),
+                ),
+                (
+                    "Horizontal dx weight floor",
+                    format!("{:.2}", algorithm.dx_weight_floor),
+                ),
+                (
+                    "Full profile response",
+                    format!("{:.2}", algorithm.profile_full_weight_response),
+                ),
+                (
+                    "Minimum nonzero shift (pixels)",
+                    format!("{:.2}", algorithm.min_nonzero_vertical_shift_px),
+                ),
+                (
+                    "Near-zero estimate weight",
+                    format!("{:.2}", algorithm.near_zero_dy_estimate_weight),
+                ),
+                (
+                    "Meaningful shift threshold (pixels)",
+                    format!("{:.2}", algorithm.min_meaningful_vertical_shift_px),
+                ),
+                (
+                    "Magnitude spread confidence penalty",
+                    format!("{:.2}", algorithm.max_magnitude_spread_confidence_penalty),
+                ),
+            ]
+        }
+    }
+}
+
+fn handle_settings_key(
+    key: KeyEvent,
+    dashboard: &mut Dashboard,
+    runtime: &mut MonitorRuntime,
+    active_config: &mut RuntimeConfig,
+    config_path: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    let Some(settings) = dashboard.settings.as_mut() else {
+        return Ok(());
+    };
+    if let Some(confirmation) = settings.confirmation {
+        match key.code {
+            KeyCode::Char('y' | 'Y') | KeyCode::Enter => match confirmation {
+                SettingsConfirmation::Discard => dashboard.settings = None,
+                SettingsConfirmation::Reset => {
+                    settings.draft = RuntimeConfig::default();
+                    settings.confirmation = None;
+                    settings.message = Some("Defaults staged. Save to apply them.".to_owned());
+                }
+            },
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                settings.confirmation = None;
+                settings.message = None;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    if let Some(buffer) = settings.editing.as_mut() {
+        match key.code {
+            KeyCode::Esc => {
+                settings.editing = None;
+                settings.message = None;
+            }
+            KeyCode::Enter => {
+                let value = buffer.clone();
+                let mut candidate = settings.draft.clone();
+                match set_setting_from_input(
+                    &mut candidate,
+                    settings.category,
+                    settings.selected,
+                    &value,
+                ) {
+                    Ok(()) => {
+                        settings.draft = candidate;
+                        settings.editing = None;
+                        settings.message = None;
+                    }
+                    Err(error) => settings.message = Some(error),
+                }
+            }
+            KeyCode::Backspace => {
+                buffer.pop();
+                settings.message = None;
+            }
+            KeyCode::Char(character)
+                if character.is_ascii_digit() || matches!(character, '.' | '-') =>
+            {
+                buffer.push(character);
+                settings.message = None;
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+    match key.code {
+        KeyCode::Esc => {
+            if settings.draft != settings.original {
+                settings.confirmation = Some(SettingsConfirmation::Discard);
+            } else {
+                dashboard.settings = None;
+            }
+        }
+        KeyCode::Tab => {
+            settings.category = match settings.category {
+                SettingsCategory::General => SettingsCategory::Algorithm,
+                SettingsCategory::Algorithm => SettingsCategory::General,
+            };
+            settings.selected = 0;
+            settings.message = None;
+        }
+        KeyCode::Up => {
+            settings.selected = settings.selected.saturating_sub(1);
+            settings.message = None;
+        }
+        KeyCode::Down => {
+            settings.selected = (settings.selected + 1).min(settings_count(settings.category) - 1);
+            settings.message = None;
+        }
+        KeyCode::Left | KeyCode::Char('-') => {
+            adjust_setting(
+                &mut settings.draft,
+                settings.category,
+                settings.selected,
+                false,
+            );
+            settings.message = None;
+        }
+        KeyCode::Right | KeyCode::Char('+') | KeyCode::Char('=') => {
+            adjust_setting(
+                &mut settings.draft,
+                settings.category,
+                settings.selected,
+                true,
+            );
+            settings.message = None;
+        }
+        KeyCode::Enter => {
+            settings.editing = Some(
+                settings_values(&settings.draft, settings.category)[settings.selected]
+                    .1
+                    .clone(),
+            );
+            settings.message =
+                Some("Type a value, then Enter to apply it; Esc cancels.".to_owned());
+        }
+        KeyCode::Char('d' | 'D') => {
+            settings.confirmation = Some(SettingsConfirmation::Reset);
+        }
+        KeyCode::Char('s' | 'S') => {
+            let updated = settings.draft.clone();
+            if let Err(error) = updated.validate() {
+                settings.message = Some(format!("Invalid configuration: {error}"));
+                return Ok(());
+            }
+            if let Err(error) = config::save(config_path, &updated) {
+                settings.message = Some(format!("Could not write configuration: {error}"));
+                return Ok(());
+            }
+            runtime.send(RuntimeCommand::UpdateConfig(Box::new(updated.clone())))?;
+            *active_config = updated;
+            dashboard.settings = None;
+            dashboard.status = "Configuration saved; applying changes…".to_owned();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn set_setting_from_input(
+    target: &mut RuntimeConfig,
+    category: SettingsCategory,
+    selected: usize,
+    input: &str,
+) -> Result<(), String> {
+    let invalid = || "Enter a valid number within the setting's allowed range.".to_owned();
+    let mut config = target.clone();
+    if category == SettingsCategory::General {
+        match selected {
+            0 => config.device_index = input.parse::<i32>().map_err(|_| invalid())?,
+            1 => {
+                config.sample_interval = Duration::from_secs(input.parse().map_err(|_| invalid())?)
+            }
+            2 => {
+                config.activity_poll_interval =
+                    Duration::from_millis(input.parse().map_err(|_| invalid())?)
+            }
+            3 => {
+                config.inactivity_timeout =
+                    Duration::from_secs(input.parse().map_err(|_| invalid())?)
+            }
+            4 => {
+                config.capture_duration =
+                    Duration::from_millis(input.parse().map_err(|_| invalid())?)
+            }
+            5 => config.sample_count = input.parse().map_err(|_| invalid())?,
+            6 => {
+                config.minimum_position_confidence_percent = input.parse().map_err(|_| invalid())?
+            }
+            _ => return Err(invalid()),
+        }
+    } else {
+        let algorithm = &mut config.analysis;
+        match selected {
+            0 => algorithm.base_tile_columns = input.parse().map_err(|_| invalid())?,
+            1 => algorithm.base_tile_rows = input.parse().map_err(|_| invalid())?,
+            2 => algorithm.tile_stride_divisor = input.parse().map_err(|_| invalid())?,
+            3 => algorithm.profile_strips_per_tile = input.parse().map_err(|_| invalid())?,
+            4 => algorithm.max_profile_shift_fraction = input.parse().map_err(|_| invalid())?,
+            5 => algorithm.min_profile_overlap_fraction = input.parse().map_err(|_| invalid())?,
+            6 => algorithm.profile_overlap_score_exponent = input.parse().map_err(|_| invalid())?,
+            7 => algorithm.subpixel_offset_limit = input.parse().map_err(|_| invalid())?,
+            8 => {
+                algorithm.center_region_half_width_fraction =
+                    input.parse().map_err(|_| invalid())?
+            }
+            9 => algorithm.side_region_weight = input.parse().map_err(|_| invalid())?,
+            10 => algorithm.center_region_weight = input.parse().map_err(|_| invalid())?,
+            11 => algorithm.top_tile_weight = input.parse().map_err(|_| invalid())?,
+            12 => algorithm.middle_tile_weight = input.parse().map_err(|_| invalid())?,
+            13 => algorithm.bottom_tile_weight = input.parse().map_err(|_| invalid())?,
+            14 => algorithm.max_horizontal_dx_fraction = input.parse().map_err(|_| invalid())?,
+            15 => algorithm.dx_weight_floor = input.parse().map_err(|_| invalid())?,
+            16 => algorithm.profile_full_weight_response = input.parse().map_err(|_| invalid())?,
+            17 => algorithm.min_nonzero_vertical_shift_px = input.parse().map_err(|_| invalid())?,
+            18 => algorithm.near_zero_dy_estimate_weight = input.parse().map_err(|_| invalid())?,
+            19 => {
+                algorithm.min_meaningful_vertical_shift_px = input.parse().map_err(|_| invalid())?
+            }
+            20 => {
+                algorithm.max_magnitude_spread_confidence_penalty =
+                    input.parse().map_err(|_| invalid())?
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    config.validate().map_err(|error| error.to_string())?;
+    *target = config;
+    Ok(())
+}
+
+fn run_settings_prompt(
+    runtime: &mut MonitorRuntime,
+    active_config: &mut RuntimeConfig,
+    config_path: &std::path::Path,
+) -> Result<(), Box<dyn Error>> {
+    let mut dashboard = Dashboard {
+        settings: Some(SettingsMenu::new(
+            active_config.clone(),
+            config_path.to_owned(),
+        )),
+        ..Dashboard::default()
+    };
+    let mut terminal = Some(TerminalGuard::enable()?);
+    while dashboard.settings.is_some() {
+        redraw_dashboard(&mut terminal, &dashboard)?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            handle_settings_key(key, &mut dashboard, runtime, active_config, config_path)?;
+        }
+    }
+    terminal.take();
+    Ok(())
+}
+
+fn settings_count(category: SettingsCategory) -> usize {
+    match category {
+        SettingsCategory::General => GENERAL_SETTINGS_COUNT,
+        SettingsCategory::Algorithm => ALGORITHM_SETTINGS_COUNT,
+    }
+}
+
+fn setting_group(category: SettingsCategory, index: usize) -> &'static str {
+    match category {
+        SettingsCategory::General => match index {
+            0 => "Camera",
+            1..=3 => "Timing",
+            4..=5 => "Capture",
+            _ => "Position",
+        },
+        SettingsCategory::Algorithm => match index {
+            0..=2 => "Tile layout",
+            3..=8 => "Profile matching",
+            9..=13 => "Vote weighting",
+            14..=18 => "Evidence quality",
+            _ => "Confidence",
+        },
+    }
+}
+
+fn setting_details(
+    category: SettingsCategory,
+    index: usize,
+) -> (&'static str, &'static str, &'static str) {
+    match category {
+        SettingsCategory::General => match index {
+            0 => (
+                "Camera device index",
+                "Selects the camera used for desk monitoring.",
+                "Default 0 · Range 0 and above",
+            ),
+            1 => (
+                "Sample interval",
+                "Time between automatic image samples.",
+                "Default 120 s · Minimum 10 s",
+            ),
+            2 => (
+                "Activity poll interval",
+                "How often user activity is checked.",
+                "Default 1000 ms · Minimum 100 ms",
+            ),
+            3 => (
+                "Inactivity timeout",
+                "Pause automatic sampling after this much inactivity.",
+                "Default 300 s · Minimum 30 s",
+            ),
+            4 => (
+                "Capture duration",
+                "Duration of each camera capture window.",
+                "Default 2000 ms · Minimum 100 ms",
+            ),
+            5 => (
+                "Capture sample count",
+                "Number of frames captured per sample.",
+                "Default 10 · Range 1–60",
+            ),
+            _ => (
+                "Minimum position confidence",
+                "Confidence required to accept a detected position.",
+                "Default 60% · Range 0–100%",
+            ),
+        },
+        SettingsCategory::Algorithm => match index {
+            0 => (
+                "Base tile columns",
+                "Horizontal subdivisions used to construct analysis tiles.",
+                "Default 4 · Range 1–32",
+            ),
+            1 => (
+                "Base tile rows",
+                "Vertical subdivisions used to construct analysis tiles.",
+                "Default 2 · Range 1–32",
+            ),
+            2 => (
+                "Tile stride divisor",
+                "Larger values create more overlapping tiles and increase analysis cost.",
+                "Default 2 · Range 1–64",
+            ),
+            3 => (
+                "Profile strips per tile",
+                "Independent vertical profiles sampled across each tile.",
+                "Default 4 · Range 1–64",
+            ),
+            4 => (
+                "Maximum profile shift",
+                "Largest shift searched as a fraction of profile height.",
+                "Default 0.5 · Range 0–1",
+            ),
+            5 => (
+                "Minimum profile overlap",
+                "Minimum shared profile length for a valid match.",
+                "Default 0.5 · Range >0–1",
+            ),
+            6 => (
+                "Overlap score exponent",
+                "How strongly short-overlap matches are penalized.",
+                "Default 1 · Range 0–8",
+            ),
+            7 => (
+                "Subpixel offset limit",
+                "Maximum fractional-pixel refinement around a match.",
+                "Default 0.5 px · Range 0–0.5",
+            ),
+            8 => (
+                "Center region half-width",
+                "Width of the central image region used for location weighting.",
+                "Default 0.1 · Range 0–0.5",
+            ),
+            9 => (
+                "Side region weight",
+                "Relative vote weight assigned to tiles on the sides.",
+                "Default 1 · Range 0–100",
+            ),
+            10 => (
+                "Center region weight",
+                "Relative vote weight assigned to center tiles.",
+                "Default 0.25 · Range 0–100",
+            ),
+            11 => (
+                "Top tile weight",
+                "Relative vote weight assigned to top-row tiles.",
+                "Default 1 · Range 0–100",
+            ),
+            12 => (
+                "Middle tile weight",
+                "Relative vote weight assigned to middle-row tiles.",
+                "Default 0.2 · Range 0–100",
+            ),
+            13 => (
+                "Bottom tile weight",
+                "Relative vote weight assigned to bottom-row tiles.",
+                "Default 0.025 · Range 0–100",
+            ),
+            14 => (
+                "Maximum horizontal motion",
+                "Horizontal motion limit as a fraction of tile width.",
+                "Default 0.04 · Range >0–1",
+            ),
+            15 => (
+                "Horizontal motion weight floor",
+                "Lowest vote multiplier for horizontal motion.",
+                "Default 0.03 · Range 0–1",
+            ),
+            16 => (
+                "Full profile response",
+                "Profile response at which evidence reaches full weight.",
+                "Default 0.55 · Range >0–1",
+            ),
+            17 => (
+                "Minimum nonzero shift",
+                "Shifts below this threshold receive reduced estimate weight.",
+                "Default 3 px · Range >0",
+            ),
+            18 => (
+                "Near-zero estimate weight",
+                "Weight applied to near-zero shifts.",
+                "Default 0.5 · Range 0–1",
+            ),
+            19 => (
+                "Meaningful shift threshold",
+                "Minimum displacement classified as a real vertical change.",
+                "Default 3 px · Range >0",
+            ),
+            _ => (
+                "Magnitude spread penalty",
+                "Maximum confidence reduction for disagreement in shift magnitudes.",
+                "Default 0.1 · Range 0–1",
+            ),
+        },
+    }
+}
+
+fn adjust_setting(
+    config: &mut RuntimeConfig,
+    category: SettingsCategory,
+    selected: usize,
+    increase: bool,
+) {
+    if category == SettingsCategory::Algorithm {
+        adjust_algorithm_setting(&mut config.analysis, selected, increase);
+        return;
+    }
+    match selected {
+        0 => {
+            config.device_index = if increase {
+                config.device_index.saturating_add(1)
+            } else {
+                config.device_index.saturating_sub(1).max(0)
+            };
+        }
+        1 => {
+            let secs = config.sample_interval.as_secs();
+            let secs = if increase {
+                secs.saturating_add(10)
+            } else {
+                secs.saturating_sub(10).max(10)
+            };
+            config.sample_interval = Duration::from_secs(secs.max(10));
+        }
+        2 => {
+            let millis = config.activity_poll_interval.as_millis() as u64;
+            let millis = if increase {
+                millis.saturating_add(100)
+            } else {
+                millis.saturating_sub(100).max(100)
+            };
+            config.activity_poll_interval = Duration::from_millis(millis.max(100));
+        }
+        3 => {
+            let secs = config.inactivity_timeout.as_secs();
+            let secs = if increase {
+                secs.saturating_add(30)
+            } else {
+                secs.saturating_sub(30).max(30)
+            };
+            config.inactivity_timeout = Duration::from_secs(secs.max(30));
+        }
+        4 => {
+            let millis = config.capture_duration.as_millis() as u64;
+            let millis = if increase {
+                millis.saturating_add(100)
+            } else {
+                millis.saturating_sub(100).max(100)
+            };
+            config.capture_duration = Duration::from_millis(millis.max(100));
+        }
+        5 => {
+            config.sample_count = if increase {
+                config.sample_count.saturating_add(1).min(60)
+            } else {
+                config.sample_count.saturating_sub(1).max(1)
+            };
+        }
+        6 => {
+            config.minimum_position_confidence_percent = if increase {
+                (config.minimum_position_confidence_percent + 5.0).min(100.0)
+            } else {
+                (config.minimum_position_confidence_percent - 5.0).max(0.0)
+            };
+        }
+        _ => {}
+    }
+}
+
+fn adjust_algorithm_setting(config: &mut AnalysisConfig, selected: usize, increase: bool) {
+    let adjust_int = |value: &mut i32, min: i32, max: i32| {
+        *value = if increase {
+            value.saturating_add(1).min(max)
+        } else {
+            value.saturating_sub(1).max(min)
+        };
+    };
+    let adjust_usize = |value: &mut usize, max: usize| {
+        *value = if increase {
+            value.saturating_add(1).min(max)
+        } else {
+            value.saturating_sub(1).max(1)
+        };
+    };
+    let adjust_float = |value: &mut f64, step: f64, min: f64, max: f64| {
+        *value = if increase {
+            (*value + step).min(max)
+        } else {
+            (*value - step).max(min)
+        };
+    };
+    match selected {
+        0 => adjust_int(&mut config.base_tile_columns, 1, 32),
+        1 => adjust_int(&mut config.base_tile_rows, 1, 32),
+        2 => adjust_int(&mut config.tile_stride_divisor, 1, 64),
+        3 => adjust_usize(&mut config.profile_strips_per_tile, 64),
+        4 => adjust_float(&mut config.max_profile_shift_fraction, 0.01, 0.0, 1.0),
+        5 => adjust_float(&mut config.min_profile_overlap_fraction, 0.01, 0.01, 1.0),
+        6 => adjust_float(&mut config.profile_overlap_score_exponent, 0.1, 0.0, 8.0),
+        7 => adjust_float(&mut config.subpixel_offset_limit, 0.01, 0.0, 0.5),
+        8 => adjust_float(
+            &mut config.center_region_half_width_fraction,
+            0.01,
+            0.0,
+            0.5,
+        ),
+        9 => adjust_float(&mut config.side_region_weight, 0.05, 0.0, 100.0),
+        10 => adjust_float(&mut config.center_region_weight, 0.05, 0.0, 100.0),
+        11 => adjust_float(&mut config.top_tile_weight, 0.05, 0.0, 100.0),
+        12 => adjust_float(&mut config.middle_tile_weight, 0.05, 0.0, 100.0),
+        13 => adjust_float(&mut config.bottom_tile_weight, 0.005, 0.0, 100.0),
+        14 => adjust_float(&mut config.max_horizontal_dx_fraction, 0.001, 0.001, 1.0),
+        15 => adjust_float(&mut config.dx_weight_floor, 0.01, 0.0, 1.0),
+        16 => adjust_float(&mut config.profile_full_weight_response, 0.01, 0.01, 1.0),
+        17 => adjust_float(
+            &mut config.min_nonzero_vertical_shift_px,
+            0.25,
+            0.25,
+            100_000.0,
+        ),
+        18 => adjust_float(&mut config.near_zero_dy_estimate_weight, 0.01, 0.0, 1.0),
+        19 => adjust_float(
+            &mut config.min_meaningful_vertical_shift_px,
+            0.25,
+            0.25,
+            100_000.0,
+        ),
+        20 => adjust_float(
+            &mut config.max_magnitude_spread_confidence_penalty,
+            0.01,
+            0.0,
+            1.0,
+        ),
+        _ => {}
+    }
+}
+
+fn render_settings(frame: &mut Frame<'_>, settings: &SettingsMenu) {
+    let values = settings_values(&settings.draft, settings.category);
+    let area = frame.area();
+    let dirty = settings.draft != settings.original;
+    if area.height < 12 || area.width < 48 {
+        let selected_value = settings
+            .editing
+            .as_deref()
+            .unwrap_or(&values[settings.selected].1);
+        let mut compact = vec![Line::from(vec![
+            Span::styled(
+                " General ",
+                category_style(settings.category == SettingsCategory::General),
+            ),
+            Span::raw("  "),
+            Span::styled(
+                " Algorithm ",
+                category_style(settings.category == SettingsCategory::Algorithm),
+            ),
+            Span::raw(if dirty { "   ● Unsaved" } else { "   Saved" }),
+        ])];
+        compact.push(Line::from(format!(
+            "{}/{}  ↑↓ select · ←→ adjust",
+            settings.selected + 1,
+            values.len()
+        )));
+        compact.push(Line::from(format!(
+            "{}: {selected_value}",
+            values[settings.selected].0
+        )));
+        compact.push(Line::from(
+            settings
+                .message
+                .as_deref()
+                .unwrap_or("Enter edit · s save · d reset · Esc cancel"),
+        ));
+        compact.push(Line::from(settings.config_path.display().to_string()));
+        if settings.confirmation.is_some() {
+            compact.push(Line::from("Confirm? y = yes · n / Esc = no"));
+        }
+        frame.render_widget(
+            Paragraph::new(compact)
+                .block(Block::default().borders(Borders::ALL).title(" Settings ")),
+            area,
+        );
+        return;
+    }
+
+    let sections = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(4),
+        Constraint::Length(4),
+        Constraint::Length(4),
+    ])
+    .split(area);
+    let tabs = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " General ",
+            category_style(settings.category == SettingsCategory::General),
+        ),
+        Span::raw("   "),
+        Span::styled(
+            " Algorithm ",
+            category_style(settings.category == SettingsCategory::Algorithm),
+        ),
+        Span::raw(if dirty {
+            "                          ● Unsaved changes"
+        } else {
+            "                          All changes saved"
+        }),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Configuration "),
+    );
+    frame.render_widget(tabs, sections[0]);
+
+    let list_height = sections[1].height.saturating_sub(2) as usize;
+    let list_start = settings
+        .selected
+        .saturating_sub(list_height.saturating_sub(1));
+    let items = values
+        .iter()
+        .enumerate()
+        .skip(list_start)
+        .take(list_height)
+        .map(|(index, (name, value))| {
+            let shown_value = if index == settings.selected {
+                settings.editing.as_deref().unwrap_or(value)
+            } else {
+                value
+            };
+            let marker = if index == settings.selected {
+                "▸"
+            } else {
+                " "
+            };
+            let group = setting_group(settings.category, index);
+            let text = if area.width < 80 {
+                format!("{marker} [{group}] {name}: [ {shown_value} ]")
+            } else {
+                format!("{marker} {group:<20} {name:<38} [ {shown_value} ]")
+            };
+            let style = if index == settings.selected {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            ListItem::new(text).style(style)
+        })
+        .collect::<Vec<_>>();
+    frame.render_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Settings · ↑/↓ navigate · ←/→ adjust · Enter edit "),
+        ),
+        sections[1],
+    );
+
+    let (title, description, range) = setting_details(settings.category, settings.selected);
+    let detail = Paragraph::new(vec![
+        Line::from(Span::styled(
+            title,
+            Style::default().add_modifier(Modifier::BOLD),
+        )),
+        Line::from(description),
+        Line::from(range),
+    ])
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Setting details "),
+    );
+    frame.render_widget(detail, sections[2]);
+
+    let footer_message = if let Some(confirmation) = settings.confirmation {
+        match confirmation {
+            SettingsConfirmation::Discard => {
+                "Discard unsaved changes?  y: discard · n: keep editing"
+            }
+            SettingsConfirmation::Reset => {
+                "Reset this configuration to defaults?  y: reset · n: keep editing"
+            }
+        }
+    } else if let Some(message) = settings.message.as_deref() {
+        message
+    } else if settings.editing.is_some() {
+        "Type number · Enter apply · Esc cancel"
+    } else {
+        "s Save & Apply · d Reset defaults · Esc Cancel"
+    };
+    let footer = Paragraph::new(vec![
+        Line::from(footer_message),
+        Line::from(format!("File: {}", settings.config_path.display())),
+    ])
+    .style(if settings.message.is_some() {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    })
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(footer, sections[3]);
+}
+
 fn draw_dashboard(terminal: &mut TerminalGuard, dashboard: &Dashboard) -> io::Result<()> {
     terminal
         .terminal
         .draw(|frame| {
+            if let Some(settings) = &dashboard.settings {
+                render_settings(frame, settings);
+                return;
+            }
             if dashboard.show_report {
                 let report_lines = dashboard_report_lines(dashboard);
                 let visible_height = frame.area().height.saturating_sub(2) as usize;
@@ -531,12 +1505,23 @@ fn draw_dashboard(terminal: &mut TerminalGuard, dashboard: &Dashboard) -> io::Re
             let footer = Paragraph::new(vec![
                 status_line,
                 Line::from(last_success_line),
-                Line::from("Any key: sample   ·   f: flip position   ·   r: report   ·   q / Esc / Ctrl+C: quit"),
+                Line::from("Any key: sample   ·   f: flip   ·   r: report   ·   c: config   ·   q / Esc / Ctrl+C: quit"),
             ])
             .block(Block::default().borders(Borders::ALL).title(" Status "));
             frame.render_widget(footer, areas[2]);
         })
         .map(|_| ())
+}
+
+fn category_style(active: bool) -> Style {
+    if active {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray)
+    }
 }
 
 fn format_capture_timestamp(captured_at: Option<SystemTime>) -> String {
@@ -618,6 +1603,8 @@ fn dashboard_report_lines(dashboard: &Dashboard) -> Vec<String> {
         return vec![
             "No analysis has completed yet.".to_owned(),
             String::new(),
+            "Monitoring is paused while viewing this report.".to_owned(),
+            String::new(),
             "Press Esc or r to return to the dashboard.".to_owned(),
         ];
     };
@@ -667,10 +1654,11 @@ fn dashboard_report_lines(dashboard: &Dashboard) -> Vec<String> {
                     .map(DeskPosition::as_str)
                     .unwrap_or("unavailable")
                     .to_owned(),
-                pair.confidence
-                    .is_finite()
-                    .then(|| format!("{:.3}", pair.confidence))
-                    .unwrap_or_else(|| "n/a".to_owned()),
+                if pair.confidence.is_finite() {
+                    format!("{:.3}", pair.confidence)
+                } else {
+                    "n/a".to_owned()
+                },
                 pair.impact_ratio_percent
                     .filter(|value| value.is_finite())
                     .map(|ratio| format!("{ratio:.1}%"))
@@ -717,19 +1705,19 @@ fn dashboard_report_lines(dashboard: &Dashboard) -> Vec<String> {
         String::new(),
         "Impact ratio is this pair's share of total confidence across the sample; shares sum to 100%.".to_owned(),
         "Unavailable pairs have no positional vote, but their confidence share is still shown.".to_owned(),
+        "Monitoring is paused while viewing this report.".to_owned(),
         "↑/↓: scroll · Esc or r: dashboard · q: quit".to_owned(),
     ]);
     lines
 }
 
 fn impact_total(estimate: &PositionEstimate, position: Option<DeskPosition>) -> Option<f64> {
-    let total = estimate
+    estimate
         .pair_results
         .iter()
         .filter(|pair| pair.position == position)
         .filter_map(|pair| pair.impact_ratio_percent)
-        .reduce(|total, impact| total + impact);
-    total
+        .reduce(|total, impact| total + impact)
 }
 
 fn format_percent(value: Option<f64>) -> String {
@@ -1096,12 +2084,16 @@ fn user_action(key: KeyEvent, report_open: bool) -> UserAction {
         UserAction::Quit
     } else if matches!(key.code, KeyCode::Char('r' | 'R')) {
         UserAction::ToggleReport
+    } else if matches!(key.code, KeyCode::Char('c' | 'C')) {
+        UserAction::Configure
     } else if !report_open && matches!(key.code, KeyCode::Char('f' | 'F')) {
         UserAction::ForcePosition
     } else if report_open && matches!(key.code, KeyCode::Up) {
         UserAction::ScrollReportUp
     } else if report_open && matches!(key.code, KeyCode::Down) {
         UserAction::ScrollReportDown
+    } else if report_open {
+        UserAction::Ignore
     } else {
         match key.code {
             KeyCode::Char(_)
@@ -1125,18 +2117,22 @@ fn user_action(key: KeyEvent, report_open: bool) -> UserAction {
 }
 
 fn ready_status() -> String {
-    "Ready · any key: sample · f: flip position · q / Esc / Ctrl+C: quit".to_owned()
+    "Ready · any key: sample · f: flip · c: configuration · q / Esc / Ctrl+C: quit".to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Dashboard, EYE_SCALE, FLAME_OUTLINE, POSTURE_FLOOR_Y, PostureGeometry, UserAction,
-        dashboard_info_lines, dashboard_report_lines, dashboard_timer_label,
-        format_capture_timestamp, next_position_selection, position_choice_line, posture_bounds,
-        render_posture_with_activity, user_action, write_terminal_line,
+        Dashboard, EYE_SCALE, FLAME_OUTLINE, POSTURE_FLOOR_Y, PostureGeometry, SettingsCategory,
+        SettingsMenu, UserAction, adjust_setting, dashboard_info_lines, dashboard_report_lines,
+        dashboard_timer_label, format_capture_timestamp, next_position_selection,
+        position_choice_line, posture_bounds, render_posture_with_activity, render_settings,
+        set_setting_from_input, settings_values, user_action, write_terminal_line,
     };
-    use crate::monitor::{DeskPosition, PairResult, PositionEstimate};
+    use crate::{
+        monitor::{DeskPosition, PairResult, PositionEstimate},
+        runtime::RuntimeConfig,
+    };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
     use std::time::{Duration, SystemTime};
@@ -1185,6 +2181,10 @@ mod tests {
             UserAction::ToggleReport
         );
         assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), false),
+            UserAction::Configure
+        );
+        assert_eq!(
             user_action(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), false),
             UserAction::ForcePosition
         );
@@ -1200,6 +2200,104 @@ mod tests {
             user_action(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), true),
             UserAction::ScrollReportDown
         );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), true),
+            UserAction::Ignore
+        );
+        assert_eq!(
+            user_action(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), true),
+            UserAction::Ignore
+        );
+    }
+
+    #[test]
+    fn configuration_menu_edits_values_with_safe_lower_bounds() {
+        let mut config = RuntimeConfig::default();
+        for selected in [1, 2, 3, 4, 5, 6] {
+            adjust_setting(&mut config, SettingsCategory::General, selected, false);
+            assert!(config.validate().is_ok());
+        }
+        assert_eq!(config.sample_interval, Duration::from_secs(110));
+        assert_eq!(config.activity_poll_interval, Duration::from_millis(900));
+        assert_eq!(config.inactivity_timeout, Duration::from_secs(270));
+        assert_eq!(config.capture_duration, Duration::from_millis(1_900));
+        assert_eq!(config.sample_count, 9);
+        assert_eq!(config.minimum_position_confidence_percent, 55.0);
+
+        for selected in 0..7 {
+            adjust_setting(&mut config, SettingsCategory::General, selected, false);
+        }
+        assert!(config.validate().is_ok());
+        assert_eq!(settings_values(&config, SettingsCategory::General).len(), 7);
+
+        for selected in 0..21 {
+            adjust_setting(&mut config, SettingsCategory::Algorithm, selected, false);
+            assert!(config.validate().is_ok(), "algorithm setting {selected}");
+        }
+        assert_eq!(
+            settings_values(&config, SettingsCategory::Algorithm).len(),
+            21
+        );
+    }
+
+    #[test]
+    fn settings_screen_renders_tabs_groups_details_and_fixed_actions() {
+        let menu = SettingsMenu::new(RuntimeConfig::default(), "/tmp/deskeye.toml".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        terminal
+            .draw(|frame| render_settings(frame, &menu))
+            .unwrap();
+
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        for expected in [
+            "General",
+            "Algorithm",
+            "Camera",
+            "Setting details",
+            "Save & Apply",
+            "/tmp/deskeye.toml",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in settings screen"
+            );
+        }
+    }
+
+    #[test]
+    fn settings_screen_uses_compact_layout_for_small_terminals() {
+        let menu = SettingsMenu::new(RuntimeConfig::default(), "/tmp/config.toml".into());
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+
+        terminal
+            .draw(|frame| render_settings(frame, &menu))
+            .unwrap();
+
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("Settings"));
+        assert!(rendered.contains("General"));
+    }
+
+    #[test]
+    fn direct_numeric_entry_validates_and_applies_values() {
+        let mut config = RuntimeConfig::default();
+        set_setting_from_input(&mut config, SettingsCategory::Algorithm, 19, "4.5").unwrap();
+        assert_eq!(config.analysis.min_meaningful_vertical_shift_px, 4.5);
+        assert!(set_setting_from_input(&mut config, SettingsCategory::Algorithm, 19, "0").is_err());
+        assert_eq!(config.analysis.min_meaningful_vertical_shift_px, 4.5);
     }
 
     #[test]
@@ -1278,8 +2376,7 @@ mod tests {
         let invalid_report = dashboard_report_lines(&invalid_dashboard);
         let last_row = invalid_report
             .iter()
-            .filter(|line| line.contains(" | "))
-            .last()
+            .rfind(|line| line.contains(" | "))
             .unwrap();
         assert_eq!(
             last_row.split('|').map(str::trim).collect::<Vec<_>>(),

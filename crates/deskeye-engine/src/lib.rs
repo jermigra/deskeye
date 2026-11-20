@@ -8,5 +8,7 @@ mod types;
 
 pub mod diagnostics;
 
-pub use translation_detection::analysis::{Analysis, Analyzed, ImagesLoaded, TranslationEstimate};
+pub use translation_detection::analysis::{
+    Analysis, AnalysisConfig, Analyzed, ImagesLoaded, TranslationEstimate,
+};
 pub use types::VerticalPixelDirection;
