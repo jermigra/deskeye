@@ -53,10 +53,6 @@ enum Command {
     },
     /// Calibrate the current desk position and capture reference frames.
     Live {
-        /// Camera device index (usually 0 for the default camera).
-        #[arg(long, value_name = "INDEX")]
-        device: Option<i32>,
-
         /// Read settings from this TOML file instead of the default location.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
@@ -79,11 +75,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 html_report.as_deref(),
             )
         }
-        Command::Live { device, config } => {
-            let (mut config, config_path) = deskeye::config::load_with_path(config.as_deref())?;
-            if let Some(device) = device {
-                config.device_index = device;
-            }
+        Command::Live { config } => {
+            let (config, config_path) = deskeye::config::load_with_path(config.as_deref())?;
             cli::run_interactive(config, config_path)
         }
     }
@@ -193,20 +186,9 @@ mod tests {
     }
 
     #[test]
-    fn live_defaults_to_camera_zero_and_accepts_a_device_index() {
-        let default_cli = Cli::try_parse_from(["deskeye", "live"]).unwrap();
-        assert!(matches!(
-            default_cli.command,
-            Command::Live { device: None, .. }
-        ));
-
-        let selected_cli = Cli::try_parse_from(["deskeye", "live", "--device", "2"]).unwrap();
-        assert!(matches!(
-            selected_cli.command,
-            Command::Live {
-                device: Some(2),
-                ..
-            }
-        ));
+    fn live_accepts_an_optional_configuration_file_but_no_device_argument() {
+        assert!(Cli::try_parse_from(["deskeye", "live"]).is_ok());
+        assert!(Cli::try_parse_from(["deskeye", "live", "--config", "settings.toml"]).is_ok());
+        assert!(Cli::try_parse_from(["deskeye", "live", "--device", "2"]).is_err());
     }
 }

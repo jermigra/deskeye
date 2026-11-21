@@ -10,7 +10,13 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{monitor::DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT, runtime::RuntimeConfig};
+use crate::{
+    monitor::{
+        DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT, DEFAULT_MINIMUM_REFERENCE_AGREEMENT_PERCENT,
+        DEFAULT_MINIMUM_REFERENCE_CONFIDENCE_PERCENT,
+    },
+    runtime::RuntimeConfig,
+};
 use deskeye_engine::AnalysisConfig;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -64,12 +70,16 @@ impl Default for RuntimeFileConfig {
 #[serde(default, deny_unknown_fields)]
 struct MonitorFileConfig {
     minimum_position_confidence_percent: f64,
+    minimum_reference_confidence_percent: f64,
+    minimum_reference_agreement_percent: f64,
 }
 
 impl Default for MonitorFileConfig {
     fn default() -> Self {
         Self {
             minimum_position_confidence_percent: DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT,
+            minimum_reference_confidence_percent: DEFAULT_MINIMUM_REFERENCE_CONFIDENCE_PERCENT,
+            minimum_reference_agreement_percent: DEFAULT_MINIMUM_REFERENCE_AGREEMENT_PERCENT,
         }
     }
 }
@@ -238,6 +248,8 @@ impl From<&RuntimeConfig> for FileConfig {
             },
             monitor: MonitorFileConfig {
                 minimum_position_confidence_percent: config.minimum_position_confidence_percent,
+                minimum_reference_confidence_percent: config.minimum_reference_confidence_percent,
+                minimum_reference_agreement_percent: config.minimum_reference_agreement_percent,
             },
             algorithm: config.analysis.into(),
         }
@@ -280,6 +292,12 @@ fn load_from_path(
         minimum_position_confidence_percent: file_config
             .monitor
             .minimum_position_confidence_percent,
+        minimum_reference_confidence_percent: file_config
+            .monitor
+            .minimum_reference_confidence_percent,
+        minimum_reference_agreement_percent: file_config
+            .monitor
+            .minimum_reference_agreement_percent,
         analysis: file_config.algorithm.into(),
     };
     config.validate()?;
@@ -351,6 +369,8 @@ mod tests {
             "[runtime]\nsample_interval_secs = 0\n",
             "[camera]\nsample_count = 0\n",
             "[monitor]\nminimum_position_confidence_percent = 101.0\n",
+            "[monitor]\nminimum_reference_confidence_percent = -1.0\n",
+            "[monitor]\nminimum_reference_agreement_percent = 101.0\n",
             "[algorithm]\nbase_tile_rows = 0\n",
             "[algorithm]\nprofile_full_weight_response = nan\n",
             "[runtime]\nunknown = true\n",
@@ -368,6 +388,8 @@ mod tests {
         let config = RuntimeConfig {
             device_index: 3,
             sample_count: 14,
+            minimum_reference_confidence_percent: 75.0,
+            minimum_reference_agreement_percent: 95.0,
             analysis: AnalysisConfig {
                 base_tile_rows: 3,
                 ..AnalysisConfig::default()
@@ -381,6 +403,8 @@ mod tests {
 
         assert_eq!(loaded.device_index, 3);
         assert_eq!(loaded.sample_count, 14);
+        assert_eq!(loaded.minimum_reference_confidence_percent, 75.0);
+        assert_eq!(loaded.minimum_reference_agreement_percent, 95.0);
         assert_eq!(loaded.analysis.base_tile_rows, 3);
         assert_eq!(loaded.sample_interval, config.sample_interval);
     }

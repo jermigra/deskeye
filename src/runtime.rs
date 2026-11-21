@@ -15,8 +15,9 @@ use crate::{
     activity::{ActivitySource, X11ActivitySource},
     camera,
     monitor::{
-        CalibrationInfo, DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT, DeskPosition, Monitor,
-        MonitorState, PositionEstimate,
+        CalibrationInfo, DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT,
+        DEFAULT_MINIMUM_REFERENCE_AGREEMENT_PERCENT, DEFAULT_MINIMUM_REFERENCE_CONFIDENCE_PERCENT,
+        DeskPosition, Monitor, MonitorState, PositionEstimate,
     },
 };
 use deskeye_engine::AnalysisConfig;
@@ -30,6 +31,8 @@ pub struct RuntimeConfig {
     pub capture_duration: Duration,
     pub sample_count: usize,
     pub minimum_position_confidence_percent: f64,
+    pub minimum_reference_confidence_percent: f64,
+    pub minimum_reference_agreement_percent: f64,
     pub analysis: AnalysisConfig,
 }
 
@@ -43,6 +46,8 @@ impl Default for RuntimeConfig {
             capture_duration: Duration::from_secs(2),
             sample_count: 10,
             minimum_position_confidence_percent: DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT,
+            minimum_reference_confidence_percent: DEFAULT_MINIMUM_REFERENCE_CONFIDENCE_PERCENT,
+            minimum_reference_agreement_percent: DEFAULT_MINIMUM_REFERENCE_AGREEMENT_PERCENT,
             analysis: AnalysisConfig::default(),
         }
     }
@@ -82,6 +87,23 @@ impl RuntimeConfig {
                 io::ErrorKind::InvalidInput,
                 "minimum position confidence must be between 0 and 100 percent",
             ));
+        }
+        for (name, value) in [
+            (
+                "minimum reference confidence",
+                self.minimum_reference_confidence_percent,
+            ),
+            (
+                "minimum reference agreement",
+                self.minimum_reference_agreement_percent,
+            ),
+        ] {
+            if !value.is_finite() || !(0.0..=100.0).contains(&value) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} must be between 0 and 100 percent"),
+                ));
+            }
         }
         self.analysis.validate()?;
         Ok(())
@@ -250,6 +272,10 @@ fn run_worker(
 ) {
     let mut monitor =
         Monitor::with_config(config.minimum_position_confidence_percent, config.analysis);
+    monitor.set_reference_thresholds(
+        config.minimum_reference_confidence_percent,
+        config.minimum_reference_agreement_percent,
+    );
     let mut next_sample_at = None;
     let mut monitoring_paused = false;
     let mut pending = PendingCommands::default();
@@ -302,6 +328,10 @@ fn run_worker(
             let camera_changed = config.device_index != updated.device_index;
             let had_calibration = monitor.calibration_info().is_some();
             monitor.set_minimum_position_confidence(updated.minimum_position_confidence_percent);
+            monitor.set_reference_thresholds(
+                updated.minimum_reference_confidence_percent,
+                updated.minimum_reference_agreement_percent,
+            );
             monitor.set_analysis_config(updated.analysis);
             config = updated;
             next_activity_poll = Instant::now();
@@ -600,7 +630,12 @@ fn sample(
 
     match result {
         Ok((estimate, state)) => {
-            if estimate.has_confident_position(config.minimum_position_confidence_percent) {
+            if estimate.has_confident_position(config.minimum_position_confidence_percent)
+                || state.pending_position_confirmation.is_some()
+                || estimate
+                    .position
+                    .is_some_and(|position| state.last_known_position == Some(position))
+            {
                 send_event(events, RuntimeEvent::EstimateUpdated { estimate, state })
             } else {
                 *next_sample_at = None;
@@ -734,7 +769,11 @@ mod tests {
         let mut pending = PendingCommands::default();
         let stop_requested = AtomicBool::new(false);
         accept_command(RuntimeCommand::SampleNow, &mut pending, &stop_requested);
-        accept_command(RuntimeCommand::PauseMonitoring, &mut pending, &stop_requested);
+        accept_command(
+            RuntimeCommand::PauseMonitoring,
+            &mut pending,
+            &stop_requested,
+        );
         accept_command(RuntimeCommand::SampleNow, &mut pending, &stop_requested);
 
         assert_eq!(pending.monitoring_paused, Some(true));
@@ -745,8 +784,16 @@ mod tests {
     fn resume_replaces_pending_pause() {
         let mut pending = PendingCommands::default();
         let stop_requested = AtomicBool::new(false);
-        accept_command(RuntimeCommand::PauseMonitoring, &mut pending, &stop_requested);
-        accept_command(RuntimeCommand::ResumeMonitoring, &mut pending, &stop_requested);
+        accept_command(
+            RuntimeCommand::PauseMonitoring,
+            &mut pending,
+            &stop_requested,
+        );
+        accept_command(
+            RuntimeCommand::ResumeMonitoring,
+            &mut pending,
+            &stop_requested,
+        );
 
         assert_eq!(pending.monitoring_paused, Some(false));
     }

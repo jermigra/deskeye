@@ -47,7 +47,10 @@ enum UserAction {
     Ignore,
 }
 
-pub fn run_interactive(config: RuntimeConfig, config_path: PathBuf) -> Result<(), Box<dyn Error>> {
+pub fn run_interactive(
+    mut config: RuntimeConfig,
+    config_path: PathBuf,
+) -> Result<(), Box<dyn Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
@@ -60,6 +63,17 @@ pub fn run_interactive(config: RuntimeConfig, config_path: PathBuf) -> Result<()
     // dashboard and corrupting its display. Camera failures are reported in
     // the dashboard status instead.
     opencv::core::set_log_level(opencv::core::LogLevel::LOG_LEVEL_SILENT)?;
+
+    let devices = crate::camera::available_devices()?;
+    if devices.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no available V4L2 camera devices were found",
+        )
+        .into());
+    }
+    config.device_index = select_camera(&devices, config.device_index)?;
+    config::save(&config_path, &config)?;
 
     let mut runtime = MonitorRuntime::start_with_config(config.clone())?;
     let mut active_config = config;
@@ -203,6 +217,67 @@ pub fn run_interactive(config: RuntimeConfig, config_path: PathBuf) -> Result<()
     }
 }
 
+fn select_camera(devices: &[i32], saved_device: i32) -> io::Result<i32> {
+    let mut selected = preferred_camera_index(devices, saved_device);
+    let mut terminal = TerminalGuard::enable()?;
+    loop {
+        terminal.terminal.draw(|frame| {
+            let area = frame.area();
+            let chunks = Layout::vertical([Constraint::Length(3), Constraint::Min(3)]).split(area);
+            frame.render_widget(
+                Paragraph::new("Select the camera for DeskEye · ↑/↓ move · Enter select"),
+                chunks[0],
+            );
+            let items = devices.iter().enumerate().map(|(index, device)| {
+                let marker = if index == selected { "▶ " } else { "  " };
+                let saved = if *device == saved_device {
+                    " (saved)"
+                } else {
+                    ""
+                };
+                ListItem::new(format!("{marker}/dev/video{device}{saved}"))
+            });
+            frame.render_widget(
+                List::new(items)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title("Available cameras"),
+                    )
+                    .highlight_style(
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                chunks[1],
+            );
+        })?;
+        if let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            match key.code {
+                KeyCode::Up => selected = selected.saturating_sub(1),
+                KeyCode::Down => selected = (selected + 1).min(devices.len() - 1),
+                KeyCode::Enter => return Ok(devices[selected]),
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "camera selection cancelled",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn preferred_camera_index(devices: &[i32], saved_device: i32) -> usize {
+    devices
+        .iter()
+        .position(|device| *device == saved_device)
+        .unwrap_or(0)
+}
+
 struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
 }
@@ -280,7 +355,16 @@ fn handle_runtime_event(
         RuntimeEvent::EstimateUpdated { estimate, state } => {
             dashboard.update_state(&state);
             dashboard.estimate = Some(estimate);
-            dashboard.status = ready_status();
+            dashboard.status = state
+                .reference_update_status
+                .clone()
+                .unwrap_or_else(|| match state.pending_position_confirmation {
+                    Some(position) => format!(
+                        "{} reference candidate · awaiting stable match",
+                        position.as_str()
+                    ),
+                    None => ready_status(),
+                });
             if terminal.is_some() {
                 redraw_dashboard(terminal, dashboard)?;
             }
@@ -288,10 +372,15 @@ fn handle_runtime_event(
         RuntimeEvent::PositionConfirmationRequired { estimate, state } => {
             dashboard.update_state(&state);
             dashboard.estimate = Some(estimate);
-            dashboard.status = format!(
+            let confirmation = format!(
                 "Estimate was uncertain or below {:.1}% confidence; confirm your current position.",
                 active_config.minimum_position_confidence_percent
             );
+            dashboard.status = state
+                .reference_update_status
+                .as_ref()
+                .map(|status| format!("{status} {confirmation}"))
+                .unwrap_or(confirmation);
             terminal.take();
             loop {
                 match select_position()? {
@@ -337,7 +426,10 @@ fn handle_runtime_event(
             state,
         } => {
             dashboard.update_state(&state);
-            dashboard.status = ready_status();
+            dashboard.status = state
+                .reference_update_status
+                .clone()
+                .unwrap_or_else(ready_status);
             if terminal.is_some() {
                 redraw_dashboard(terminal, dashboard)?;
             }
@@ -489,6 +581,11 @@ fn print_calibration(info: &CalibrationInfo) {
 struct Dashboard {
     position: Option<DeskPosition>,
     position_established_at: Option<SystemTime>,
+    sitting_reference_captured_at: Option<SystemTime>,
+    standing_reference_captured_at: Option<SystemTime>,
+    pending_position_confirmation: Option<DeskPosition>,
+    pending_position_confirmation_batches: usize,
+    reference_update_status: Option<String>,
     estimate: Option<PositionEstimate>,
     last_successful_capture_at: Option<SystemTime>,
     last_capture_error: Option<String>,
@@ -543,6 +640,11 @@ impl Dashboard {
     fn update_state(&mut self, state: &MonitorState) {
         self.position = state.last_known_position;
         self.position_established_at = state.position_established_at;
+        self.sitting_reference_captured_at = state.sitting_reference_captured_at;
+        self.standing_reference_captured_at = state.standing_reference_captured_at;
+        self.pending_position_confirmation = state.pending_position_confirmation;
+        self.pending_position_confirmation_batches = state.pending_position_confirmation_batches;
+        self.reference_update_status = state.reference_update_status.clone();
         self.last_successful_capture_at = state.last_successful_capture_at;
         self.last_capture_error = state.last_capture_error.clone();
     }
@@ -555,7 +657,7 @@ fn redraw_dashboard(terminal: &mut Option<TerminalGuard>, dashboard: &Dashboard)
     Ok(())
 }
 
-const GENERAL_SETTINGS_COUNT: usize = 7;
+const GENERAL_SETTINGS_COUNT: usize = 8;
 const ALGORITHM_SETTINGS_COUNT: usize = 21;
 
 fn settings_values(
@@ -564,7 +666,6 @@ fn settings_values(
 ) -> Vec<(&'static str, String)> {
     match category {
         SettingsCategory::General => vec![
-            ("Camera device index", config.device_index.to_string()),
             (
                 "Sample interval (seconds)",
                 config.sample_interval.as_secs().to_string(),
@@ -585,6 +686,14 @@ fn settings_values(
             (
                 "Minimum position confidence (percent)",
                 format!("{:.1}", config.minimum_position_confidence_percent),
+            ),
+            (
+                "Minimum reference confidence (percent)",
+                format!("{:.1}", config.minimum_reference_confidence_percent),
+            ),
+            (
+                "Minimum reference agreement (percent)",
+                format!("{:.1}", config.minimum_reference_agreement_percent),
             ),
         ],
         SettingsCategory::Algorithm => {
@@ -822,25 +931,31 @@ fn set_setting_from_input(
     let mut config = target.clone();
     if category == SettingsCategory::General {
         match selected {
-            0 => config.device_index = input.parse::<i32>().map_err(|_| invalid())?,
-            1 => {
+            0 => {
                 config.sample_interval = Duration::from_secs(input.parse().map_err(|_| invalid())?)
             }
-            2 => {
+            1 => {
                 config.activity_poll_interval =
                     Duration::from_millis(input.parse().map_err(|_| invalid())?)
             }
-            3 => {
+            2 => {
                 config.inactivity_timeout =
                     Duration::from_secs(input.parse().map_err(|_| invalid())?)
             }
-            4 => {
+            3 => {
                 config.capture_duration =
                     Duration::from_millis(input.parse().map_err(|_| invalid())?)
             }
-            5 => config.sample_count = input.parse().map_err(|_| invalid())?,
-            6 => {
+            4 => config.sample_count = input.parse().map_err(|_| invalid())?,
+            5 => {
                 config.minimum_position_confidence_percent = input.parse().map_err(|_| invalid())?
+            }
+            6 => {
+                config.minimum_reference_confidence_percent =
+                    input.parse().map_err(|_| invalid())?
+            }
+            7 => {
+                config.minimum_reference_agreement_percent = input.parse().map_err(|_| invalid())?
             }
             _ => return Err(invalid()),
         }
@@ -922,9 +1037,8 @@ fn settings_count(category: SettingsCategory) -> usize {
 fn setting_group(category: SettingsCategory, index: usize) -> &'static str {
     match category {
         SettingsCategory::General => match index {
-            0 => "Camera",
-            1..=3 => "Timing",
-            4..=5 => "Capture",
+            0..=2 => "Timing",
+            3..=4 => "Capture",
             _ => "Position",
         },
         SettingsCategory::Algorithm => match index {
@@ -944,39 +1058,44 @@ fn setting_details(
     match category {
         SettingsCategory::General => match index {
             0 => (
-                "Camera device index",
-                "Selects the camera used for desk monitoring.",
-                "Default 0 · Range 0 and above",
-            ),
-            1 => (
                 "Sample interval",
                 "Time between automatic image samples.",
                 "Default 120 s · Minimum 10 s",
             ),
-            2 => (
+            1 => (
                 "Activity poll interval",
                 "How often user activity is checked.",
                 "Default 1000 ms · Minimum 100 ms",
             ),
-            3 => (
+            2 => (
                 "Inactivity timeout",
                 "Pause automatic sampling after this much inactivity.",
                 "Default 300 s · Minimum 30 s",
             ),
-            4 => (
+            3 => (
                 "Capture duration",
                 "Duration of each camera capture window.",
                 "Default 2000 ms · Minimum 100 ms",
             ),
-            5 => (
+            4 => (
                 "Capture sample count",
                 "Number of frames captured per sample.",
                 "Default 10 · Range 1–60",
             ),
-            _ => (
+            5 => (
                 "Minimum position confidence",
                 "Confidence required to accept a detected position.",
                 "Default 60% · Range 0–100%",
+            ),
+            6 => (
+                "Minimum reference confidence",
+                "Median confidence among votes agreeing on the new reference position.",
+                "Default 70% · Range 0–100%",
+            ),
+            _ => (
+                "Minimum reference agreement",
+                "Share of all frame-pair comparisons that must agree before replacing the reference.",
+                "Default 90% · Range 0–100%",
             ),
         },
         SettingsCategory::Algorithm => match index {
@@ -1101,13 +1220,6 @@ fn adjust_setting(
     }
     match selected {
         0 => {
-            config.device_index = if increase {
-                config.device_index.saturating_add(1)
-            } else {
-                config.device_index.saturating_sub(1).max(0)
-            };
-        }
-        1 => {
             let secs = config.sample_interval.as_secs();
             let secs = if increase {
                 secs.saturating_add(10)
@@ -1116,7 +1228,7 @@ fn adjust_setting(
             };
             config.sample_interval = Duration::from_secs(secs.max(10));
         }
-        2 => {
+        1 => {
             let millis = config.activity_poll_interval.as_millis() as u64;
             let millis = if increase {
                 millis.saturating_add(100)
@@ -1125,7 +1237,7 @@ fn adjust_setting(
             };
             config.activity_poll_interval = Duration::from_millis(millis.max(100));
         }
-        3 => {
+        2 => {
             let secs = config.inactivity_timeout.as_secs();
             let secs = if increase {
                 secs.saturating_add(30)
@@ -1134,7 +1246,7 @@ fn adjust_setting(
             };
             config.inactivity_timeout = Duration::from_secs(secs.max(30));
         }
-        4 => {
+        3 => {
             let millis = config.capture_duration.as_millis() as u64;
             let millis = if increase {
                 millis.saturating_add(100)
@@ -1143,18 +1255,32 @@ fn adjust_setting(
             };
             config.capture_duration = Duration::from_millis(millis.max(100));
         }
-        5 => {
+        4 => {
             config.sample_count = if increase {
                 config.sample_count.saturating_add(1).min(60)
             } else {
                 config.sample_count.saturating_sub(1).max(1)
             };
         }
-        6 => {
+        5 => {
             config.minimum_position_confidence_percent = if increase {
                 (config.minimum_position_confidence_percent + 5.0).min(100.0)
             } else {
                 (config.minimum_position_confidence_percent - 5.0).max(0.0)
+            };
+        }
+        6 => {
+            config.minimum_reference_confidence_percent = if increase {
+                (config.minimum_reference_confidence_percent + 5.0).min(100.0)
+            } else {
+                (config.minimum_reference_confidence_percent - 5.0).max(0.0)
+            };
+        }
+        7 => {
+            config.minimum_reference_agreement_percent = if increase {
+                (config.minimum_reference_agreement_percent + 5.0).min(100.0)
+            } else {
+                (config.minimum_reference_agreement_percent - 5.0).max(0.0)
             };
         }
         _ => {}
@@ -1423,7 +1549,7 @@ fn draw_dashboard(terminal: &mut TerminalGuard, dashboard: &Dashboard) -> io::Re
             let areas = Layout::vertical([
                 Constraint::Length(6),
                 Constraint::Min(5),
-                Constraint::Length(5),
+                Constraint::Length(7),
             ])
             .split(frame.area());
 
@@ -1502,9 +1628,19 @@ fn draw_dashboard(terminal: &mut TerminalGuard, dashboard: &Dashboard) -> io::Re
                 "Last successful capture: {}",
                 format_capture_timestamp(dashboard.last_successful_capture_at)
             );
+            let sitting_reference_age_line = format!(
+                "Sitting reference age: {}",
+                format_elapsed_since(dashboard.sitting_reference_captured_at, SystemTime::now())
+            );
+            let standing_reference_age_line = format!(
+                "Standing reference age: {}",
+                format_elapsed_since(dashboard.standing_reference_captured_at, SystemTime::now())
+            );
             let footer = Paragraph::new(vec![
                 status_line,
                 Line::from(last_success_line),
+                Line::from(sitting_reference_age_line),
+                Line::from(standing_reference_age_line),
                 Line::from("Any key: sample   ·   f: flip   ·   r: report   ·   c: config   ·   q / Esc / Ctrl+C: quit"),
             ])
             .block(Block::default().borders(Borders::ALL).title(" Status "));
@@ -1555,6 +1691,25 @@ fn format_capture_timestamp(captured_at: Option<SystemTime>) -> String {
     let minute = day_seconds % 3_600 / 60;
     let second = day_seconds % 60;
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+fn format_elapsed_since(captured_at: Option<SystemTime>, now: SystemTime) -> String {
+    let Some(captured_at) = captured_at else {
+        return "never".to_owned();
+    };
+    let Ok(elapsed) = now.duration_since(captured_at) else {
+        return "unknown".to_owned();
+    };
+    let seconds = elapsed.as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else if seconds < 86_400 {
+        format!("{}h {}m", seconds / 3_600, seconds % 3_600 / 60)
+    } else {
+        format!("{}d {}h", seconds / 86_400, seconds % 86_400 / 3_600)
+    }
 }
 
 fn dashboard_status_line(dashboard: &Dashboard) -> String {
@@ -1650,6 +1805,16 @@ fn dashboard_report_lines(dashboard: &Dashboard) -> Vec<String> {
         .map(|(index, pair)| {
             [
                 (index + 1).to_string(),
+                pair.reference_position
+                    .map(DeskPosition::as_str)
+                    .unwrap_or("n/a")
+                    .to_owned(),
+                pair.reference_frame_index
+                    .map(|frame| (frame + 1).to_string())
+                    .unwrap_or_else(|| "n/a".to_owned()),
+                pair.comparison_frame_index
+                    .map(|frame| (frame + 1).to_string())
+                    .unwrap_or_else(|| "n/a".to_owned()),
                 pair.position
                     .map(DeskPosition::as_str)
                     .unwrap_or("unavailable")
@@ -1670,26 +1835,42 @@ fn dashboard_report_lines(dashboard: &Dashboard) -> Vec<String> {
             ]
         })
         .collect();
-    let headers = ["Pair", "Result", "Confidence", "Impact", "dy (px)"].map(str::to_owned);
-    let mut widths: [usize; 5] = std::array::from_fn(|index| headers[index].len());
+    let headers = [
+        "Pair",
+        "Reference",
+        "Ref frame",
+        "Sample frame",
+        "Result",
+        "Confidence",
+        "Impact",
+        "dy (px)",
+    ]
+    .map(str::to_owned);
+    let mut widths: [usize; 8] = std::array::from_fn(|index| headers[index].len());
     for row in &rows {
         for (width, value) in widths.iter_mut().zip(row) {
             *width = (*width).max(value.len());
         }
     }
-    let format_row = |row: &[String; 5]| {
+    let format_row = |row: &[String; 8]| {
         format!(
-            "{:>pair_width$} | {:<result_width$} | {:>confidence_width$} | {:>impact_width$} | {:>dy_width$}",
+            "{:>pair_width$} | {:<reference_width$} | {:>reference_frame_width$} | {:>sample_frame_width$} | {:<result_width$} | {:>confidence_width$} | {:>impact_width$} | {:>dy_width$}",
             row[0],
             row[1],
             row[2],
             row[3],
             row[4],
+            row[5],
+            row[6],
+            row[7],
             pair_width = widths[0],
-            result_width = widths[1],
-            confidence_width = widths[2],
-            impact_width = widths[3],
-            dy_width = widths[4],
+            reference_width = widths[1],
+            reference_frame_width = widths[2],
+            sample_frame_width = widths[3],
+            result_width = widths[4],
+            confidence_width = widths[5],
+            impact_width = widths[6],
+            dy_width = widths[7],
         )
     };
     lines.push(format_row(&headers));
@@ -2125,9 +2306,10 @@ mod tests {
     use super::{
         Dashboard, EYE_SCALE, FLAME_OUTLINE, POSTURE_FLOOR_Y, PostureGeometry, SettingsCategory,
         SettingsMenu, UserAction, adjust_setting, dashboard_info_lines, dashboard_report_lines,
-        dashboard_timer_label, format_capture_timestamp, next_position_selection,
-        position_choice_line, posture_bounds, render_posture_with_activity, render_settings,
-        set_setting_from_input, settings_values, user_action, write_terminal_line,
+        dashboard_timer_label, format_capture_timestamp, format_elapsed_since,
+        next_position_selection, position_choice_line, posture_bounds, preferred_camera_index,
+        render_posture_with_activity, render_settings, set_setting_from_input, settings_values,
+        user_action, write_terminal_line,
     };
     use crate::{
         monitor::{DeskPosition, PairResult, PositionEstimate},
@@ -2136,6 +2318,12 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn camera_selector_prefers_saved_device_and_falls_back_when_unavailable() {
+        assert_eq!(preferred_camera_index(&[0, 2, 4], 2), 1);
+        assert_eq!(preferred_camera_index(&[0, 2, 4], 3), 0);
+    }
 
     #[test]
     fn position_selector_moves_with_arrows_and_marks_the_selection() {
@@ -2213,7 +2401,7 @@ mod tests {
     #[test]
     fn configuration_menu_edits_values_with_safe_lower_bounds() {
         let mut config = RuntimeConfig::default();
-        for selected in [1, 2, 3, 4, 5, 6] {
+        for selected in 0..8 {
             adjust_setting(&mut config, SettingsCategory::General, selected, false);
             assert!(config.validate().is_ok());
         }
@@ -2223,12 +2411,14 @@ mod tests {
         assert_eq!(config.capture_duration, Duration::from_millis(1_900));
         assert_eq!(config.sample_count, 9);
         assert_eq!(config.minimum_position_confidence_percent, 55.0);
+        assert_eq!(config.minimum_reference_confidence_percent, 65.0);
+        assert_eq!(config.minimum_reference_agreement_percent, 85.0);
 
-        for selected in 0..7 {
+        for selected in 0..8 {
             adjust_setting(&mut config, SettingsCategory::General, selected, false);
         }
         assert!(config.validate().is_ok());
-        assert_eq!(settings_values(&config, SettingsCategory::General).len(), 7);
+        assert_eq!(settings_values(&config, SettingsCategory::General).len(), 8);
 
         for selected in 0..21 {
             adjust_setting(&mut config, SettingsCategory::Algorithm, selected, false);
@@ -2259,7 +2449,7 @@ mod tests {
         for expected in [
             "General",
             "Algorithm",
-            "Camera",
+            "Timing",
             "Setting details",
             "Save & Apply",
             "/tmp/deskeye.toml",
@@ -2307,18 +2497,27 @@ mod tests {
                 position: Some(DeskPosition::Standing),
                 pair_results: vec![
                     PairResult {
+                        reference_position: Some(DeskPosition::Sitting),
+                        reference_frame_index: Some(0),
+                        comparison_frame_index: Some(0),
                         position: Some(DeskPosition::Sitting),
                         dy: Some(-0.25),
                         confidence: 0.4,
                         impact_ratio_percent: Some(26.7),
                     },
                     PairResult {
+                        reference_position: Some(DeskPosition::Standing),
+                        reference_frame_index: Some(1),
+                        comparison_frame_index: Some(0),
                         position: Some(DeskPosition::Standing),
                         dy: Some(123456.5),
                         confidence: 0.9,
                         impact_ratio_percent: Some(60.0),
                     },
                     PairResult {
+                        reference_position: None,
+                        reference_frame_index: None,
+                        comparison_frame_index: None,
                         position: None,
                         dy: None,
                         confidence: 0.2,
@@ -2349,11 +2548,49 @@ mod tests {
             .collect();
         assert_eq!(
             cells[0],
-            ["Pair", "Result", "Confidence", "Impact", "dy (px)"]
+            [
+                "Pair",
+                "Reference",
+                "Ref frame",
+                "Sample frame",
+                "Result",
+                "Confidence",
+                "Impact",
+                "dy (px)"
+            ]
         );
-        assert_eq!(cells[1], ["2", "standing", "0.900", "60.0%", "123456.50"]);
-        assert_eq!(cells[2], ["1", "sitting", "0.400", "26.7%", "-0.25"]);
-        assert_eq!(cells[3], ["3", "unavailable", "0.200", "13.3%", "n/a"]);
+        assert_eq!(
+            cells[1],
+            [
+                "2",
+                "standing",
+                "2",
+                "1",
+                "standing",
+                "0.900",
+                "60.0%",
+                "123456.50"
+            ]
+        );
+        assert_eq!(
+            cells[2],
+            [
+                "1", "sitting", "1", "1", "sitting", "0.400", "26.7%", "-0.25"
+            ]
+        );
+        assert_eq!(
+            cells[3],
+            [
+                "3",
+                "n/a",
+                "n/a",
+                "n/a",
+                "unavailable",
+                "0.200",
+                "13.3%",
+                "n/a"
+            ]
+        );
         let separators = |line: &str| {
             line.match_indices('|')
                 .map(|(index, _)| index)
@@ -2368,6 +2605,9 @@ mod tests {
         let mut invalid_dashboard = dashboard;
         let estimate = invalid_dashboard.estimate.as_mut().unwrap();
         estimate.pair_results.push(PairResult {
+            reference_position: None,
+            reference_frame_index: None,
+            comparison_frame_index: None,
             position: None,
             dy: Some(f64::INFINITY),
             confidence: f64::NAN,
@@ -2380,7 +2620,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             last_row.split('|').map(str::trim).collect::<Vec<_>>(),
-            ["4", "unavailable", "n/a", "n/a", "n/a"]
+            ["4", "n/a", "n/a", "n/a", "unavailable", "n/a", "n/a", "n/a"]
         );
 
         let empty_report = dashboard_report_lines(&Dashboard::default()).join("\n");
@@ -2692,6 +2932,24 @@ mod tests {
         assert_eq!(
             format_capture_timestamp(dashboard.last_successful_capture_at),
             "1970-01-01 02:46:40 UTC"
+        );
+    }
+
+    #[test]
+    fn reference_capture_status_formats_elapsed_time() {
+        let captured_at = SystemTime::UNIX_EPOCH;
+        assert_eq!(format_elapsed_since(None, captured_at), "never");
+        assert_eq!(
+            format_elapsed_since(Some(captured_at), captured_at + Duration::from_secs(45)),
+            "45s"
+        );
+        assert_eq!(
+            format_elapsed_since(Some(captured_at), captured_at + Duration::from_secs(3_723)),
+            "1h 2m"
+        );
+        assert_eq!(
+            format_elapsed_since(Some(captured_at), captured_at - Duration::from_secs(1)),
+            "unknown"
         );
     }
 }

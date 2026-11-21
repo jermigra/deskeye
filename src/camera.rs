@@ -15,6 +15,21 @@ pub struct CaptureBatch {
     pub elapsed: Duration,
 }
 
+/// Return indices for camera devices that the V4L2 backend can open.
+pub(crate) fn available_devices() -> Result<Vec<i32>, Box<dyn Error>> {
+    let mut devices = Vec::new();
+    // V4L2 indices are conventionally small; stop after a generous range to
+    // avoid probing indefinitely when no camera is attached.
+    for device_index in 0..32 {
+        let mut camera = videoio::VideoCapture::new(device_index, videoio::CAP_V4L2)?;
+        if camera.is_opened()? {
+            devices.push(device_index);
+            camera.release()?;
+        }
+    }
+    Ok(devices)
+}
+
 pub(crate) fn capture_batch(
     device_index: i32,
     capture_duration: Duration,

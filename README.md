@@ -21,9 +21,11 @@ position.
 The live command asks for the current desk position, captures 10 frames during a
 two-second window, and estimates subsequent samples relative to that calibration.
 It samples automatically every two minutes and also supports manual sampling.
-Calibration must be repeated each time the process starts: reference frames are
-held in memory and are not persisted. Captured runtime frames are never saved by
-the application.
+Calibration must be repeated each time the process starts: sitting and standing
+reference frames are held in memory and are not persisted. The first position is
+calibrated at startup; the other position's reference is learned after two
+consecutive samples agree. Captured runtime frames are never saved by the
+application.
 
 ## Product goals and roadmap
 
@@ -106,14 +108,16 @@ for command options.
 ## Calibrate with live camera frames
 
 ```sh
-cargo run --locked --bin deskeye -- live --device 0
+cargo run --locked --bin deskeye -- live
 ```
 
-Use another device index if the camera is not device `0`. Live capture uses
-Linux V4L2. The camera's default negotiated resolution is used, which may be
+At startup, choose a camera from the available Linux V4L2 devices. DeskEye
+remembers the selected device index in its configuration and preselects it on
+subsequent starts; use the startup list to switch cameras. The camera's default
+negotiated resolution is used, which may be
 lower than its maximum. After calibration, DeskEye samples automatically every
 two minutes. Press any key to request an immediate sample, or press `f` to flip
-the current position and relabel the rolling reference without a camera capture;
+the current position and relabel the corresponding reference without a camera capture;
 press `q`, Escape, or Ctrl+C to quit. Live monitoring uses a fixed terminal dashboard with a person-only
 pose illustration for the last known desk position; uncertain estimates and
 sampling errors do not clear that position. Calibration is not saved, so a new
@@ -124,14 +128,15 @@ calibration prompt to configure live settings. The settings screen has **General
 and **Algorithm** tabs (switch with Tab), grouped settings, and a details panel.
 Use Up/Down to select, Left/Right or `+`/`-` to adjust, and Enter to type a number
 directly. Press `s` to save and apply, `d` to reset after confirmation, and
-Escape to cancel (with confirmation if there are unsaved changes). Switching
-camera devices clears the old calibration and asks you to calibrate again.
+Escape to cancel (with confirmation if there are unsaved changes). Camera
+selection happens before calibration; changing devices requires a new
+calibration on the next process start.
 
 Live monitoring reads optional TOML settings from
 `$XDG_CONFIG_HOME/deskeye/config.toml` (or `~/.config/deskeye/config.toml`). A
 missing default file uses the built-in defaults. Pass `--config PATH` to select
-an explicit file; `--device INDEX` overrides its camera device setting. For
-example:
+an explicit file. The selected camera is stored in the `[camera]` section along
+with the capture settings. For example:
 
 ```toml
 [camera]
@@ -146,6 +151,8 @@ inactivity_timeout_secs = 300
 
 [monitor]
 minimum_position_confidence_percent = 60.0
+minimum_reference_confidence_percent = 70.0
+minimum_reference_agreement_percent = 90.0
 
 [algorithm]
 base_tile_columns = 4
@@ -157,11 +164,26 @@ min_meaningful_vertical_shift_px = 3.0
 
 All sections and keys are optional; omitted values use defaults. Durations must
 be positive, sample count must be positive, and confidence must be between 0 and
-100. Algorithm settings cover tile layout, profile matching, vote weights, and
-confidence thresholds; the TUI's **Algorithm** tab exposes each setting. Unknown
-keys are rejected to catch typos. The `compare` command and developer reports
-continue to use engine defaults unless they explicitly provide an
-`AnalysisConfig` through the Rust API.
+100. Each position has its own in-memory reference. Same-position references are
+refreshed only if the median confidence of votes for that position meets
+`minimum_reference_confidence_percent` and at least
+`minimum_reference_agreement_percent` of all frame-pair comparisons agree
+(unavailable comparisons count against agreement). A position change, including
+learning the second reference, is reflected in the detected position as soon as
+the configured agreement threshold is met. The first agreeing batch is held as
+a temporary reference candidate; the next batch must still agree on position and
+match that candidate at the configured confidence and agreement thresholds
+before it replaces the reference. If the candidate is unstable, it is restarted
+or discarded without replacing either reference. If the two reference analyses
+conflict, the current position and both references are retained. The dashboard
+shows reference-candidate progress and the age of each position's reference. Its
+analysis report identifies each pair's reference position and one-based
+reference/sample frame numbers. Algorithm settings cover tile
+layout, profile matching, vote weights, and confidence thresholds; the TUI's
+**Algorithm** tab exposes each setting. The TUI's **General** tab exposes
+position and reference-promotion thresholds. Unknown keys are rejected to catch
+typos. The `compare` command and developer reports continue to use engine defaults
+unless they explicitly provide an `AnalysisConfig` through the Rust API.
 
 On X11, the live command checks desktop-wide keyboard/pointer idle time once per
 second through the XScreenSaver extension. After five minutes idle, the position
