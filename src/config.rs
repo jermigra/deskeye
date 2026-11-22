@@ -15,7 +15,7 @@ use crate::{
         DEFAULT_MINIMUM_POSITION_CONFIDENCE_PERCENT, DEFAULT_MINIMUM_REFERENCE_AGREEMENT_PERCENT,
         DEFAULT_MINIMUM_REFERENCE_CONFIDENCE_PERCENT,
     },
-    runtime::RuntimeConfig,
+    runtime::{MonitoringMode, RuntimeConfig},
 };
 use deskeye_engine::AnalysisConfig;
 
@@ -53,6 +53,9 @@ struct RuntimeFileConfig {
     sample_interval_secs: u64,
     activity_poll_interval_ms: u64,
     inactivity_timeout_secs: u64,
+    monitoring_mode: MonitoringMode,
+    tracking_fps: u32,
+    settle_duration_secs: u64,
 }
 
 impl Default for RuntimeFileConfig {
@@ -62,6 +65,9 @@ impl Default for RuntimeFileConfig {
             sample_interval_secs: defaults.sample_interval.as_secs(),
             activity_poll_interval_ms: defaults.activity_poll_interval.as_millis() as u64,
             inactivity_timeout_secs: defaults.inactivity_timeout.as_secs(),
+            monitoring_mode: defaults.monitoring_mode,
+            tracking_fps: defaults.tracking_fps,
+            settle_duration_secs: defaults.settle_duration.as_secs(),
         }
     }
 }
@@ -245,6 +251,9 @@ impl From<&RuntimeConfig> for FileConfig {
                 sample_interval_secs: config.sample_interval.as_secs(),
                 activity_poll_interval_ms: config.activity_poll_interval.as_millis() as u64,
                 inactivity_timeout_secs: config.inactivity_timeout.as_secs(),
+                monitoring_mode: config.monitoring_mode,
+                tracking_fps: config.tracking_fps,
+                settle_duration_secs: config.settle_duration.as_secs(),
             },
             monitor: MonitorFileConfig {
                 minimum_position_confidence_percent: config.minimum_position_confidence_percent,
@@ -287,6 +296,9 @@ fn load_from_path(
             file_config.runtime.activity_poll_interval_ms,
         ),
         inactivity_timeout: Duration::from_secs(file_config.runtime.inactivity_timeout_secs),
+        monitoring_mode: file_config.runtime.monitoring_mode,
+        tracking_fps: file_config.runtime.tracking_fps,
+        settle_duration: Duration::from_secs(file_config.runtime.settle_duration_secs),
         capture_duration: Duration::from_millis(file_config.camera.capture_duration_ms),
         sample_count: file_config.camera.sample_count,
         minimum_position_confidence_percent: file_config
@@ -317,6 +329,7 @@ mod tests {
     use std::{fs, time::Duration};
 
     use super::{load, load_from_path};
+    use crate::runtime::MonitoringMode;
     use crate::runtime::RuntimeConfig;
     use deskeye_engine::AnalysisConfig;
 
@@ -361,6 +374,7 @@ mod tests {
         assert_eq!(config.device_index, 0);
         assert_eq!(config.sample_count, 10);
         assert_eq!(config.analysis.base_tile_columns, 5);
+        assert_eq!(config.monitoring_mode, MonitoringMode::Periodic);
     }
 
     #[test]
@@ -374,6 +388,8 @@ mod tests {
             "[algorithm]\nbase_tile_rows = 0\n",
             "[algorithm]\nprofile_full_weight_response = nan\n",
             "[runtime]\nunknown = true\n",
+            "[runtime]\ntracking_fps = 0\n",
+            "[runtime]\nsettle_duration_secs = 0\n",
         ] {
             let path = temp_config_path();
             fs::write(&path, contents).unwrap();
@@ -390,6 +406,9 @@ mod tests {
             sample_count: 14,
             minimum_reference_confidence_percent: 75.0,
             minimum_reference_agreement_percent: 95.0,
+            monitoring_mode: MonitoringMode::Hybrid,
+            tracking_fps: 3,
+            settle_duration: Duration::from_secs(4),
             analysis: AnalysisConfig {
                 base_tile_rows: 3,
                 ..AnalysisConfig::default()
@@ -406,6 +425,9 @@ mod tests {
         assert_eq!(loaded.minimum_reference_confidence_percent, 75.0);
         assert_eq!(loaded.minimum_reference_agreement_percent, 95.0);
         assert_eq!(loaded.analysis.base_tile_rows, 3);
+        assert_eq!(loaded.monitoring_mode, MonitoringMode::Hybrid);
+        assert_eq!(loaded.tracking_fps, 3);
+        assert_eq!(loaded.settle_duration, Duration::from_secs(4));
         assert_eq!(loaded.sample_interval, config.sample_interval);
     }
 }

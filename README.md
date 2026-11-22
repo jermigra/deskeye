@@ -12,15 +12,24 @@ sampling; desktop frontends and reminders are planned, not yet implemented.
 Runtime camera frames must be processed locally and kept in memory, not saved.
 DeskEye tracks keyboard and pointer activity to pause the position timer when the
 user is away; it does not record keystrokes or track whether a person is present.
+Hybrid monitoring keeps the selected camera open while monitoring is active, so
+the camera's activity indicator may remain on; periodic mode closes it between
+samples.
 
 ## Current status
 
 The detection library compares two same-sized frames using a known reference
 position.
 
-The live command asks for the current desk position, captures 10 frames during a
-two-second window, and estimates subsequent samples relative to that calibration.
-It samples automatically every two minutes and also supports manual sampling.
+The live command asks for the current desk position and captures 10 frames during
+a two-second window. By default it estimates subsequent position samples relative
+to that calibration every two minutes, and also supports manual sampling. An
+optional hybrid mode keeps the camera open, tracks low-resolution sparse optical
+flow, and compares stable endpoints with calibrated references. Uncertain
+observations never interrupt monitoring or ask the user to identify a position:
+DeskEye keeps the last confirmed position and retries on later samples. A new
+endpoint is learned only after repeated stable matches against a temporary
+candidate.
 Calibration must be repeated each time the process starts: sitting and standing
 reference frames are held in memory and are not persisted. The first position is
 calibrated at startup; the other position's reference is learned after two
@@ -124,8 +133,12 @@ sampling errors do not clear that position. Calibration is not saved, so a new
 process start asks for the current desk position again. See
 [Vertical Translation Detection](translation-detection.md) for how to interpret
 estimates and confidence. Press `c` in the dashboard or from the initial
-calibration prompt to configure live settings. The settings screen has **General**
-and **Algorithm** tabs (switch with Tab), grouped settings, and a details panel.
+calibration prompt to configure live settings. The settings screen has **General**,
+**Periodic**, **Hybrid**, and **Image matching** tabs (switch with Tab). Periodic
+and Hybrid tabs are marked active or inactive for the selected mode. Image
+matching settings apply to image snapshots in both modes; optical-flow tracking
+settings are separate. Each setting includes its applicability. Inactivity pauses
+the position timer, not automatic sampling.
 Use Up/Down to select, Left/Right or `+`/`-` to adjust, and Enter to type a number
 directly. Press `s` to save and apply, `d` to reset after confirmation, and
 Escape to cancel (with confirmation if there are unsaved changes). Camera
@@ -148,6 +161,9 @@ sample_count = 10
 sample_interval_secs = 120
 activity_poll_interval_ms = 1000
 inactivity_timeout_secs = 300
+monitoring_mode = "periodic" # or "hybrid"
+tracking_fps = 2
+settle_duration_secs = 3
 
 [monitor]
 minimum_position_confidence_percent = 60.0
@@ -171,17 +187,16 @@ refreshed only if the median confidence of votes for that position meets
 (unavailable comparisons count against agreement). A position change, including
 learning the second reference, is reflected in the detected position as soon as
 the configured agreement threshold is met. The first agreeing batch is held as
-a temporary reference candidate; the next batch must still agree on position and
+a temporary reference candidate; a later batch must still agree on position and
 match that candidate at the configured confidence and agreement thresholds
 before it replaces the reference. If the candidate is unstable, it is restarted
 or discarded without replacing either reference. If the two reference analyses
 conflict, the current position and both references are retained. The dashboard
 shows reference-candidate progress and the age of each position's reference. Its
 analysis report identifies each pair's reference position and one-based
-reference/sample frame numbers. Algorithm settings cover tile
-layout, profile matching, vote weights, and confidence thresholds; the TUI's
-**Algorithm** tab exposes each setting. The TUI's **General** tab exposes
-position and reference-promotion thresholds. Unknown keys are rejected to catch
+reference/sample frame numbers. **Image matching** settings cover endpoint
+confidence thresholds, tile layout, profile matching, vote weights, and evidence
+quality. Unknown keys are rejected to catch
 typos. The `compare` command and developer reports continue to use engine defaults
 unless they explicitly provide an `AnalysisConfig` through the Rust API.
 

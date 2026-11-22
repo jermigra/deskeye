@@ -1,6 +1,7 @@
 //! Worker-thread orchestration for calibration and periodic desk monitoring.
 
 use std::{
+    collections::VecDeque,
     io,
     sync::{
         Arc,
@@ -21,10 +22,26 @@ use crate::{
     },
 };
 use deskeye_engine::AnalysisConfig;
+use deskeye_engine::SparseMotionTracker;
+use opencv::prelude::MatTraitConst;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MonitoringMode {
+    /// Take a short sample at the configured interval; the camera is otherwise off.
+    #[default]
+    Periodic,
+    /// Keep the camera open and use sparse optical flow to observe transitions.
+    Hybrid,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeConfig {
     pub device_index: i32,
+    pub monitoring_mode: MonitoringMode,
+    pub tracking_fps: u32,
+    pub settle_duration: Duration,
     pub sample_interval: Duration,
     pub activity_poll_interval: Duration,
     pub inactivity_timeout: Duration,
@@ -40,6 +57,9 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             device_index: 0,
+            monitoring_mode: MonitoringMode::default(),
+            tracking_fps: 2,
+            settle_duration: Duration::from_secs(3),
             sample_interval: Duration::from_secs(120),
             activity_poll_interval: Duration::from_secs(1),
             inactivity_timeout: Duration::from_secs(300),
@@ -59,6 +79,20 @@ impl RuntimeConfig {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "camera device index must be zero or greater",
+            ));
+        }
+        if !(1..=10).contains(&self.tracking_fps) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tracking FPS must be between 1 and 10",
+            ));
+        }
+        if self.settle_duration < Duration::from_secs(1)
+            || self.settle_duration > Duration::from_secs(30)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "settling duration must be between 1 and 30 seconds",
             ));
         }
         for (name, duration) in [
@@ -152,9 +186,8 @@ pub enum RuntimeEvent {
         position: DeskPosition,
         state: MonitorState,
     },
-    PositionConfirmationRequired {
-        estimate: PositionEstimate,
-        state: MonitorState,
+    MotionStatus {
+        status: String,
     },
     OperationFailed {
         operation: Operation,
@@ -282,6 +315,13 @@ fn run_worker(
     let mut activity_source: Option<Box<dyn ActivitySource>> = None;
     let mut user_active = true;
     let mut next_activity_poll = Instant::now();
+    let mut camera_stream: Option<camera::CameraStream> = None;
+    let mut motion_tracker = SparseMotionTracker::default();
+    let mut next_tracking_at = Instant::now();
+    let mut consecutive_motion = 0_u8;
+    let mut transition_started_at: Option<Instant> = None;
+    let mut settling_started_at: Option<Instant> = None;
+    let mut endpoint_frames = VecDeque::with_capacity(5);
 
     if events.send(RuntimeEvent::CalibrationRequired).is_err() {
         return;
@@ -306,6 +346,11 @@ fn run_worker(
             if paused {
                 pending.sample_now = false;
                 next_sample_at = None;
+                camera_stream = None;
+                motion_tracker.reset();
+                transition_started_at = None;
+                settling_started_at = None;
+                endpoint_frames.clear();
             } else if monitor.calibration_info().is_some() {
                 // Start with a full interval after resuming instead of trying to
                 // catch up on samples skipped while monitoring was paused.
@@ -326,6 +371,11 @@ fn run_worker(
                 continue;
             }
             let camera_changed = config.device_index != updated.device_index;
+            camera_stream = None;
+            motion_tracker.reset();
+            transition_started_at = None;
+            settling_started_at = None;
+            endpoint_frames.clear();
             let had_calibration = monitor.calibration_info().is_some();
             monitor.set_minimum_position_confidence(updated.minimum_position_confidence_percent);
             monitor.set_reference_thresholds(
@@ -369,6 +419,10 @@ fn run_worker(
             {
                 break;
             }
+            motion_tracker.reset();
+            transition_started_at = None;
+            settling_started_at = None;
+            endpoint_frames.clear();
             continue;
         }
 
@@ -381,9 +435,14 @@ fn run_worker(
                 &events,
                 &stop_requested,
                 &mut next_sample_at,
+                &mut camera_stream,
             ) {
                 break;
             }
+            motion_tracker.reset();
+            endpoint_frames.clear();
+            transition_started_at = None;
+            settling_started_at = None;
             continue;
         }
 
@@ -396,9 +455,12 @@ fn run_worker(
                 &events,
                 &stop_requested,
                 &mut next_sample_at,
+                &mut camera_stream,
             ) {
                 break;
             }
+            motion_tracker.reset();
+            endpoint_frames.clear();
             continue;
         }
 
@@ -429,24 +491,90 @@ fn run_worker(
         let sample_timeout = next_sample_at
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(Duration::from_secs(60));
-        let timeout =
+        let mut timeout =
             sample_timeout.min(next_activity_poll.saturating_duration_since(Instant::now()));
+        if !monitoring_paused
+            && config.monitoring_mode == MonitoringMode::Hybrid
+            && monitor.calibration_info().is_some()
+            && camera_stream.is_none()
+            && Instant::now() >= next_tracking_at
+        {
+            let preferred_width = monitor
+                .calibration_info()
+                .map(|info| info.width)
+                .unwrap_or(640);
+            match camera::CameraStream::open(config.device_index, preferred_width) {
+                Ok(stream) => {
+                    tracing::info!(
+                        width = stream.dimensions().0,
+                        height = stream.dimensions().1,
+                        "opened persistent hybrid camera stream"
+                    );
+                    camera_stream = Some(stream);
+                    motion_tracker.reset();
+                    next_tracking_at = Instant::now();
+                }
+                Err(error) => {
+                    monitor.record_capture_failure(&*error);
+                    if !send_event(
+                        &events,
+                        RuntimeEvent::CaptureFailed {
+                            operation: Operation::Sampling,
+                            state: monitor.state().clone(),
+                        },
+                    ) {
+                        break;
+                    }
+                    next_tracking_at = Instant::now() + Duration::from_secs(5);
+                }
+            }
+        }
+        if !monitoring_paused
+            && config.monitoring_mode == MonitoringMode::Hybrid
+            && monitor.calibration_info().is_some()
+        {
+            timeout = timeout.min(next_tracking_at.saturating_duration_since(Instant::now()));
+        }
         match commands.recv_timeout(timeout) {
             Ok(command) => accept_command(command, &mut pending, &stop_requested),
             Err(RecvTimeoutError::Timeout) => {
                 if !monitoring_paused
                     && next_sample_at.is_some_and(|deadline| Instant::now() >= deadline)
-                    && !sample(
+                {
+                    let continued = sample(
                         SamplingKind::Scheduled,
                         &config,
                         &mut monitor,
                         &events,
                         &stop_requested,
                         &mut next_sample_at,
+                        &mut camera_stream,
+                    );
+                    motion_tracker.reset();
+                    endpoint_frames.clear();
+                    if !continued {
+                        break;
+                    }
+                }
+                if config.monitoring_mode == MonitoringMode::Hybrid
+                    && camera_stream.is_some()
+                    && Instant::now() >= next_tracking_at
+                    && !hybrid_tracking_tick(
+                        &config,
+                        &mut monitor,
+                        &events,
+                        &mut camera_stream,
+                        &mut motion_tracker,
+                        &mut consecutive_motion,
+                        &mut transition_started_at,
+                        &mut settling_started_at,
+                        &mut endpoint_frames,
                     )
                 {
                     break;
                 }
+                next_tracking_at =
+                    Instant::now() + Duration::from_secs_f64(1.0 / f64::from(config.tracking_fps));
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -501,6 +629,7 @@ fn calibrate(
     events: &Sender<RuntimeEvent>,
     stop_requested: &AtomicBool,
     next_sample_at: &mut Option<Instant>,
+    camera_stream: &mut Option<camera::CameraStream>,
 ) -> bool {
     if !send_event(
         events,
@@ -511,12 +640,11 @@ fn calibrate(
         return false;
     }
 
-    let capture = camera::capture_batch(
-        config.device_index,
-        config.capture_duration,
-        config.sample_count,
-        || stop_requested.load(Ordering::Acquire),
-    );
+    let preferred_width = monitor
+        .calibration_info()
+        .map(|info| info.width)
+        .unwrap_or(640);
+    let capture = capture_batch(config, camera_stream, stop_requested, preferred_width);
     if stop_requested.load(Ordering::Acquire) {
         return false;
     }
@@ -571,6 +699,7 @@ fn calibrate(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sample(
     kind: SamplingKind,
     config: &RuntimeConfig,
@@ -578,6 +707,7 @@ fn sample(
     events: &Sender<RuntimeEvent>,
     stop_requested: &AtomicBool,
     next_sample_at: &mut Option<Instant>,
+    camera_stream: &mut Option<camera::CameraStream>,
 ) -> bool {
     if monitor.calibration_info().is_none() {
         *next_sample_at = None;
@@ -595,12 +725,11 @@ fn sample(
         return false;
     }
     let capture_started_at = Instant::now();
-    let capture = camera::capture_batch(
-        config.device_index,
-        config.capture_duration,
-        config.sample_count,
-        || stop_requested.load(Ordering::Acquire),
-    );
+    let preferred_width = monitor
+        .calibration_info()
+        .map(|info| info.width)
+        .unwrap_or(640);
+    let capture = capture_batch(config, camera_stream, stop_requested, preferred_width);
     if stop_requested.load(Ordering::Acquire) {
         return false;
     }
@@ -608,7 +737,8 @@ fn sample(
     let result = match capture {
         Ok(capture) => {
             monitor.record_capture_success(SystemTime::now());
-            monitor.sample(&capture.frames).map(|estimate| {
+            let analysis = monitor.sample(&capture.frames);
+            analysis.map(|estimate| {
                 let state = monitor.state().clone();
                 (estimate, state)
             })
@@ -630,20 +760,9 @@ fn sample(
 
     match result {
         Ok((estimate, state)) => {
-            if estimate.has_confident_position(config.minimum_position_confidence_percent)
-                || state.pending_position_confirmation.is_some()
-                || estimate
-                    .position
-                    .is_some_and(|position| state.last_known_position == Some(position))
-            {
-                send_event(events, RuntimeEvent::EstimateUpdated { estimate, state })
-            } else {
-                *next_sample_at = None;
-                send_event(
-                    events,
-                    RuntimeEvent::PositionConfirmationRequired { estimate, state },
-                )
-            }
+            // Uncertain observations update diagnostics only; the confirmed pose
+            // is retained and the sampling deadline remains enabled.
+            send_event(events, RuntimeEvent::EstimateUpdated { estimate, state })
         }
         Err(error) => {
             if monitor.state().last_capture_error.is_some() {
@@ -667,6 +786,193 @@ fn sample(
             }
         }
     }
+}
+
+fn capture_batch(
+    config: &RuntimeConfig,
+    stream: &mut Option<camera::CameraStream>,
+    stop_requested: &AtomicBool,
+    preferred_width: i32,
+) -> Result<camera::CaptureBatch, Box<dyn std::error::Error>> {
+    if config.monitoring_mode == MonitoringMode::Hybrid {
+        if stream.is_none() {
+            *stream = Some(camera::CameraStream::open(
+                config.device_index,
+                preferred_width,
+            )?);
+        }
+        return stream.as_mut().expect("stream was opened").capture_batch(
+            config.capture_duration,
+            config.sample_count,
+            || stop_requested.load(Ordering::Acquire),
+        );
+    }
+    camera::capture_batch(
+        config.device_index,
+        config.capture_duration,
+        config.sample_count,
+        || stop_requested.load(Ordering::Acquire),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hybrid_tracking_tick(
+    config: &RuntimeConfig,
+    monitor: &mut Monitor,
+    events: &Sender<RuntimeEvent>,
+    stream: &mut Option<camera::CameraStream>,
+    tracker: &mut SparseMotionTracker,
+    consecutive_motion: &mut u8,
+    transition_started_at: &mut Option<Instant>,
+    settling_started_at: &mut Option<Instant>,
+    endpoint_frames: &mut VecDeque<opencv::core::Mat>,
+) -> bool {
+    if stream.is_none() {
+        return true;
+    }
+    let frame_result = stream.as_mut().expect("stream checked above").read();
+    let frame = match frame_result {
+        Ok(frame) => frame,
+        Err(error) => {
+            monitor.record_capture_failure(&*error);
+            let preferred_width = monitor
+                .calibration_info()
+                .map(|info| info.width)
+                .unwrap_or(640);
+            *stream = camera::CameraStream::open(config.device_index, preferred_width).ok();
+            tracker.reset();
+            endpoint_frames.clear();
+            *transition_started_at = None;
+            *settling_started_at = None;
+            return send_event(
+                events,
+                RuntimeEvent::CaptureFailed {
+                    operation: Operation::Sampling,
+                    state: monitor.state().clone(),
+                },
+            );
+        }
+    };
+    monitor.record_capture_success(SystemTime::now());
+    let motion = match tracker.update(&frame) {
+        Ok(motion) => motion,
+        Err(error) => {
+            monitor.record_sampling_failure(&error);
+            tracker.reset();
+            return true;
+        }
+    };
+    endpoint_frames.push_back(frame);
+    while endpoint_frames.len() > 5 {
+        endpoint_frames.pop_front();
+    }
+
+    match motion.moving {
+        Some(true) => {
+            *consecutive_motion = consecutive_motion.saturating_add(1);
+            *settling_started_at = None;
+            if *consecutive_motion >= 2 {
+                transition_started_at.get_or_insert_with(Instant::now);
+            }
+        }
+        Some(false) => {
+            *consecutive_motion = 0;
+            if transition_started_at.is_some() {
+                settling_started_at.get_or_insert_with(Instant::now);
+            }
+        }
+        None => {
+            if transition_started_at.is_some() {
+                *settling_started_at = None;
+            }
+        }
+    }
+
+    let status = if transition_started_at.is_some() {
+        if settling_started_at.is_some() {
+            "Desk motion paused · confirming a stable endpoint".to_owned()
+        } else {
+            format!(
+                "Desk moving · {} tracks across {} regions",
+                motion.valid_tracks, motion.supporting_regions
+            )
+        }
+    } else if motion.moving.is_some() {
+        format!(
+            "Hybrid tracking · {} tracks across {} regions",
+            motion.valid_tracks, motion.supporting_regions
+        )
+    } else {
+        "Hybrid tracking · insufficient visual evidence".to_owned()
+    };
+    if !send_event(events, RuntimeEvent::MotionStatus { status }) {
+        return false;
+    }
+
+    let settled =
+        settling_started_at.is_some_and(|start| start.elapsed() >= config.settle_duration);
+    if transition_started_at.is_some_and(|start| start.elapsed() >= Duration::from_secs(90)) {
+        if !send_event(
+            events,
+            RuntimeEvent::MotionStatus {
+                status: "Motion observation timed out · position remains unconfirmed".to_owned(),
+            },
+        ) {
+            return false;
+        }
+        *transition_started_at = None;
+        *settling_started_at = None;
+        *consecutive_motion = 0;
+        tracker.reset();
+        endpoint_frames.clear();
+        return true;
+    }
+    if !settled {
+        return true;
+    }
+
+    let observations = endpoint_frames
+        .iter()
+        .filter_map(|frame| frame.try_clone().ok())
+        .collect::<Vec<_>>();
+    let estimate = match monitor.sample(&observations) {
+        Ok(estimate) => estimate,
+        Err(error) => {
+            monitor.record_sampling_failure(&*error);
+            *transition_started_at = None;
+            *settling_started_at = None;
+            endpoint_frames.clear();
+            return true;
+        }
+    };
+
+    if !send_event(
+        events,
+        RuntimeEvent::EstimateUpdated {
+            estimate,
+            state: monitor.state().clone(),
+        },
+    ) {
+        return false;
+    }
+
+    if monitor.state().last_known_position
+        == monitor
+            .state()
+            .latest_estimate
+            .as_ref()
+            .and_then(|e| e.position)
+        && monitor.state().pending_position_confirmation.is_none()
+    {
+        // Stable and known endpoint: resume tracking without keeping stale motion
+        // vectors from the transition in the optical-flow baseline.
+        tracker.reset();
+    }
+    *transition_started_at = None;
+    *settling_started_at = None;
+    *consecutive_motion = 0;
+    endpoint_frames.clear();
+    true
 }
 
 fn send_event(events: &Sender<RuntimeEvent>, event: RuntimeEvent) -> bool {

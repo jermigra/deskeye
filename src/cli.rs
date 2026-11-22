@@ -12,7 +12,8 @@ use crate::{
     config,
     monitor::{CalibrationInfo, DeskPosition, MonitorState, PositionEstimate},
     runtime::{
-        MonitorRuntime, Operation, RuntimeCommand, RuntimeConfig, RuntimeEvent, SamplingKind,
+        MonitorRuntime, MonitoringMode, Operation, RuntimeCommand, RuntimeConfig, RuntimeEvent,
+        SamplingKind,
     },
 };
 use crossterm::{
@@ -354,44 +355,36 @@ fn handle_runtime_event(
         }
         RuntimeEvent::EstimateUpdated { estimate, state } => {
             dashboard.update_state(&state);
+            let confident =
+                estimate.has_confident_position(active_config.minimum_position_confidence_percent);
             dashboard.estimate = Some(estimate);
-            dashboard.status = state
-                .reference_update_status
-                .clone()
-                .unwrap_or_else(|| match state.pending_position_confirmation {
-                    Some(position) => format!(
-                        "{} reference candidate · awaiting stable match",
-                        position.as_str()
-                    ),
-                    None => ready_status(),
-                });
+            dashboard.status = if !confident {
+                format!(
+                    "Position uncertain · retaining {} · monitoring continues",
+                    state
+                        .last_known_position
+                        .map(DeskPosition::as_str)
+                        .unwrap_or("unknown")
+                )
+            } else {
+                state.reference_update_status.clone().unwrap_or_else(|| {
+                    match state.pending_position_confirmation {
+                        Some(position) => format!(
+                            "{} reference candidate · awaiting stable match",
+                            position.as_str()
+                        ),
+                        None => ready_status(),
+                    }
+                })
+            };
             if terminal.is_some() {
                 redraw_dashboard(terminal, dashboard)?;
             }
         }
-        RuntimeEvent::PositionConfirmationRequired { estimate, state } => {
-            dashboard.update_state(&state);
-            dashboard.estimate = Some(estimate);
-            let confirmation = format!(
-                "Estimate was uncertain or below {:.1}% confidence; confirm your current position.",
-                active_config.minimum_position_confidence_percent
-            );
-            dashboard.status = state
-                .reference_update_status
-                .as_ref()
-                .map(|status| format!("{status} {confirmation}"))
-                .unwrap_or(confirmation);
-            terminal.take();
-            loop {
-                match select_position()? {
-                    PositionSelection::Position(position) => {
-                        runtime.send(RuntimeCommand::Calibrate(position))?;
-                        break;
-                    }
-                    PositionSelection::Configure => {
-                        run_settings_prompt(runtime, active_config, config_path)?;
-                    }
-                }
+        RuntimeEvent::MotionStatus { status } => {
+            dashboard.status = status;
+            if terminal.is_some() {
+                redraw_dashboard(terminal, dashboard)?;
             }
         }
         RuntimeEvent::PositionForced { position, state } => {
@@ -485,8 +478,12 @@ enum PositionSelection {
 }
 
 fn select_position() -> io::Result<PositionSelection> {
+    select_position_with_default(DeskPosition::Sitting)
+}
+
+fn select_position_with_default(default: DeskPosition) -> io::Result<PositionSelection> {
     let mut terminal = TerminalGuard::enable()?;
-    let mut selected = DeskPosition::Sitting;
+    let mut selected = default;
     loop {
         terminal.terminal.draw(|frame| {
             let choices = [DeskPosition::Sitting, DeskPosition::Standing]
@@ -618,7 +615,9 @@ enum SettingsConfirmation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsCategory {
     General,
-    Algorithm,
+    Periodic,
+    Hybrid,
+    ImageMatching,
 }
 
 impl SettingsMenu {
@@ -657,8 +656,10 @@ fn redraw_dashboard(terminal: &mut Option<TerminalGuard>, dashboard: &Dashboard)
     Ok(())
 }
 
-const GENERAL_SETTINGS_COUNT: usize = 8;
-const ALGORITHM_SETTINGS_COUNT: usize = 21;
+const GENERAL_SETTINGS_COUNT: usize = 5;
+const PERIODIC_SETTINGS_COUNT: usize = 1;
+const HYBRID_SETTINGS_COUNT: usize = 2;
+const IMAGE_MATCHING_SETTINGS_COUNT: usize = 24;
 
 fn settings_values(
     config: &RuntimeConfig,
@@ -666,10 +667,6 @@ fn settings_values(
 ) -> Vec<(&'static str, String)> {
     match category {
         SettingsCategory::General => vec![
-            (
-                "Sample interval (seconds)",
-                config.sample_interval.as_secs().to_string(),
-            ),
             (
                 "Activity poll interval (milliseconds)",
                 config.activity_poll_interval.as_millis().to_string(),
@@ -684,21 +681,39 @@ fn settings_values(
             ),
             ("Capture sample count", config.sample_count.to_string()),
             (
-                "Minimum position confidence (percent)",
-                format!("{:.1}", config.minimum_position_confidence_percent),
-            ),
-            (
-                "Minimum reference confidence (percent)",
-                format!("{:.1}", config.minimum_reference_confidence_percent),
-            ),
-            (
-                "Minimum reference agreement (percent)",
-                format!("{:.1}", config.minimum_reference_agreement_percent),
+                "Monitoring mode",
+                match config.monitoring_mode {
+                    MonitoringMode::Periodic => "Periodic (camera off between samples)".to_owned(),
+                    MonitoringMode::Hybrid => "Hybrid (continuous camera tracking)".to_owned(),
+                },
             ),
         ],
-        SettingsCategory::Algorithm => {
+        SettingsCategory::Periodic => vec![(
+            "Sample interval (seconds)",
+            config.sample_interval.as_secs().to_string(),
+        )],
+        SettingsCategory::Hybrid => vec![
+            ("Tracking FPS", config.tracking_fps.to_string()),
+            (
+                "Settle duration (seconds)",
+                config.settle_duration.as_secs().to_string(),
+            ),
+        ],
+        SettingsCategory::ImageMatching => {
             let algorithm = config.analysis;
-            vec![
+            let mut values = vec![
+                (
+                    "Minimum position confidence (percent)",
+                    format!("{:.1}", config.minimum_position_confidence_percent),
+                ),
+                (
+                    "Minimum reference confidence (percent)",
+                    format!("{:.1}", config.minimum_reference_confidence_percent),
+                ),
+                (
+                    "Minimum reference agreement (percent)",
+                    format!("{:.1}", config.minimum_reference_agreement_percent),
+                ),
                 ("Base tile columns", algorithm.base_tile_columns.to_string()),
                 ("Base tile rows", algorithm.base_tile_rows.to_string()),
                 (
@@ -777,7 +792,9 @@ fn settings_values(
                     "Magnitude spread confidence penalty",
                     format!("{:.2}", algorithm.max_magnitude_spread_confidence_penalty),
                 ),
-            ]
+            ];
+            values.shrink_to_fit();
+            values
         }
     }
 }
@@ -857,8 +874,10 @@ fn handle_settings_key(
         }
         KeyCode::Tab => {
             settings.category = match settings.category {
-                SettingsCategory::General => SettingsCategory::Algorithm,
-                SettingsCategory::Algorithm => SettingsCategory::General,
+                SettingsCategory::General => SettingsCategory::Periodic,
+                SettingsCategory::Periodic => SettingsCategory::Hybrid,
+                SettingsCategory::Hybrid => SettingsCategory::ImageMatching,
+                SettingsCategory::ImageMatching => SettingsCategory::General,
             };
             settings.selected = 0;
             settings.message = None;
@@ -929,69 +948,114 @@ fn set_setting_from_input(
 ) -> Result<(), String> {
     let invalid = || "Enter a valid number within the setting's allowed range.".to_owned();
     let mut config = target.clone();
-    if category == SettingsCategory::General {
-        match selected {
+    match category {
+        SettingsCategory::General => match selected {
             0 => {
-                config.sample_interval = Duration::from_secs(input.parse().map_err(|_| invalid())?)
-            }
-            1 => {
                 config.activity_poll_interval =
                     Duration::from_millis(input.parse().map_err(|_| invalid())?)
             }
-            2 => {
+            1 => {
                 config.inactivity_timeout =
                     Duration::from_secs(input.parse().map_err(|_| invalid())?)
             }
-            3 => {
+            2 => {
                 config.capture_duration =
                     Duration::from_millis(input.parse().map_err(|_| invalid())?)
             }
-            4 => config.sample_count = input.parse().map_err(|_| invalid())?,
-            5 => {
-                config.minimum_position_confidence_percent = input.parse().map_err(|_| invalid())?
-            }
-            6 => {
-                config.minimum_reference_confidence_percent =
-                    input.parse().map_err(|_| invalid())?
-            }
-            7 => {
-                config.minimum_reference_agreement_percent = input.parse().map_err(|_| invalid())?
-            }
+            3 => config.sample_count = input.parse().map_err(|_| invalid())?,
+            4 => return Err("Use Left/Right to change monitoring mode.".to_owned()),
             _ => return Err(invalid()),
+        },
+        SettingsCategory::Periodic => {
+            if selected != 0 {
+                return Err(invalid());
+            }
+            config.sample_interval = Duration::from_secs(input.parse().map_err(|_| invalid())?);
         }
-    } else {
-        let algorithm = &mut config.analysis;
-        match selected {
-            0 => algorithm.base_tile_columns = input.parse().map_err(|_| invalid())?,
-            1 => algorithm.base_tile_rows = input.parse().map_err(|_| invalid())?,
-            2 => algorithm.tile_stride_divisor = input.parse().map_err(|_| invalid())?,
-            3 => algorithm.profile_strips_per_tile = input.parse().map_err(|_| invalid())?,
-            4 => algorithm.max_profile_shift_fraction = input.parse().map_err(|_| invalid())?,
-            5 => algorithm.min_profile_overlap_fraction = input.parse().map_err(|_| invalid())?,
-            6 => algorithm.profile_overlap_score_exponent = input.parse().map_err(|_| invalid())?,
-            7 => algorithm.subpixel_offset_limit = input.parse().map_err(|_| invalid())?,
-            8 => {
-                algorithm.center_region_half_width_fraction =
-                    input.parse().map_err(|_| invalid())?
-            }
-            9 => algorithm.side_region_weight = input.parse().map_err(|_| invalid())?,
-            10 => algorithm.center_region_weight = input.parse().map_err(|_| invalid())?,
-            11 => algorithm.top_tile_weight = input.parse().map_err(|_| invalid())?,
-            12 => algorithm.middle_tile_weight = input.parse().map_err(|_| invalid())?,
-            13 => algorithm.bottom_tile_weight = input.parse().map_err(|_| invalid())?,
-            14 => algorithm.max_horizontal_dx_fraction = input.parse().map_err(|_| invalid())?,
-            15 => algorithm.dx_weight_floor = input.parse().map_err(|_| invalid())?,
-            16 => algorithm.profile_full_weight_response = input.parse().map_err(|_| invalid())?,
-            17 => algorithm.min_nonzero_vertical_shift_px = input.parse().map_err(|_| invalid())?,
-            18 => algorithm.near_zero_dy_estimate_weight = input.parse().map_err(|_| invalid())?,
-            19 => {
-                algorithm.min_meaningful_vertical_shift_px = input.parse().map_err(|_| invalid())?
-            }
-            20 => {
-                algorithm.max_magnitude_spread_confidence_penalty =
-                    input.parse().map_err(|_| invalid())?
+        SettingsCategory::Hybrid => match selected {
+            0 => config.tracking_fps = input.parse().map_err(|_| invalid())?,
+            1 => {
+                config.settle_duration = Duration::from_secs(input.parse().map_err(|_| invalid())?)
             }
             _ => return Err(invalid()),
+        },
+        SettingsCategory::ImageMatching => {
+            if selected < 3 {
+                match selected {
+                    0 => {
+                        config.minimum_position_confidence_percent =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    1 => {
+                        config.minimum_reference_confidence_percent =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    2 => {
+                        config.minimum_reference_agreement_percent =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                let selected = selected - 3;
+                let algorithm = &mut config.analysis;
+                match selected {
+                    0 => algorithm.base_tile_columns = input.parse().map_err(|_| invalid())?,
+                    1 => algorithm.base_tile_rows = input.parse().map_err(|_| invalid())?,
+                    2 => algorithm.tile_stride_divisor = input.parse().map_err(|_| invalid())?,
+                    3 => {
+                        algorithm.profile_strips_per_tile = input.parse().map_err(|_| invalid())?
+                    }
+                    4 => {
+                        algorithm.max_profile_shift_fraction =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    5 => {
+                        algorithm.min_profile_overlap_fraction =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    6 => {
+                        algorithm.profile_overlap_score_exponent =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    7 => algorithm.subpixel_offset_limit = input.parse().map_err(|_| invalid())?,
+                    8 => {
+                        algorithm.center_region_half_width_fraction =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    9 => algorithm.side_region_weight = input.parse().map_err(|_| invalid())?,
+                    10 => algorithm.center_region_weight = input.parse().map_err(|_| invalid())?,
+                    11 => algorithm.top_tile_weight = input.parse().map_err(|_| invalid())?,
+                    12 => algorithm.middle_tile_weight = input.parse().map_err(|_| invalid())?,
+                    13 => algorithm.bottom_tile_weight = input.parse().map_err(|_| invalid())?,
+                    14 => {
+                        algorithm.max_horizontal_dx_fraction =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    15 => algorithm.dx_weight_floor = input.parse().map_err(|_| invalid())?,
+                    16 => {
+                        algorithm.profile_full_weight_response =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    17 => {
+                        algorithm.min_nonzero_vertical_shift_px =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    18 => {
+                        algorithm.near_zero_dy_estimate_weight =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    19 => {
+                        algorithm.min_meaningful_vertical_shift_px =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    20 => {
+                        algorithm.max_magnitude_spread_confidence_penalty =
+                            input.parse().map_err(|_| invalid())?
+                    }
+                    _ => return Err(invalid()),
+                }
+            }
         }
     }
     config.validate().map_err(|error| error.to_string())?;
@@ -1030,22 +1094,27 @@ fn run_settings_prompt(
 fn settings_count(category: SettingsCategory) -> usize {
     match category {
         SettingsCategory::General => GENERAL_SETTINGS_COUNT,
-        SettingsCategory::Algorithm => ALGORITHM_SETTINGS_COUNT,
+        SettingsCategory::Periodic => PERIODIC_SETTINGS_COUNT,
+        SettingsCategory::Hybrid => HYBRID_SETTINGS_COUNT,
+        SettingsCategory::ImageMatching => IMAGE_MATCHING_SETTINGS_COUNT,
     }
 }
 
 fn setting_group(category: SettingsCategory, index: usize) -> &'static str {
     match category {
         SettingsCategory::General => match index {
-            0..=2 => "Timing",
-            3..=4 => "Capture",
-            _ => "Position",
+            0..=1 => "Activity",
+            2..=3 => "Capture",
+            _ => "Mode",
         },
-        SettingsCategory::Algorithm => match index {
-            0..=2 => "Tile layout",
-            3..=8 => "Profile matching",
-            9..=13 => "Vote weighting",
-            14..=18 => "Evidence quality",
+        SettingsCategory::Periodic => "Periodic sampling",
+        SettingsCategory::Hybrid => "Optical-flow tracking",
+        SettingsCategory::ImageMatching => match index {
+            0..=2 => "Endpoint matching",
+            3..=5 => "Tile layout",
+            6..=11 => "Profile matching",
+            12..=16 => "Vote weighting",
+            17..=21 => "Evidence quality",
             _ => "Confidence",
         },
     }
@@ -1058,47 +1127,64 @@ fn setting_details(
     match category {
         SettingsCategory::General => match index {
             0 => (
-                "Sample interval",
-                "Time between automatic image samples.",
-                "Default 120 s · Minimum 10 s",
-            ),
-            1 => (
                 "Activity poll interval",
                 "How often user activity is checked.",
-                "Default 1000 ms · Minimum 100 ms",
+                "Applies to both modes · Default 1000 ms",
+            ),
+            1 => (
+                "Inactivity timeout",
+                "Pauses the position timer, not automatic sampling.",
+                "Applies to both modes · Default 300 s",
             ),
             2 => (
-                "Inactivity timeout",
-                "Pause automatic sampling after this much inactivity.",
-                "Default 300 s · Minimum 30 s",
+                "Capture duration",
+                "Duration of image capture windows used for matching.",
+                "Applies to both modes · Default 2000 ms",
             ),
             3 => (
-                "Capture duration",
-                "Duration of each camera capture window.",
-                "Default 2000 ms · Minimum 100 ms",
-            ),
-            4 => (
                 "Capture sample count",
                 "Number of frames captured per sample.",
-                "Default 10 · Range 1–60",
-            ),
-            5 => (
-                "Minimum position confidence",
-                "Confidence required to accept a detected position.",
-                "Default 60% · Range 0–100%",
-            ),
-            6 => (
-                "Minimum reference confidence",
-                "Median confidence among votes agreeing on the new reference position.",
-                "Default 70% · Range 0–100%",
+                "Applies to both modes · Default 10 · Range 1–60",
             ),
             _ => (
-                "Minimum reference agreement",
-                "Share of all frame-pair comparisons that must agree before replacing the reference.",
-                "Default 90% · Range 0–100%",
+                "Monitoring mode",
+                "Periodic takes scheduled snapshots; Hybrid keeps the camera open for optical flow.",
+                "Shared mode selector · Left/Right to switch",
             ),
         },
-        SettingsCategory::Algorithm => match index {
+        SettingsCategory::Periodic => (
+            "Sample interval",
+            "Time between automatic snapshot samples. Inactivity does not stop these samples.",
+            "Applies in Periodic mode · Default 120 s · Minimum 10 s",
+        ),
+        SettingsCategory::Hybrid => match index {
+            0 => (
+                "Tracking FPS",
+                "How often Hybrid processes a frame; this is not the camera's guaranteed capture rate.",
+                "Applies in Hybrid mode · Default 2 · Range 1–10",
+            ),
+            _ => (
+                "Settle duration",
+                "Quiet duration required before image matching evaluates a stable endpoint.",
+                "Applies in Hybrid mode · Default 3 s · Range 1–30 s",
+            ),
+        },
+        SettingsCategory::ImageMatching if index == 0 => (
+            "Minimum position confidence",
+            "Confidence required to update the confirmed position.",
+            "Applies to image matching in both modes · Default 60%",
+        ),
+        SettingsCategory::ImageMatching if index == 1 => (
+            "Minimum reference confidence",
+            "Confidence required before learning or refreshing a reference.",
+            "Applies to image matching in both modes · Default 70%",
+        ),
+        SettingsCategory::ImageMatching if index == 2 => (
+            "Minimum reference agreement",
+            "Share of pair comparisons that must agree before a reference update.",
+            "Applies to image matching in both modes · Default 90%",
+        ),
+        SettingsCategory::ImageMatching => match index - 3 {
             0 => (
                 "Base tile columns",
                 "Horizontal subdivisions used to construct analysis tiles.",
@@ -1208,82 +1294,134 @@ fn setting_details(
     }
 }
 
+fn setting_applies(category: SettingsCategory) -> &'static str {
+    match category {
+        SettingsCategory::General | SettingsCategory::ImageMatching => {
+            "Applies to image matching/settings in both modes; optical flow is separate."
+        }
+        SettingsCategory::Periodic => "Applies only in Periodic mode.",
+        SettingsCategory::Hybrid => "Applies only in Hybrid mode.",
+    }
+}
+
 fn adjust_setting(
     config: &mut RuntimeConfig,
     category: SettingsCategory,
     selected: usize,
     increase: bool,
 ) {
-    if category == SettingsCategory::Algorithm {
-        adjust_algorithm_setting(&mut config.analysis, selected, increase);
-        return;
+    match category {
+        SettingsCategory::General => match selected {
+            0 => {
+                config.activity_poll_interval = Duration::from_millis(adjust_u64(
+                    config.activity_poll_interval.as_millis() as u64,
+                    increase,
+                    100,
+                    100,
+                ))
+            }
+            1 => {
+                config.inactivity_timeout = Duration::from_secs(adjust_u64(
+                    config.inactivity_timeout.as_secs(),
+                    increase,
+                    30,
+                    30,
+                ))
+            }
+            2 => {
+                config.capture_duration = Duration::from_millis(adjust_u64(
+                    config.capture_duration.as_millis() as u64,
+                    increase,
+                    100,
+                    100,
+                ))
+            }
+            3 => {
+                config.sample_count = if increase {
+                    config.sample_count.saturating_add(1).min(60)
+                } else {
+                    config.sample_count.saturating_sub(1).max(1)
+                }
+            }
+            4 => {
+                config.monitoring_mode = match config.monitoring_mode {
+                    MonitoringMode::Periodic => MonitoringMode::Hybrid,
+                    MonitoringMode::Hybrid => MonitoringMode::Periodic,
+                }
+            }
+            _ => {}
+        },
+        SettingsCategory::Periodic => {
+            config.sample_interval = Duration::from_secs(adjust_u64(
+                config.sample_interval.as_secs(),
+                increase,
+                10,
+                10,
+            ))
+        }
+        SettingsCategory::Hybrid => match selected {
+            0 => {
+                config.tracking_fps = if increase {
+                    config.tracking_fps.saturating_add(1).min(10)
+                } else {
+                    config.tracking_fps.saturating_sub(1).max(1)
+                }
+            }
+            1 => {
+                config.settle_duration = Duration::from_secs(if increase {
+                    config.settle_duration.as_secs().saturating_add(1).min(30)
+                } else {
+                    config.settle_duration.as_secs().saturating_sub(1).max(1)
+                })
+            }
+            _ => {}
+        },
+        SettingsCategory::ImageMatching => match selected {
+            0 => {
+                config.minimum_position_confidence_percent = adjust_f64(
+                    config.minimum_position_confidence_percent,
+                    increase,
+                    5.0,
+                    0.0,
+                    100.0,
+                )
+            }
+            1 => {
+                config.minimum_reference_confidence_percent = adjust_f64(
+                    config.minimum_reference_confidence_percent,
+                    increase,
+                    5.0,
+                    0.0,
+                    100.0,
+                )
+            }
+            2 => {
+                config.minimum_reference_agreement_percent = adjust_f64(
+                    config.minimum_reference_agreement_percent,
+                    increase,
+                    5.0,
+                    0.0,
+                    100.0,
+                )
+            }
+            _ => adjust_algorithm_setting(&mut config.analysis, selected - 3, increase),
+        },
     }
-    match selected {
-        0 => {
-            let secs = config.sample_interval.as_secs();
-            let secs = if increase {
-                secs.saturating_add(10)
-            } else {
-                secs.saturating_sub(10).max(10)
-            };
-            config.sample_interval = Duration::from_secs(secs.max(10));
-        }
-        1 => {
-            let millis = config.activity_poll_interval.as_millis() as u64;
-            let millis = if increase {
-                millis.saturating_add(100)
-            } else {
-                millis.saturating_sub(100).max(100)
-            };
-            config.activity_poll_interval = Duration::from_millis(millis.max(100));
-        }
-        2 => {
-            let secs = config.inactivity_timeout.as_secs();
-            let secs = if increase {
-                secs.saturating_add(30)
-            } else {
-                secs.saturating_sub(30).max(30)
-            };
-            config.inactivity_timeout = Duration::from_secs(secs.max(30));
-        }
-        3 => {
-            let millis = config.capture_duration.as_millis() as u64;
-            let millis = if increase {
-                millis.saturating_add(100)
-            } else {
-                millis.saturating_sub(100).max(100)
-            };
-            config.capture_duration = Duration::from_millis(millis.max(100));
-        }
-        4 => {
-            config.sample_count = if increase {
-                config.sample_count.saturating_add(1).min(60)
-            } else {
-                config.sample_count.saturating_sub(1).max(1)
-            };
-        }
-        5 => {
-            config.minimum_position_confidence_percent = if increase {
-                (config.minimum_position_confidence_percent + 5.0).min(100.0)
-            } else {
-                (config.minimum_position_confidence_percent - 5.0).max(0.0)
-            };
-        }
-        6 => {
-            config.minimum_reference_confidence_percent = if increase {
-                (config.minimum_reference_confidence_percent + 5.0).min(100.0)
-            } else {
-                (config.minimum_reference_confidence_percent - 5.0).max(0.0)
-            };
-        }
-        7 => {
-            config.minimum_reference_agreement_percent = if increase {
-                (config.minimum_reference_agreement_percent + 5.0).min(100.0)
-            } else {
-                (config.minimum_reference_agreement_percent - 5.0).max(0.0)
-            };
-        }
-        _ => {}
+}
+
+fn adjust_u64(value: u64, increase: bool, step: u64, minimum: u64) -> u64 {
+    if increase {
+        value.saturating_add(step)
+    } else {
+        value.saturating_sub(step).max(minimum)
+    }
+}
+
+fn adjust_f64(value: f64, increase: bool, step: f64, minimum: f64, maximum: f64) -> f64 {
+    if increase {
+        (value + step).min(maximum)
+    } else {
+        (value - step).max(minimum)
     }
 }
 
@@ -1359,23 +1497,54 @@ fn render_settings(frame: &mut Frame<'_>, settings: &SettingsMenu) {
     let values = settings_values(&settings.draft, settings.category);
     let area = frame.area();
     let dirty = settings.draft != settings.original;
+    let mode = match settings.draft.monitoring_mode {
+        MonitoringMode::Periodic => "Periodic",
+        MonitoringMode::Hybrid => "Hybrid",
+    };
+    let tabs = [
+        (SettingsCategory::General, "General"),
+        (SettingsCategory::Periodic, "Periodic"),
+        (SettingsCategory::Hybrid, "Hybrid"),
+        (SettingsCategory::ImageMatching, "Image matching"),
+    ];
+    let tab_line = || {
+        let mut spans = Vec::new();
+        for (index, (category, name)) in tabs.iter().enumerate() {
+            if index > 0 {
+                spans.push(Span::raw("  "));
+            }
+            let applies = match category {
+                SettingsCategory::Periodic => {
+                    Some(settings.draft.monitoring_mode == MonitoringMode::Periodic)
+                }
+                SettingsCategory::Hybrid => {
+                    Some(settings.draft.monitoring_mode == MonitoringMode::Hybrid)
+                }
+                _ => None,
+            };
+            let text = match applies {
+                Some(true) => format!("{name} [active]"),
+                Some(false) => format!("{name} [inactive]"),
+                None => (*name).to_owned(),
+            };
+            let style = if settings.category == *category {
+                category_style(true)
+            } else if applies == Some(false) {
+                Style::default().fg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            spans.push(Span::styled(text, style));
+        }
+        spans.push(Span::raw(format!("   Mode in draft: {mode}")));
+        spans
+    };
     if area.height < 12 || area.width < 48 {
         let selected_value = settings
             .editing
             .as_deref()
             .unwrap_or(&values[settings.selected].1);
-        let mut compact = vec![Line::from(vec![
-            Span::styled(
-                " General ",
-                category_style(settings.category == SettingsCategory::General),
-            ),
-            Span::raw("  "),
-            Span::styled(
-                " Algorithm ",
-                category_style(settings.category == SettingsCategory::Algorithm),
-            ),
-            Span::raw(if dirty { "   ● Unsaved" } else { "   Saved" }),
-        ])];
+        let mut compact = vec![Line::from(tab_line())];
         compact.push(Line::from(format!(
             "{}/{}  ↑↓ select · ←→ adjust",
             settings.selected + 1,
@@ -1385,6 +1554,7 @@ fn render_settings(frame: &mut Frame<'_>, settings: &SettingsMenu) {
             "{}: {selected_value}",
             values[settings.selected].0
         )));
+        compact.push(Line::from(setting_applies(settings.category)));
         compact.push(Line::from(
             settings
                 .message
@@ -1404,28 +1574,20 @@ fn render_settings(frame: &mut Frame<'_>, settings: &SettingsMenu) {
     }
 
     let sections = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(4),
         Constraint::Length(4),
+        Constraint::Min(4),
+        Constraint::Length(6),
         Constraint::Length(4),
     ])
     .split(area);
-    let tabs = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " General ",
-            category_style(settings.category == SettingsCategory::General),
-        ),
-        Span::raw("   "),
-        Span::styled(
-            " Algorithm ",
-            category_style(settings.category == SettingsCategory::Algorithm),
-        ),
-        Span::raw(if dirty {
-            "                          ● Unsaved changes"
+    let tabs = Paragraph::new(vec![
+        Line::from(tab_line()),
+        Line::from(if dirty {
+            "● Unsaved changes"
         } else {
-            "                          All changes saved"
+            "All changes saved"
         }),
-    ]))
+    ])
     .block(
         Block::default()
             .borders(Borders::ALL)
@@ -1486,6 +1648,7 @@ fn render_settings(frame: &mut Frame<'_>, settings: &SettingsMenu) {
         )),
         Line::from(description),
         Line::from(range),
+        Line::from(setting_applies(settings.category)),
     ])
     .block(
         Block::default()
@@ -2401,32 +2564,44 @@ mod tests {
     #[test]
     fn configuration_menu_edits_values_with_safe_lower_bounds() {
         let mut config = RuntimeConfig::default();
-        for selected in 0..8 {
+        for selected in 0..super::GENERAL_SETTINGS_COUNT {
             adjust_setting(&mut config, SettingsCategory::General, selected, false);
             assert!(config.validate().is_ok());
         }
-        assert_eq!(config.sample_interval, Duration::from_secs(110));
+        assert_eq!(config.sample_interval, Duration::from_secs(120));
         assert_eq!(config.activity_poll_interval, Duration::from_millis(900));
         assert_eq!(config.inactivity_timeout, Duration::from_secs(270));
         assert_eq!(config.capture_duration, Duration::from_millis(1_900));
         assert_eq!(config.sample_count, 9);
-        assert_eq!(config.minimum_position_confidence_percent, 55.0);
-        assert_eq!(config.minimum_reference_confidence_percent, 65.0);
-        assert_eq!(config.minimum_reference_agreement_percent, 85.0);
+        assert_eq!(config.minimum_position_confidence_percent, 60.0);
+        assert_eq!(config.tracking_fps, 2);
+        assert_eq!(config.settle_duration, Duration::from_secs(3));
+        adjust_setting(&mut config, SettingsCategory::Periodic, 0, false);
+        assert_eq!(config.sample_interval, Duration::from_secs(110));
+        adjust_setting(&mut config, SettingsCategory::Hybrid, 0, false);
+        assert_eq!(config.tracking_fps, 1);
 
-        for selected in 0..8 {
+        for selected in 0..super::GENERAL_SETTINGS_COUNT {
             adjust_setting(&mut config, SettingsCategory::General, selected, false);
         }
         assert!(config.validate().is_ok());
-        assert_eq!(settings_values(&config, SettingsCategory::General).len(), 8);
+        assert_eq!(
+            settings_values(&config, SettingsCategory::General).len(),
+            super::GENERAL_SETTINGS_COUNT
+        );
 
-        for selected in 0..21 {
-            adjust_setting(&mut config, SettingsCategory::Algorithm, selected, false);
+        for selected in 0..super::IMAGE_MATCHING_SETTINGS_COUNT {
+            adjust_setting(
+                &mut config,
+                SettingsCategory::ImageMatching,
+                selected,
+                false,
+            );
             assert!(config.validate().is_ok(), "algorithm setting {selected}");
         }
         assert_eq!(
-            settings_values(&config, SettingsCategory::Algorithm).len(),
-            21
+            settings_values(&config, SettingsCategory::ImageMatching).len(),
+            super::IMAGE_MATCHING_SETTINGS_COUNT
         );
     }
 
@@ -2448,8 +2623,11 @@ mod tests {
             .collect::<String>();
         for expected in [
             "General",
-            "Algorithm",
-            "Timing",
+            "Periodic",
+            "Periodic [active]",
+            "Hybrid [inactive]",
+            "Image matching",
+            "Mode in draft",
             "Setting details",
             "Save & Apply",
             "/tmp/deskeye.toml",
@@ -2484,9 +2662,15 @@ mod tests {
     #[test]
     fn direct_numeric_entry_validates_and_applies_values() {
         let mut config = RuntimeConfig::default();
-        set_setting_from_input(&mut config, SettingsCategory::Algorithm, 19, "4.5").unwrap();
+        set_setting_from_input(&mut config, SettingsCategory::Periodic, 0, "240").unwrap();
+        assert_eq!(config.sample_interval, Duration::from_secs(240));
+        set_setting_from_input(&mut config, SettingsCategory::Hybrid, 0, "4").unwrap();
+        assert_eq!(config.tracking_fps, 4);
+        set_setting_from_input(&mut config, SettingsCategory::ImageMatching, 22, "4.5").unwrap();
         assert_eq!(config.analysis.min_meaningful_vertical_shift_px, 4.5);
-        assert!(set_setting_from_input(&mut config, SettingsCategory::Algorithm, 19, "0").is_err());
+        assert!(
+            set_setting_from_input(&mut config, SettingsCategory::ImageMatching, 22, "0").is_err()
+        );
         assert_eq!(config.analysis.min_meaningful_vertical_shift_px, 4.5);
     }
 

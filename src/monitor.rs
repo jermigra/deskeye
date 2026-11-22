@@ -481,6 +481,24 @@ impl Monitor {
     /// transition, capture a temporary reference candidate and promote the next batch
     /// only when it agrees on position and matches the candidate with high confidence.
     pub fn sample(&mut self, current_frames: &[Mat]) -> Result<PositionEstimate, Box<dyn Error>> {
+        self.sample_with_policy(current_frames, true)
+    }
+
+    /// Compare a stable endpoint with known references without changing position
+    /// state or learning a newly observed position. Used by hybrid tracking so
+    /// motion alone can never relabel the desk or promote a reference.
+    pub fn observe_endpoint(
+        &mut self,
+        current_frames: &[Mat],
+    ) -> Result<PositionEstimate, Box<dyn Error>> {
+        self.sample_with_policy(current_frames, false)
+    }
+
+    fn sample_with_policy(
+        &mut self,
+        current_frames: &[Mat],
+        allow_state_updates: bool,
+    ) -> Result<PositionEstimate, Box<dyn Error>> {
         if !self.has_calibration() {
             let error: Box<dyn Error> = io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -546,8 +564,9 @@ impl Monitor {
         }
         let detected_position = estimate.position;
         self.state.reference_update_status = None;
-        if estimate.has_confident_position(self.minimum_position_confidence_percent)
-            || agreed_position.is_some()
+        if allow_state_updates
+            && (estimate.has_confident_position(self.minimum_position_confidence_percent)
+                || agreed_position.is_some())
         {
             // Update the detected position immediately; reference promotion is tracked
             // independently below and still requires consecutive qualifying batches.
@@ -557,6 +576,9 @@ impl Monitor {
             self.state.last_error = None;
         }
 
+        if !allow_state_updates {
+            return Ok(estimate);
+        }
         if let Some(candidate) = self.pending_reference_candidate.as_ref() {
             let candidate_position = candidate.position;
             let candidate_match = match candidate.estimate(current_frames, &self.analysis_config) {
@@ -581,6 +603,7 @@ impl Monitor {
             {
                 self.replace_reference(candidate_position, current_frames)?;
                 self.clear_pending_reference_candidate();
+                self.apply_estimate(estimate.clone());
                 self.state.reference_update_status = Some(format!(
                     "{} reference promoted after stable confirmation.",
                     candidate_position.as_str()
@@ -1291,6 +1314,30 @@ mod tests {
         let estimate = calibration.estimate(&[standing], &AnalysisConfig::default())?;
 
         assert_eq!(estimate.position, Some(DeskPosition::Standing));
+        Ok(())
+    }
+
+    #[test]
+    fn endpoint_observation_does_not_change_position_or_learn_reference()
+    -> Result<(), Box<dyn Error>> {
+        let sitting = load_fixture("sitting_bg_only.jpg")?;
+        let standing = load_fixture("standing_bg_only.jpg")?;
+        let mut monitor = Monitor::new();
+        monitor.calibrate(DeskPosition::Sitting, vec![sitting], Duration::ZERO)?;
+
+        let estimate = monitor.observe_endpoint(&[standing])?;
+
+        assert_eq!(estimate.position, Some(DeskPosition::Standing));
+        assert_eq!(
+            monitor.state().last_known_position,
+            Some(DeskPosition::Sitting)
+        );
+        assert!(
+            monitor
+                .calibration_info_for(DeskPosition::Standing)
+                .is_none()
+        );
+        assert!(monitor.state().pending_position_confirmation.is_none());
         Ok(())
     }
 

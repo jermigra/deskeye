@@ -15,6 +15,76 @@ pub struct CaptureBatch {
     pub elapsed: Duration,
 }
 
+/// Persistent V4L2 capture handle shared by hybrid tracking and endpoint
+/// confirmation. Frames are never written to disk.
+pub(crate) struct CameraStream {
+    camera: videoio::VideoCapture,
+    device_index: i32,
+    dimensions: (i32, i32),
+}
+
+impl CameraStream {
+    pub(crate) fn open(device_index: i32, preferred_width: i32) -> Result<Self, Box<dyn Error>> {
+        if device_index < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "camera device index must be zero or greater",
+            )
+            .into());
+        }
+        let mut camera = videoio::VideoCapture::new(device_index, videoio::CAP_V4L2)?;
+        if !camera.is_opened()? {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("could not open camera device {device_index}"),
+            )
+            .into());
+        }
+        // V4L2 may reject or round the requested size. Always inspect actual
+        // dimensions from the first valid frame rather than assuming success.
+        if preferred_width > 0 {
+            let _ = camera.set(videoio::CAP_PROP_FRAME_WIDTH, f64::from(preferred_width));
+        }
+        // Best-effort: reduce stale-frame latency on backends that support this.
+        let _ = camera.set(videoio::CAP_PROP_BUFFERSIZE, 1.0);
+        let first = read_frame(&mut camera, device_index)?;
+        let dimensions = frame_dimensions(&first, device_index)?;
+        Ok(Self {
+            camera,
+            device_index,
+            dimensions,
+        })
+    }
+
+    pub(crate) fn read(&mut self) -> Result<Mat, Box<dyn Error>> {
+        let frame = read_frame(&mut self.camera, self.device_index)?;
+        if frame_dimensions(&frame, self.device_index)? != self.dimensions {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "camera device {} changed frame dimensions",
+                    self.device_index
+                ),
+            )
+            .into());
+        }
+        Ok(frame)
+    }
+
+    pub(crate) fn dimensions(&self) -> (i32, i32) {
+        self.dimensions
+    }
+
+    pub(crate) fn capture_batch(
+        &mut self,
+        capture_duration: Duration,
+        sample_count: usize,
+        mut should_cancel: impl FnMut() -> bool,
+    ) -> Result<CaptureBatch, Box<dyn Error>> {
+        capture_from_stream(self, capture_duration, sample_count, &mut should_cancel)
+    }
+}
+
 /// Return indices for camera devices that the V4L2 backend can open.
 pub(crate) fn available_devices() -> Result<Vec<i32>, Box<dyn Error>> {
     let mut devices = Vec::new();
@@ -39,102 +109,62 @@ pub(crate) fn capture_batch(
     if should_cancel() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into());
     }
-    if device_index < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "camera device index must be zero or greater",
-        )
-        .into());
+    let mut stream = CameraStream::open(device_index, 0)?;
+    let batch = stream.capture_batch(capture_duration, sample_count, should_cancel)?;
+    stream.camera.release()?;
+    Ok(batch)
+}
+
+fn capture_from_stream(
+    stream: &mut CameraStream,
+    capture_duration: Duration,
+    sample_count: usize,
+    should_cancel: &mut impl FnMut() -> bool,
+) -> Result<CaptureBatch, Box<dyn Error>> {
+    if should_cancel() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into());
     }
-    if capture_duration.is_zero() || sample_count == 0 {
+    if capture_duration.is_zero() || sample_count == 0 || sample_count > u32::MAX as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "camera capture duration and sample count must be greater than zero",
         )
         .into());
     }
-
-    // Ubuntu camera device indices map to V4L2. Selecting it directly avoids
-    // CAP_ANY probing GStreamer and logging a warning before falling back.
-    let mut camera = videoio::VideoCapture::new(device_index, videoio::CAP_V4L2)?;
-    if !camera.is_opened()? {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "could not open camera device {device_index}; it may be in use by another application. Close other camera apps and retry, or check the device index and permissions"
-            ),
-        )
-        .into());
-    }
-
-    if should_cancel() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into());
-    }
-
     let sample_interval = capture_duration / sample_count as u32;
     if sample_interval.is_zero() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "camera capture duration must be at least one nanosecond per sample",
-        )
-        .into());
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "capture interval is too short").into(),
+        );
     }
     let mut frames = Vec::with_capacity(sample_count);
-    let first_frame = read_frame(&mut camera, device_index)?;
-    let dimensions = frame_dimensions(&first_frame, device_index)?;
-    frames.push(first_frame.try_clone()?);
-
-    // Start timing once the camera has returned its first valid frame. This
-    // gives a 5 FPS camera enough time to provide ten samples across the window.
+    let first = stream.read()?;
+    frames.push(first);
     let started = Instant::now();
     let mut next_sample_at = sample_interval;
-
-    while started.elapsed() < capture_duration {
+    while started.elapsed() < capture_duration && frames.len() < sample_count {
         if should_cancel() {
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into(),
             );
         }
-        let frame = read_frame(&mut camera, device_index)?;
-
-        if should_cancel() {
-            return Err(
-                io::Error::new(io::ErrorKind::Interrupted, "camera capture cancelled").into(),
-            );
-        }
-
+        let frame = stream.read()?;
         let elapsed = started.elapsed();
-        if elapsed >= capture_duration {
-            break;
-        }
-
-        if elapsed >= next_sample_at && frames.len() < sample_count {
-            if frame_dimensions(&frame, device_index)? != dimensions {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("camera device {device_index} changed frame dimensions during capture"),
-                )
-                .into());
-            }
-
-            frames.push(frame.try_clone()?);
+        if elapsed >= next_sample_at && elapsed < capture_duration {
+            frames.push(frame);
             next_sample_at += sample_interval;
         }
     }
-
     if frames.len() != sample_count {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!(
-                "camera device {device_index} supplied only {} of {sample_count} frames in {capture_duration:?}",
-                frames.len(),
+                "camera supplied only {} of {sample_count} frames",
+                frames.len()
             ),
         )
         .into());
     }
-
-    camera.release()?;
-
     Ok(CaptureBatch {
         frames,
         elapsed: started.elapsed(),
