@@ -5,5 +5,4 @@ edition = "2024"
 publish = false
 
 [dependencies]
-opencv = { workspace = true, features = ["dnn", "imgcodecs", "imgproc", "video"] }
-rayon.workspace = true
+opencv = { workspace = true, features = ["dnn", "imgproc", "video"] }
