@@ -1,5 +1,6 @@
 target/
 .direnv/
+/.pre-commit-config.yaml
 tests/fixtures/local/
 /dy-report.csv
 /dy-filtered-report.csv

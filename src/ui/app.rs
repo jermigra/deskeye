@@ -1571,10 +1571,8 @@ fn bounded_step(value: u64, increase: bool, step: u64, minimum: u64, maximum: u6
 fn bounded_optional_step(value: u64, increase: bool, step: u64, maximum: u64) -> u64 {
     if increase {
         value.saturating_add(step).min(maximum)
-    } else if value <= step {
-        0
     } else {
-        value - step
+        value.saturating_sub(step)
     }
 }
 
