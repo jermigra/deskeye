@@ -62,6 +62,11 @@ impl AppConfig {
             self.user.sitting_reminder_minutes,
         )?;
         validate_optional_minutes("daily standing goal", self.user.daily_standing_goal_minutes)?;
+        if !(1..=1_440).contains(&self.user.sitting_reminder_snooze_minutes) {
+            return Err(
+                "sitting reminder snooze duration must be between 1 and 1440 minutes".into(),
+            );
+        }
         Ok(())
     }
 }
@@ -136,6 +141,8 @@ impl Default for ActivityConfig {
 pub struct UserConfig {
     /// Zero disables the sitting reminder preference.
     pub sitting_reminder_minutes: u64,
+    /// Duration in minutes before a snoozed sitting reminder is shown again.
+    pub sitting_reminder_snooze_minutes: u64,
     /// Zero disables the daily standing goal preference.
     pub daily_standing_goal_minutes: u64,
 }
@@ -144,6 +151,7 @@ impl Default for UserConfig {
     fn default() -> Self {
         Self {
             sitting_reminder_minutes: 45,
+            sitting_reminder_snooze_minutes: 10,
             daily_standing_goal_minutes: 60,
         }
     }
@@ -161,6 +169,7 @@ mod tests {
         assert_eq!(config.detection.stability_duration, 3);
         assert_eq!(config.activity.inactivity_timeout, 300);
         assert_eq!(config.user.sitting_reminder_minutes, 45);
+        assert_eq!(config.user.sitting_reminder_snooze_minutes, 10);
         assert_eq!(config.user.daily_standing_goal_minutes, 60);
         assert!(config.validate().is_ok());
     }
@@ -191,6 +200,7 @@ mod tests {
         assert_eq!(config.detection.minimum_motion_duration, 4);
         assert_eq!(config.activity.inactivity_timeout, 300);
         assert_eq!(config.user.sitting_reminder_minutes, 45);
+        assert_eq!(config.user.sitting_reminder_snooze_minutes, 10);
         assert_eq!(config.user.daily_standing_goal_minutes, 60);
     }
 
@@ -202,6 +212,10 @@ mod tests {
         assert!(config.validate().is_ok());
 
         config.user.daily_standing_goal_minutes = 1_441;
+        assert!(config.validate().is_err());
+
+        config.user.daily_standing_goal_minutes = 60;
+        config.user.sitting_reminder_snooze_minutes = 0;
         assert!(config.validate().is_err());
     }
 }

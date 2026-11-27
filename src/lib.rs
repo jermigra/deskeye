@@ -7,5 +7,6 @@ pub mod config;
 pub mod detection;
 pub mod domain;
 pub mod history;
+pub mod notifications;
 pub mod runtime;
 pub mod ui;

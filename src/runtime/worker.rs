@@ -47,6 +47,10 @@ impl MonitorRuntime {
         self.commands.send(command)
     }
 
+    pub fn command_sender(&self) -> Sender<RuntimeCommand> {
+        self.commands.clone()
+    }
+
     pub fn recv_timeout(&self, timeout: Duration) -> Result<RuntimeEvent, RecvTimeoutError> {
         self.events.recv_timeout(timeout)
     }
@@ -88,6 +92,10 @@ struct Worker {
     last_history_input_at: Option<i64>,
     previous_activity_sample: Option<(Instant, SystemTime)>,
     shutdown: bool,
+    sitting_reminder_id: u64,
+    sitting_reminder_notified: bool,
+    sitting_reminder_snoozed_until: Option<Instant>,
+    sitting_reminder_since: Option<Instant>,
 }
 
 impl Worker {
@@ -150,6 +158,10 @@ impl Worker {
             last_history_input_at: None,
             previous_activity_sample: None,
             shutdown: false,
+            sitting_reminder_id: 0,
+            sitting_reminder_notified: false,
+            sitting_reminder_snoozed_until: None,
+            sitting_reminder_since: None,
         }
     }
 
@@ -158,6 +170,7 @@ impl Worker {
         while !self.shutdown {
             self.process_due_activity();
             self.process_due_camera();
+            self.update_sitting_reminder(Instant::now());
             self.wait_for_command();
         }
         if let Some(last_input) = self.last_history_input_at
@@ -183,6 +196,7 @@ impl Worker {
                 self.next_reconnect_at
             });
         }
+        deadline = deadline.min(now + Duration::from_millis(250));
         let timeout = deadline.saturating_duration_since(now);
         match self.commands.recv_timeout(timeout) {
             Ok(command) => self.handle_command(command),
@@ -220,6 +234,7 @@ impl Worker {
                 self.end_history_session(unix_now());
                 self.last_history_input_at = Some(unix_now());
                 self.state.position = Some(position);
+                self.clear_sitting_reminder();
                 self.state.position_since = (!self.state.timer_paused).then(Instant::now);
                 self.start_history_session(position, unix_now());
                 self.reset_motion();
@@ -230,6 +245,7 @@ impl Worker {
                     self.end_history_session(unix_now());
                     self.last_history_input_at = Some(unix_now());
                     self.state.position = Some(position.opposite());
+                    self.clear_sitting_reminder();
                     self.state.position_since = (!self.state.timer_paused).then(Instant::now);
                     self.start_history_session(position.opposite(), unix_now());
                     self.reset_motion();
@@ -249,6 +265,20 @@ impl Worker {
                 None => self.publish_history_error("statistics history is unavailable".into()),
             },
             RuntimeCommand::ApplyConfig(config) => self.apply_config(config),
+            RuntimeCommand::SnoozeReminder { reminder_id } => {
+                if reminder_id == self.sitting_reminder_id
+                    && self.state.sitting_reminder_active
+                    && self.config.user.sitting_reminder_snooze_minutes > 0
+                {
+                    self.sitting_reminder_snoozed_until = Some(
+                        Instant::now()
+                            + Duration::from_secs(
+                                self.config.user.sitting_reminder_snooze_minutes * 60,
+                            ),
+                    );
+                    self.sitting_reminder_notified = true;
+                }
+            }
             RuntimeCommand::Shutdown => self.shutdown = true,
         }
     }
@@ -276,6 +306,9 @@ impl Worker {
         let processing_rate_changed =
             config.camera.processing_fps != self.config.camera.processing_fps;
         self.config = config;
+        if self.config.user.sitting_reminder_minutes == 0 {
+            self.clear_sitting_reminder();
+        }
         self.state.capture.configured_fps = self.config.camera.processing_fps;
         self.detection.set_transition_settings(
             Duration::from_secs(self.config.detection.minimum_motion_duration),
@@ -421,6 +454,9 @@ impl Worker {
             self.end_history_session(unix_now());
             self.state.position = Some(transition.to);
             self.state.position_since = (!self.state.timer_paused).then_some(at);
+            if transition.to == crate::domain::DeskPosition::Standing {
+                self.clear_sitting_reminder();
+            }
             self.start_history_session(transition.to, unix_now());
         }
         // The dashboard reports live motion as soon as the tracker sees it.
@@ -477,6 +513,7 @@ impl Worker {
             self.state.timer_paused = false;
             self.state.position_since = self.state.position.map(|_| Instant::now());
         } else {
+            self.clear_sitting_reminder();
             self.state.activity = super::ActivityStatus::Inactive;
             self.state.timer_paused = true;
             self.state.position_since = None;
@@ -627,6 +664,65 @@ impl Worker {
         self.last_processed_frame_at = None;
     }
 
+    fn clear_sitting_reminder(&mut self) -> bool {
+        let was_active = self.state.sitting_reminder_active;
+        if self.state.sitting_reminder_active {
+            self.state.sitting_reminder_active = false;
+            self.state.sitting_reminder_id = self.state.sitting_reminder_id.wrapping_add(1);
+        }
+        self.sitting_reminder_id = self.state.sitting_reminder_id;
+        self.sitting_reminder_notified = false;
+        self.sitting_reminder_snoozed_until = None;
+        self.sitting_reminder_since = None;
+        was_active
+    }
+
+    fn update_sitting_reminder(&mut self, now: Instant) {
+        let eligible = self.state.camera_connected
+            && !self.state.timer_paused
+            && self.state.position == Some(crate::domain::DeskPosition::Sitting)
+            && self.config.user.sitting_reminder_minutes > 0;
+        if !eligible {
+            if self.clear_sitting_reminder() {
+                self.publish_state();
+            }
+            return;
+        }
+        let started_at = *self.sitting_reminder_since.get_or_insert(now);
+        let threshold = Duration::from_secs(self.config.user.sitting_reminder_minutes * 60);
+        if now.saturating_duration_since(started_at) < threshold {
+            if self.state.sitting_reminder_active {
+                self.clear_sitting_reminder();
+                self.publish_state();
+            }
+            return;
+        }
+        let was_active = self.state.sitting_reminder_active;
+        if !self.state.sitting_reminder_active {
+            self.sitting_reminder_id = self.sitting_reminder_id.wrapping_add(1);
+            self.state.sitting_reminder_id = self.sitting_reminder_id;
+            self.state.sitting_reminder_active = true;
+            self.sitting_reminder_notified = false;
+            self.sitting_reminder_snoozed_until = None;
+        }
+        let snooze_expired = self
+            .sitting_reminder_snoozed_until
+            .is_some_and(|until| now >= until);
+        if !self.sitting_reminder_notified || snooze_expired {
+            self.sitting_reminder_snoozed_until = None;
+            self.sitting_reminder_notified = true;
+            let _ = self
+                .events
+                .send(RuntimeEvent::ReminderNotificationRequested {
+                    reminder_id: self.sitting_reminder_id,
+                    snooze_minutes: self.config.user.sitting_reminder_snooze_minutes,
+                });
+        }
+        if !was_active {
+            self.publish_state();
+        }
+    }
+
     fn publish_state(&mut self) {
         // State snapshots are replaceable: avoid blocking capture or allowing
         // stale UI state to build up if a frontend temporarily stops reading.
@@ -700,5 +796,73 @@ mod tests {
             warning.as_deref(),
             Some("activity detection unavailable: disconnected")
         );
+    }
+
+    #[test]
+    fn sitting_threshold_activates_once_and_standing_clears_reminder() {
+        let temp = std::env::temp_dir().join(format!(
+            "deskeye-reminder-runtime-{}.toml",
+            std::process::id()
+        ));
+        let (_command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::sync_channel(32);
+        let mut worker = Worker::new(
+            AppConfig::default(),
+            ConfigStore::new(temp),
+            command_rx,
+            event_tx,
+        );
+        let now = Instant::now();
+        worker.state.camera_connected = true;
+        worker.state.position = Some(crate::domain::DeskPosition::Sitting);
+        worker.state.position_since = Some(now);
+        worker.sitting_reminder_since = Some(now);
+
+        worker.update_sitting_reminder(now + Duration::from_secs(45 * 60));
+        let reminder_id = worker.state.sitting_reminder_id;
+        assert!(worker.state.sitting_reminder_active);
+        assert!(event_rx.try_iter().any(|event| matches!(
+            event,
+            RuntimeEvent::ReminderNotificationRequested { reminder_id: id, .. }
+                if id == reminder_id
+        )));
+
+        worker.update_sitting_reminder(now + Duration::from_secs(45 * 60 + 10));
+        assert!(
+            !event_rx
+                .try_iter()
+                .any(|event| matches!(event, RuntimeEvent::ReminderNotificationRequested { .. }))
+        );
+
+        worker.state.position = Some(crate::domain::DeskPosition::Standing);
+        worker.update_sitting_reminder(now + Duration::from_secs(45 * 60 + 20));
+        assert!(!worker.state.sitting_reminder_active);
+        assert_ne!(worker.state.sitting_reminder_id, reminder_id);
+        drop(_command_tx);
+    }
+
+    #[test]
+    fn snooze_command_requires_the_current_reminder_id() {
+        let temp = std::env::temp_dir().join(format!(
+            "deskeye-reminder-snooze-{}.toml",
+            std::process::id()
+        ));
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, _event_rx) = mpsc::sync_channel(32);
+        let mut worker = Worker::new(
+            AppConfig::default(),
+            ConfigStore::new(temp),
+            command_rx,
+            event_tx,
+        );
+        worker.state.sitting_reminder_active = true;
+        worker.state.sitting_reminder_id = 42;
+        worker.sitting_reminder_id = 42;
+        worker.sitting_reminder_since = Some(Instant::now());
+        worker.handle_command(RuntimeCommand::SnoozeReminder { reminder_id: 41 });
+        assert!(worker.sitting_reminder_snoozed_until.is_none());
+        worker.handle_command(RuntimeCommand::SnoozeReminder { reminder_id: 42 });
+        assert!(worker.sitting_reminder_snoozed_until.is_some());
+        drop(command_tx);
     }
 }

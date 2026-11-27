@@ -28,6 +28,7 @@ clap.workspace = true
 crossterm.workspace = true
 deskeye-engine = { path = "crates/deskeye-engine" }
 opencv = { workspace = true, features = ["videoio"] }
+notify-rust = "4.19"
 ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
