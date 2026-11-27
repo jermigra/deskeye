@@ -71,6 +71,13 @@ analysis timing, motion support/rejection details, and transition progress.
 Settings are divided into Camera, Detection, and Activity tabs.
 Monitoring continues while settings are open; edits are applied only when
 saved. Changing cameras asks for the initial desk position again.
+The User settings tab includes a sitting reminder interval and snooze duration.
+When sitting exceeds the configured interval, DeskEye keeps a bold reminder on
+the dashboard and sends an Ubuntu desktop notification with a Snooze action.
+Snoozing delays the next desktop notification but does not hide the dashboard
+reminder. Standing, inactivity, a camera disconnect, or disabling the reminder
+clears it. Desktop notifications require a compatible notification service and
+action support; the dashboard reminder works independently.
 
 ## Local activity history
 
@@ -119,12 +126,19 @@ stability_duration = 3
 poll_interval = 1
 inactivity_timeout = 300
 
+[user]
+sitting_reminder_minutes = 45
+sitting_reminder_snooze_minutes = 10
+daily_standing_goal_minutes = 60
+
 ```
 
 Durations are in seconds. Valid processing rates are 1–10 FPS; minimum motion is
 1–60 seconds, stability is 1–30 seconds, activity polling is 1–60 seconds, and
 the inactivity timeout is 1–86,400 seconds. Unknown keys and invalid values are
 reported as errors.
+The sitting reminder interval can be set to `0` (Off) or 1–1440 minutes; the
+snooze duration must be 1–1440 minutes.
 
 ## Sharing a camera on Ubuntu
 
