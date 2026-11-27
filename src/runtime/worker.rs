@@ -374,7 +374,11 @@ impl Worker {
         };
         self.next_frame_at =
             now + Duration::from_secs_f64(1.0 / f64::from(self.config.camera.processing_fps));
+        let camera_recovered = clear_camera_warning(&mut self.state.warning);
         if self.state.position.is_none() {
+            if camera_recovered {
+                self.publish_state();
+            }
             return;
         }
         let analysis_started = Instant::now();
@@ -647,6 +651,18 @@ fn unix_now() -> i64 {
         .as_secs() as i64
 }
 
+fn clear_camera_warning(warning: &mut Option<String>) -> bool {
+    if warning.as_deref().is_some_and(|warning| {
+        warning.starts_with("camera capture failed:")
+            || warning.starts_with("could not start camera ")
+    }) {
+        *warning = None;
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,5 +685,20 @@ mod tests {
         assert_eq!(worker.config.camera.processing_fps, 2);
         assert!(!temp.exists());
         drop(command_tx);
+    }
+
+    #[test]
+    fn recovered_camera_clears_camera_warning_only() {
+        let mut warning =
+            Some("camera capture failed: camera 10 did not return a frame".to_owned());
+        assert!(clear_camera_warning(&mut warning));
+        assert_eq!(warning, None);
+
+        let mut warning = Some("activity detection unavailable: disconnected".to_owned());
+        assert!(!clear_camera_warning(&mut warning));
+        assert_eq!(
+            warning.as_deref(),
+            Some("activity detection unavailable: disconnected")
+        );
     }
 }
