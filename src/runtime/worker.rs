@@ -1,0 +1,673 @@
+use std::{
+    io,
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    activity::{ActivitySource, X11ActivitySource},
+    camera::{self, CameraCaptureWorker},
+    config::{AppConfig, ConfigStore},
+    detection::DetectionSession,
+    domain::MotionStatus,
+    history::{HistoryStore, default_history_path},
+};
+
+use super::{
+    RuntimeEvent,
+    commands::RuntimeCommand,
+    state::{MonitorState, ObservationSample, append_observation},
+};
+
+pub struct MonitorRuntime {
+    commands: Sender<RuntimeCommand>,
+    events: Receiver<RuntimeEvent>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl MonitorRuntime {
+    pub fn start(config: AppConfig, store: ConfigStore) -> io::Result<Self> {
+        config
+            .validate()
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::sync_channel(32);
+        let worker = thread::Builder::new()
+            .name("deskeye-runtime".into())
+            .spawn(move || Worker::new(config, store, command_rx, event_tx).run())?;
+        Ok(Self {
+            commands: command_tx,
+            events: event_rx,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn send(&self, command: RuntimeCommand) -> Result<(), mpsc::SendError<RuntimeCommand>> {
+        self.commands.send(command)
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<RuntimeEvent, RecvTimeoutError> {
+        self.events.recv_timeout(timeout)
+    }
+
+    pub fn try_recv(&self) -> Result<RuntimeEvent, TryRecvError> {
+        self.events.try_recv()
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.commands.send(RuntimeCommand::Shutdown);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for MonitorRuntime {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Worker {
+    config: AppConfig,
+    store: ConfigStore,
+    commands: Receiver<RuntimeCommand>,
+    events: SyncSender<RuntimeEvent>,
+    state: MonitorState,
+    camera: Option<CameraCaptureWorker>,
+    detection: DetectionSession,
+    activity: Option<Box<dyn ActivitySource>>,
+    next_frame_at: Instant,
+    next_activity_at: Instant,
+    next_reconnect_at: Instant,
+    last_processed_frame_at: Option<Instant>,
+    history: Option<HistoryStore>,
+    open_history_session: Option<i64>,
+    last_history_checkpoint: i64,
+    last_history_input_at: Option<i64>,
+    previous_activity_sample: Option<(Instant, SystemTime)>,
+    shutdown: bool,
+}
+
+impl Worker {
+    fn new(
+        config: AppConfig,
+        store: ConfigStore,
+        commands: Receiver<RuntimeCommand>,
+        events: SyncSender<RuntimeEvent>,
+    ) -> Self {
+        let now = Instant::now();
+        let detection = DetectionSession::new(
+            Duration::from_secs(config.detection.minimum_motion_duration),
+            Duration::from_secs(config.detection.stability_duration),
+        );
+        let activity = match X11ActivitySource::connect() {
+            Ok(source) => Some(Box::new(source) as Box<dyn ActivitySource>),
+            Err(error) => {
+                let _ = events.send(RuntimeEvent::Warning(format!(
+                    "activity detection unavailable: {error}"
+                )));
+                None
+            }
+        };
+        let mut state = MonitorState {
+            activity: if activity.is_some() {
+                super::ActivityStatus::Active
+            } else {
+                super::ActivityStatus::Unavailable("X11 activity detection unavailable".into())
+            },
+            ..MonitorState::default()
+        };
+        let history = match default_history_path().and_then(|path| {
+            HistoryStore::open(path).map_err(|error| io::Error::other(error.to_string()))
+        }) {
+            Ok(history) => Some(history),
+            Err(error) => {
+                let _ = events.send(RuntimeEvent::Warning(format!(
+                    "statistics history unavailable: {error}"
+                )));
+                None
+            }
+        };
+        state.capture.configured_fps = config.camera.processing_fps;
+        Self {
+            config,
+            store,
+            commands,
+            events,
+            state,
+            camera: None,
+            detection,
+            activity,
+            next_frame_at: now,
+            next_activity_at: now,
+            next_reconnect_at: now,
+            last_processed_frame_at: None,
+            history,
+            open_history_session: None,
+            last_history_checkpoint: 0,
+            last_history_input_at: None,
+            previous_activity_sample: None,
+            shutdown: false,
+        }
+    }
+
+    fn run(mut self) {
+        self.publish_state();
+        while !self.shutdown {
+            self.process_due_activity();
+            self.process_due_camera();
+            self.wait_for_command();
+        }
+        if let Some(last_input) = self.last_history_input_at
+            && self.state.activity == super::ActivityStatus::Active
+        {
+            if let Some(history) = &mut self.history {
+                let _ = history.trim_after(last_input);
+            }
+            self.open_history_session = None;
+        } else {
+            self.end_history_session(unix_now());
+        }
+        let _ = self.events.send(RuntimeEvent::Stopped);
+    }
+
+    fn wait_for_command(&mut self) {
+        let now = Instant::now();
+        let mut deadline = self.next_activity_at;
+        if self.state.camera_index.is_some() {
+            deadline = deadline.min(if self.camera.is_some() {
+                self.next_frame_at
+            } else {
+                self.next_reconnect_at
+            });
+        }
+        let timeout = deadline.saturating_duration_since(now);
+        match self.commands.recv_timeout(timeout) {
+            Ok(command) => self.handle_command(command),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => self.shutdown = true,
+        }
+        while !self.shutdown {
+            match self.commands.try_recv() {
+                Ok(command) => self.handle_command(command),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.shutdown = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_command(&mut self, command: RuntimeCommand) {
+        match command {
+            RuntimeCommand::DiscoverCameras => {
+                let (devices, error) = match camera::available_devices() {
+                    Ok(devices) => (devices, None),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                };
+                let _ = self
+                    .events
+                    .send(RuntimeEvent::CamerasDiscovered(super::CameraDiscovery {
+                        devices,
+                        error,
+                    }));
+            }
+            RuntimeCommand::SelectCamera(index) => self.select_camera(index),
+            RuntimeCommand::SetInitialPosition(position) => {
+                self.end_history_session(unix_now());
+                self.last_history_input_at = Some(unix_now());
+                self.state.position = Some(position);
+                self.state.position_since = (!self.state.timer_paused).then(Instant::now);
+                self.start_history_session(position, unix_now());
+                self.reset_motion();
+                self.publish_state();
+            }
+            RuntimeCommand::FlipPosition => {
+                if let Some(position) = self.state.position {
+                    self.end_history_session(unix_now());
+                    self.last_history_input_at = Some(unix_now());
+                    self.state.position = Some(position.opposite());
+                    self.state.position_since = (!self.state.timer_paused).then(Instant::now);
+                    self.start_history_session(position.opposite(), unix_now());
+                    self.reset_motion();
+                    self.publish_state();
+                }
+            }
+            RuntimeCommand::LoadHistory(selected) => self.publish_history(selected),
+            RuntimeCommand::ClearHistory => match self.history.as_mut().map(HistoryStore::clear) {
+                Some(Ok(())) => {
+                    self.open_history_session = None;
+                    if let Some(position) = self.state.position {
+                        self.start_history_session(position, unix_now());
+                    }
+                    self.publish_history(None);
+                }
+                Some(Err(error)) => self.publish_history_error(error.to_string()),
+                None => self.publish_history_error("statistics history is unavailable".into()),
+            },
+            RuntimeCommand::ApplyConfig(config) => self.apply_config(config),
+            RuntimeCommand::Shutdown => self.shutdown = true,
+        }
+    }
+
+    fn select_camera(&mut self, index: i32) {
+        if index < 0 {
+            self.reject_config("camera device index must be zero or greater".into());
+            return;
+        }
+        let mut config = self.config.clone();
+        config.camera.device_index = Some(index);
+        self.apply_config(config);
+    }
+
+    fn apply_config(&mut self, config: AppConfig) {
+        if let Err(message) = config.validate() {
+            self.reject_config(message);
+            return;
+        }
+        if let Err(error) = self.store.save(&config) {
+            self.reject_config(format!("could not save configuration: {error}"));
+            return;
+        }
+        let camera_changed = config.camera.device_index != self.config.camera.device_index;
+        let processing_rate_changed =
+            config.camera.processing_fps != self.config.camera.processing_fps;
+        self.config = config;
+        self.state.capture.configured_fps = self.config.camera.processing_fps;
+        self.detection.set_transition_settings(
+            Duration::from_secs(self.config.detection.minimum_motion_duration),
+            Duration::from_secs(self.config.detection.stability_duration),
+        );
+        if camera_changed || processing_rate_changed || self.camera.is_none() {
+            self.camera.take();
+            self.state.camera_index = self.config.camera.device_index;
+            self.state.camera_connected = false;
+            if camera_changed {
+                self.end_history_session(unix_now());
+                self.state.position = None;
+                self.state.position_since = None;
+                self.state.warning = None;
+            }
+            self.reset_motion();
+            self.next_reconnect_at = Instant::now();
+        }
+        self.next_frame_at = Instant::now();
+        let _ = self.events.send(RuntimeEvent::ConfigurationApplied);
+        self.publish_state();
+    }
+
+    fn reject_config(&mut self, message: String) {
+        let _ = self
+            .events
+            .send(RuntimeEvent::ConfigurationRejected(message));
+    }
+
+    fn start_camera_worker(&mut self) {
+        let Some(index) = self.config.camera.device_index else {
+            return;
+        };
+        if self.state.warning.is_some() {
+            self.state.capture.reconnects = self.state.capture.reconnects.saturating_add(1);
+        }
+        match CameraCaptureWorker::start(index, self.config.camera.processing_fps) {
+            Ok(camera) => {
+                self.camera = Some(camera);
+                self.state.camera_index = Some(index);
+                self.state.camera_connected = false;
+                self.next_frame_at = Instant::now() + Duration::from_millis(50);
+                self.publish_state();
+            }
+            Err(error) => {
+                self.camera = None;
+                self.state.camera_index = Some(index);
+                self.state.camera_connected = false;
+                self.state.warning = Some(format!("could not start camera {index}: {error}"));
+                self.next_reconnect_at = Instant::now() + Duration::from_secs(5);
+                self.publish_state();
+            }
+        }
+    }
+
+    fn process_due_camera(&mut self) {
+        if self.config.camera.device_index.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if self.camera.is_none() {
+            if now >= self.next_reconnect_at {
+                self.start_camera_worker();
+            }
+            return;
+        }
+        if now < self.next_frame_at {
+            return;
+        }
+        let capture_status = self.camera.as_ref().expect("camera checked").status();
+        if self.state.camera_connected && !capture_status.connected {
+            self.end_history_session(unix_now());
+        }
+        self.state.camera_connected = capture_status.connected;
+        self.state.capture.frames_received = capture_status.received_frames;
+        self.state.capture.dropped_frame_updates = capture_status.replaced_frames;
+        self.state.capture.last_frame_received_at = capture_status.last_received_at;
+        self.state.capture.measured_frame_interval = capture_status.measured_interval;
+        self.state.capture.frame_dimensions = capture_status.dimensions;
+        self.state.capture.last_read_duration = capture_status.last_read_duration;
+        if let Some(error) = capture_status.error
+            && !capture_status.running
+        {
+            self.end_history_session(unix_now());
+            self.camera.take();
+            self.state.camera_connected = false;
+            self.state.warning = Some(format!("camera capture failed: {error}"));
+            self.next_reconnect_at = now + Duration::from_secs(5);
+            self.reset_motion();
+            self.publish_state();
+            return;
+        }
+        let Some(frame) = self.camera.as_ref().expect("camera checked").take_latest() else {
+            self.next_frame_at = now + Duration::from_millis(50);
+            return;
+        };
+        self.next_frame_at =
+            now + Duration::from_secs_f64(1.0 / f64::from(self.config.camera.processing_fps));
+        if self.state.position.is_none() {
+            return;
+        }
+        let analysis_started = Instant::now();
+        match self.detection.process(
+            &frame.image,
+            frame.received_at,
+            self.state.position.unwrap(),
+        ) {
+            Ok(observation) => {
+                self.state.capture.last_analysis_duration = Some(analysis_started.elapsed());
+                self.state.capture.frames_processed =
+                    self.state.capture.frames_processed.saturating_add(1);
+                let frame_interval = self
+                    .last_processed_frame_at
+                    .map(|previous| frame.received_at.saturating_duration_since(previous));
+                self.last_processed_frame_at = Some(frame.received_at);
+                self.apply_motion(observation, frame.received_at, frame_interval);
+            }
+            Err(error) => {
+                self.state.capture.last_analysis_duration = Some(analysis_started.elapsed());
+                self.reset_motion();
+                self.state.warning = Some(format!("motion analysis failed: {error}"));
+                self.publish_state();
+            }
+        }
+    }
+
+    fn apply_motion(
+        &mut self,
+        observation: crate::detection::SessionObservation,
+        at: Instant,
+        frame_interval: Option<Duration>,
+    ) {
+        if self.state.position.is_none() {
+            return;
+        }
+        let evidence = observation.evidence;
+        self.state.latest_motion = Some(evidence);
+        if let Some(transition) = observation.transition {
+            self.end_history_session(unix_now());
+            self.state.position = Some(transition.to);
+            self.state.position_since = (!self.state.timer_paused).then_some(at);
+            self.start_history_session(transition.to, unix_now());
+        }
+        // The dashboard reports live motion as soon as the tracker sees it.
+        // The transition detector independently enforces the configured
+        // minimum duration and stability before changing the position.
+        self.state.motion_status = observation.status;
+        self.state.transition_progress = observation.progress;
+        append_observation(
+            &mut self.state.recent_observations,
+            ObservationSample {
+                received_at: at,
+                frame_interval,
+                evidence,
+                status: self.state.motion_status,
+                transition: self.state.transition_progress,
+            },
+        );
+        self.publish_state();
+    }
+
+    fn process_due_activity(&mut self) {
+        let now = Instant::now();
+        if now < self.next_activity_at {
+            return;
+        }
+        self.next_activity_at = now + Duration::from_secs(self.config.activity.poll_interval);
+        let Some(activity) = self.activity.as_mut() else {
+            return;
+        };
+        match activity.idle_duration() {
+            Ok(idle) => {
+                let active = idle < Duration::from_secs(self.config.activity.inactivity_timeout);
+                self.set_activity_active(active);
+                self.sync_history_activity(active, idle, now);
+            }
+            Err(error) => {
+                self.end_history_session(unix_now());
+                self.activity = None;
+                self.state.activity = super::ActivityStatus::Unavailable(error.to_string());
+                self.state.warning = Some(format!("activity detection unavailable: {error}"));
+                self.publish_state();
+                let _ = self.events.send(RuntimeEvent::Warning(error.to_string()));
+            }
+        }
+    }
+
+    fn set_activity_active(&mut self, active: bool) {
+        let was_active = self.state.activity == super::ActivityStatus::Active;
+        if active == was_active {
+            return;
+        }
+        if active {
+            self.state.activity = super::ActivityStatus::Active;
+            self.state.timer_paused = false;
+            self.state.position_since = self.state.position.map(|_| Instant::now());
+        } else {
+            self.state.activity = super::ActivityStatus::Inactive;
+            self.state.timer_paused = true;
+            self.state.position_since = None;
+        }
+        self.publish_state();
+    }
+
+    fn sync_history_activity(&mut self, active: bool, idle: Duration, now: Instant) {
+        let system_now = SystemTime::now();
+        if let Some((previous_mono, previous_wall)) = self.previous_activity_sample
+            && let (Some(mono_delta), Ok(wall_delta)) = (
+                now.checked_duration_since(previous_mono),
+                system_now.duration_since(previous_wall),
+            )
+            && wall_delta > mono_delta + Duration::from_secs(10)
+        {
+            // CLOCK_MONOTONIC excludes Linux suspend time. Stop at the last
+            // durable checkpoint rather than counting the resumed gap.
+            self.end_history_session(self.last_history_checkpoint);
+        }
+        self.previous_activity_sample = Some((now, system_now));
+        let wall_now = system_now
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        if !active {
+            let last_input = wall_now.saturating_sub(idle.as_secs() as i64);
+            self.last_history_input_at = Some(last_input);
+            if let Some(history) = &mut self.history
+                && let Err(error) = history.trim_after(last_input)
+            {
+                let _ = self.events.send(RuntimeEvent::Warning(format!(
+                    "could not update statistics history: {error}"
+                )));
+            }
+            self.open_history_session = None;
+            self.last_history_checkpoint = last_input;
+            return;
+        }
+        self.last_history_input_at = Some(wall_now.saturating_sub(idle.as_secs() as i64));
+
+        if self.open_history_session.is_none()
+            && let Some(position) = self.state.position
+            && self.state.camera_connected
+        {
+            self.start_history_session(position, wall_now);
+        }
+        if let Some(id) = self.open_history_session
+            && wall_now.saturating_sub(self.last_history_checkpoint) >= 5
+        {
+            if let Some(history) = &mut self.history
+                && let Err(error) = history.checkpoint_session(id, wall_now)
+            {
+                let _ = self.events.send(RuntimeEvent::Warning(format!(
+                    "could not save statistics checkpoint: {error}"
+                )));
+            }
+            self.last_history_checkpoint = wall_now;
+        }
+    }
+
+    fn start_history_session(&mut self, position: crate::domain::DeskPosition, at: i64) {
+        if !self.state.camera_connected || self.state.timer_paused {
+            return;
+        }
+        if let Some(history) = &mut self.history {
+            match history.start_session(position, at) {
+                Ok(id) => {
+                    self.open_history_session = Some(id);
+                    self.last_history_checkpoint = at;
+                }
+                Err(error) => {
+                    self.open_history_session = None;
+                    let _ = self.events.send(RuntimeEvent::Warning(format!(
+                        "could not record statistics: {error}"
+                    )));
+                }
+            }
+        }
+    }
+
+    fn end_history_session(&mut self, at: i64) {
+        if let Some(id) = self.open_history_session.take()
+            && let Some(history) = &mut self.history
+            && let Err(error) = history.finish_session(id, at)
+        {
+            let _ = self.events.send(RuntimeEvent::Warning(format!(
+                "could not finish statistics interval: {error}"
+            )));
+        }
+    }
+
+    fn publish_history(&self, selected_date: Option<chrono::NaiveDate>) {
+        let today = chrono::Local::now().date_naive();
+        let Some(history) = &self.history else {
+            self.publish_history_error("statistics history is unavailable".into());
+            return;
+        };
+        let loaded = (|| -> rusqlite::Result<_> {
+            let dates = history.dates(365)?;
+            let summaries = dates
+                .iter()
+                .map(|date| history.summary(*date))
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((
+                history.summary(today)?,
+                dates,
+                summaries,
+                selected_date
+                    .map(|date| history.summary(date))
+                    .transpose()?,
+            ))
+        })();
+        match loaded {
+            Ok((today, dates, summaries, selected)) => {
+                let _ = self.events.send(RuntimeEvent::HistoryLoaded {
+                    today,
+                    dates,
+                    summaries,
+                    selected,
+                    error: None,
+                });
+            }
+            Err(error) => self.publish_history_error(error.to_string()),
+        }
+    }
+
+    fn publish_history_error(&self, error: String) {
+        let _ = self.events.send(RuntimeEvent::HistoryLoaded {
+            today: crate::history::DailySummary {
+                date: chrono::Local::now().date_naive(),
+                ..crate::history::DailySummary::default()
+            },
+            dates: Vec::new(),
+            summaries: Vec::new(),
+            selected: None,
+            error: Some(error),
+        });
+    }
+
+    fn reset_motion(&mut self) {
+        self.detection.reset();
+        self.state.capture.tracking_resets = self.state.capture.tracking_resets.saturating_add(1);
+        self.state.latest_motion = None;
+        self.state.motion_status = MotionStatus::Observing;
+        self.state.transition_progress = crate::domain::TransitionProgress::default();
+        self.last_processed_frame_at = None;
+    }
+
+    fn publish_state(&mut self) {
+        // State snapshots are replaceable: avoid blocking capture or allowing
+        // stale UI state to build up if a frontend temporarily stops reading.
+        match self
+            .events
+            .try_send(RuntimeEvent::StateChanged(Box::new(self.state.clone())))
+        {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => {
+                self.state.capture.dropped_state_snapshots =
+                    self.state.capture.dropped_state_snapshots.saturating_add(1);
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => {}
+        }
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_apply_rejects_invalid_values_before_persisting() {
+        let temp =
+            std::env::temp_dir().join(format!("deskeye-runtime-{}.toml", std::process::id()));
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, _event_rx) = mpsc::sync_channel(32);
+        let mut worker = Worker::new(
+            AppConfig::default(),
+            ConfigStore::new(temp.clone()),
+            command_rx,
+            event_tx,
+        );
+        let mut invalid = AppConfig::default();
+        invalid.camera.processing_fps = 0;
+        worker.apply_config(invalid);
+        assert_eq!(worker.config.camera.processing_fps, 2);
+        assert!(!temp.exists());
+        drop(command_tx);
+    }
+}

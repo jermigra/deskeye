@@ -1,0 +1,699 @@
+use std::time::{Duration, Instant};
+
+use super::DeskPosition;
+
+const UNCERTAIN_GRACE_PERIOD: Duration = Duration::from_secs(2);
+
+/// Direction of scene motion in image coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionDirection {
+    Up,
+    Down,
+}
+
+impl MotionDirection {
+    /// Convert vertical image motion into a desk position for an upright camera.
+    /// In this coordinate system image y increases downward.
+    pub fn resulting_position(self) -> DeskPosition {
+        match self {
+            Self::Down => DeskPosition::Standing,
+            Self::Up => DeskPosition::Sitting,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionObservation {
+    Direction(MotionDirection),
+    Stable,
+    Insufficient,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionStatus {
+    Observing,
+    Moving(MotionDirection),
+    WaitingForStability(MotionDirection),
+    InsufficientEvidence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub from: DeskPosition,
+    pub to: DeskPosition,
+    pub direction: MotionDirection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransitionProgress {
+    pub candidate_direction: Option<MotionDirection>,
+    pub motion_elapsed: Duration,
+    pub stability_elapsed: Duration,
+    pub uncertain_elapsed: Duration,
+    pub last_reason: Option<TransitionReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionReason {
+    DirectionStarted,
+    DirectionReversed,
+    StabilityStarted,
+    UncertainEvidence,
+    UncertainGapReset,
+    MotionTooShort,
+    Confirmed,
+    PositionUnchanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvidenceKind {
+    Direction,
+    Stable,
+    Insufficient,
+}
+
+/// Requires sustained directional motion followed by further confirmation.
+/// Confirmation can come from continued motion in the same direction or from
+/// stability. Instants are injected so the state machine is deterministic in tests.
+#[derive(Debug)]
+pub struct TransitionDetector {
+    minimum_motion: Duration,
+    stability_duration: Duration,
+    direction: Option<MotionDirection>,
+    opposite_direction: Option<MotionDirection>,
+    stability_started_at: Option<Instant>,
+    last_stable_at: Option<Instant>,
+    uncertain_started_at: Option<Instant>,
+    last_observation_at: Option<Instant>,
+    last_evidence: Option<EvidenceKind>,
+    motion_elapsed: Duration,
+    stability_elapsed: Duration,
+    stable_elapsed: Duration,
+    last_reason: Option<TransitionReason>,
+}
+
+impl TransitionDetector {
+    pub fn new(minimum_motion: Duration, stability_duration: Duration) -> Self {
+        Self {
+            minimum_motion,
+            stability_duration,
+            direction: None,
+            opposite_direction: None,
+            stability_started_at: None,
+            last_stable_at: None,
+            uncertain_started_at: None,
+            last_observation_at: None,
+            last_evidence: None,
+            motion_elapsed: Duration::ZERO,
+            stability_elapsed: Duration::ZERO,
+            stable_elapsed: Duration::ZERO,
+            last_reason: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.direction = None;
+        self.opposite_direction = None;
+        self.stability_started_at = None;
+        self.last_stable_at = None;
+        self.uncertain_started_at = None;
+        self.last_observation_at = None;
+        self.last_evidence = None;
+        self.motion_elapsed = Duration::ZERO;
+        self.stability_elapsed = Duration::ZERO;
+        self.stable_elapsed = Duration::ZERO;
+        self.last_reason = None;
+    }
+
+    pub fn status(&self, _at: Instant) -> MotionStatus {
+        match (self.direction, self.stability_started_at) {
+            (Some(direction), Some(_)) => MotionStatus::WaitingForStability(direction),
+            (Some(direction), None) if self.motion_elapsed >= self.minimum_motion => {
+                MotionStatus::Moving(direction)
+            }
+            (Some(_), None) => MotionStatus::Observing,
+            (None, _) => MotionStatus::Observing,
+        }
+    }
+
+    pub fn progress(&self, at: Instant) -> TransitionProgress {
+        TransitionProgress {
+            candidate_direction: self.direction,
+            motion_elapsed: self.motion_elapsed,
+            stability_elapsed: self.stability_elapsed,
+            uncertain_elapsed: self
+                .uncertain_started_at
+                .map(|started| at.saturating_duration_since(started))
+                .unwrap_or_default(),
+            last_reason: self.last_reason,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        observation: MotionObservation,
+        at: Instant,
+        current: DeskPosition,
+    ) -> Option<Transition> {
+        let previous_at = self.last_observation_at;
+        let mut previous_evidence = self.last_evidence;
+        let elapsed = previous_at
+            .map(|previous| at.saturating_duration_since(previous))
+            .unwrap_or_default();
+        let uncertain_duration = self
+            .uncertain_started_at
+            .map(|started| at.saturating_duration_since(started));
+        self.last_reason = None;
+        // A single opposing classification is treated as a noisy blip. The
+        // interval around it is excluded from elapsed evidence. A second
+        // consecutive opposing classification switches the candidate.
+        if self.opposite_direction.is_some()
+            && !matches!(observation, MotionObservation::Direction(_))
+        {
+            self.opposite_direction = None;
+            previous_evidence = Some(EvidenceKind::Insufficient);
+        }
+        match observation {
+            MotionObservation::Direction(direction) => {
+                if self.uncertain_started_at.is_some_and(|started| {
+                    at.saturating_duration_since(started) > UNCERTAIN_GRACE_PERIOD
+                }) {
+                    self.reset();
+                    self.last_reason = Some(TransitionReason::UncertainGapReset);
+                }
+                self.uncertain_started_at = None;
+                if self.direction == Some(direction) && self.opposite_direction.is_some() {
+                    self.opposite_direction = None;
+                    previous_evidence = Some(EvidenceKind::Insufficient);
+                } else if self.direction.is_some_and(|current| current != direction)
+                    && self.opposite_direction == Some(direction)
+                {
+                    self.last_reason = Some(if self.direction.is_some() {
+                        TransitionReason::DirectionReversed
+                    } else {
+                        TransitionReason::DirectionStarted
+                    });
+                    self.direction = Some(direction);
+                    self.opposite_direction = None;
+                    self.motion_elapsed = Duration::ZERO;
+                    self.stability_elapsed = Duration::ZERO;
+                    self.stable_elapsed = Duration::ZERO;
+                    self.last_stable_at = None;
+                } else if self.direction.is_some_and(|current| current != direction) {
+                    self.opposite_direction = Some(direction);
+                    self.last_observation_at = Some(at);
+                    self.last_evidence = Some(EvidenceKind::Insufficient);
+                    return None;
+                } else if self.direction.is_none() {
+                    self.last_reason = Some(TransitionReason::DirectionStarted);
+                    self.direction = Some(direction);
+                }
+                match previous_evidence {
+                    Some(EvidenceKind::Direction) => self.add_directional_time(elapsed),
+                    Some(EvidenceKind::Stable) => self.add_confirmation_time(elapsed),
+                    _ => {}
+                }
+                self.stability_started_at = None;
+                self.last_stable_at = None;
+                self.stable_elapsed = Duration::ZERO;
+                if self.stability_elapsed > Duration::ZERO {
+                    self.stability_started_at = Some(at);
+                }
+                self.last_observation_at = Some(at);
+                self.last_evidence = Some(EvidenceKind::Direction);
+                self.confirm_if_ready(direction, at, current)
+            }
+            MotionObservation::Stable => {
+                let Some(direction) = self.direction else {
+                    self.last_observation_at = Some(at);
+                    self.last_evidence = Some(EvidenceKind::Stable);
+                    return None;
+                };
+                self.uncertain_started_at = None;
+                match previous_evidence {
+                    Some(EvidenceKind::Direction) => {
+                        self.add_directional_time(elapsed);
+                    }
+                    Some(EvidenceKind::Stable) => {
+                        self.stable_elapsed = self.stable_elapsed.saturating_add(elapsed);
+                        self.add_confirmation_time(elapsed);
+                    }
+                    Some(EvidenceKind::Insufficient)
+                        if uncertain_duration
+                            .is_some_and(|duration| duration <= UNCERTAIN_GRACE_PERIOD) =>
+                    {
+                        // Brief weak frames are common at low frame rates. Bridge
+                        // the gap so stability does not need to restart from zero;
+                        // gaps beyond the grace period still discard the candidate.
+                        if let Some(last_stable_at) = self.last_stable_at {
+                            let bridged = at.saturating_duration_since(last_stable_at);
+                            self.stable_elapsed = self.stable_elapsed.saturating_add(bridged);
+                            self.add_confirmation_time(bridged);
+                        }
+                    }
+                    Some(EvidenceKind::Insufficient) | None => {}
+                }
+                if self.stability_started_at.is_none() {
+                    self.stability_started_at = Some(at);
+                    self.last_reason = Some(TransitionReason::StabilityStarted);
+                }
+                self.last_stable_at = Some(at);
+                self.last_observation_at = Some(at);
+                self.last_evidence = Some(EvidenceKind::Stable);
+                if self.stable_elapsed >= self.stability_duration
+                    && self.motion_elapsed < self.minimum_motion
+                {
+                    self.reset();
+                    self.last_reason = Some(TransitionReason::MotionTooShort);
+                    return None;
+                }
+                self.confirm_if_ready(direction, at, current)
+            }
+            MotionObservation::Insufficient => {
+                // A weak frame neither counts as motion nor as stability. Retain
+                // a candidate across short gaps but restart stability timing.
+                if self.direction.is_some() {
+                    let started = *self.uncertain_started_at.get_or_insert(at);
+                    self.last_reason = Some(TransitionReason::UncertainEvidence);
+                    if at.saturating_duration_since(started) > UNCERTAIN_GRACE_PERIOD {
+                        self.reset();
+                        self.last_reason = Some(TransitionReason::UncertainGapReset);
+                    }
+                }
+                self.last_observation_at = Some(at);
+                self.last_evidence = Some(EvidenceKind::Insufficient);
+                None
+            }
+        }
+    }
+
+    fn add_confirmation_time(&mut self, elapsed: Duration) {
+        if self.motion_elapsed >= self.minimum_motion {
+            self.stability_elapsed = self.stability_elapsed.saturating_add(elapsed);
+        }
+    }
+
+    fn add_directional_time(&mut self, elapsed: Duration) {
+        let motion_needed = self.minimum_motion.saturating_sub(self.motion_elapsed);
+        let motion_added = elapsed.min(motion_needed);
+        self.motion_elapsed = self.motion_elapsed.saturating_add(motion_added);
+        if self.motion_elapsed >= self.minimum_motion {
+            self.stability_elapsed = self
+                .stability_elapsed
+                .saturating_add(elapsed.saturating_sub(motion_added));
+        }
+    }
+
+    fn confirm_if_ready(
+        &mut self,
+        direction: MotionDirection,
+        _at: Instant,
+        current: DeskPosition,
+    ) -> Option<Transition> {
+        if self.motion_elapsed < self.minimum_motion
+            || self.stability_elapsed < self.stability_duration
+        {
+            return None;
+        }
+        let to = direction.resulting_position();
+        self.reset();
+        self.last_reason = Some(if to == current {
+            TransitionReason::PositionUnchanged
+        } else {
+            TransitionReason::Confirmed
+        });
+        (to != current).then_some(Transition {
+            from: current,
+            to,
+            direction,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: u64) -> Instant {
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_secs(seconds)
+    }
+
+    fn detector() -> TransitionDetector {
+        TransitionDetector::new(Duration::from_secs(4), Duration::from_secs(3))
+    }
+
+    #[test]
+    fn sustained_rise_then_stability_confirms_standing() {
+        let mut detector = detector();
+        let current = DeskPosition::Sitting;
+        for seconds in [0, 2] {
+            assert_eq!(
+                detector.observe(
+                    MotionObservation::Direction(MotionDirection::Down),
+                    at(seconds),
+                    current
+                ),
+                None
+            );
+        }
+        assert_eq!(detector.status(at(2)), MotionStatus::Observing);
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(4),
+            current,
+        );
+        assert_eq!(
+            detector.status(at(4)),
+            MotionStatus::Moving(MotionDirection::Down)
+        );
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(5), current),
+            None
+        );
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(8), current),
+            Some(Transition {
+                from: DeskPosition::Sitting,
+                to: DeskPosition::Standing,
+                direction: MotionDirection::Down,
+            })
+        );
+    }
+
+    #[test]
+    fn short_adjustment_does_not_confirm() {
+        let mut detector = detector();
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(2),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(3), DeskPosition::Sitting),
+            None
+        );
+        assert_eq!(
+            detector.status(at(3)),
+            MotionStatus::WaitingForStability(MotionDirection::Down)
+        );
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(6), DeskPosition::Sitting),
+            None
+        );
+        assert_eq!(detector.status(at(6)), MotionStatus::Observing);
+    }
+
+    #[test]
+    fn reversal_restarts_motion_duration_and_gap_resets_candidate() {
+        let mut detector = detector();
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(2),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(detector.status(at(2)), MotionStatus::Observing);
+        detector.observe(
+            MotionObservation::Insufficient,
+            at(5),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(detector.status(at(5)), MotionStatus::Observing);
+    }
+
+    #[test]
+    fn intermittent_still_and_uncertain_frames_do_not_erase_long_movement() {
+        let mut detector = detector();
+        for (seconds, observation) in [
+            (0, MotionObservation::Direction(MotionDirection::Down)),
+            (1, MotionObservation::Stable),
+            (2, MotionObservation::Direction(MotionDirection::Down)),
+            (3, MotionObservation::Insufficient),
+            (4, MotionObservation::Direction(MotionDirection::Down)),
+            (6, MotionObservation::Direction(MotionDirection::Down)),
+            (7, MotionObservation::Direction(MotionDirection::Down)),
+        ] {
+            assert_eq!(
+                detector.observe(observation, at(seconds), DeskPosition::Sitting),
+                None
+            );
+        }
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(8), DeskPosition::Sitting),
+            None
+        );
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(11), DeskPosition::Sitting),
+            Some(Transition {
+                from: DeskPosition::Sitting,
+                to: DeskPosition::Standing,
+                direction: MotionDirection::Down,
+            })
+        );
+    }
+
+    #[test]
+    fn long_evidence_gap_discards_pending_transition() {
+        let mut detector = detector();
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Insufficient,
+            at(1),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Insufficient,
+            at(4),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(detector.status(at(4)), MotionStatus::Observing);
+    }
+
+    #[test]
+    fn uncertain_intervals_do_not_advance_motion_or_confirmation_before_minimum() {
+        let mut detector = TransitionDetector::new(Duration::from_secs(4), Duration::from_secs(10));
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(1),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Insufficient,
+            at(2),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(
+            detector.progress(at(2)).last_reason,
+            Some(TransitionReason::UncertainEvidence)
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(3),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(
+            detector.progress(at(3)).motion_elapsed,
+            Duration::from_secs(1)
+        );
+        detector.observe(MotionObservation::Stable, at(4), DeskPosition::Sitting);
+        detector.observe(
+            MotionObservation::Insufficient,
+            at(5),
+            DeskPosition::Sitting,
+        );
+        detector.observe(MotionObservation::Stable, at(6), DeskPosition::Sitting);
+        assert_eq!(
+            detector.progress(at(6)).stability_elapsed,
+            Duration::ZERO
+        );
+        detector.observe(MotionObservation::Stable, at(7), DeskPosition::Sitting);
+        assert_eq!(
+            detector.progress(at(7)).stability_elapsed,
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn brief_uncertain_gaps_bridge_stability_instead_of_restarting_it() {
+        let mut detector = detector();
+        let current = DeskPosition::Sitting;
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(4),
+            current,
+        );
+        detector.observe(MotionObservation::Stable, at(5), current);
+        detector.observe(MotionObservation::Insufficient, at(6), current);
+        detector.observe(MotionObservation::Stable, at(7), current);
+        detector.observe(MotionObservation::Insufficient, at(8), current);
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(9), current),
+            Some(Transition {
+                from: DeskPosition::Sitting,
+                to: DeskPosition::Standing,
+                direction: MotionDirection::Down,
+            })
+        );
+    }
+
+    #[test]
+    fn a_direction_observed_after_a_long_gap_does_not_count_the_gap() {
+        let mut detector = detector();
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Insufficient,
+            at(3),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(3),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(detector.progress(at(3)).motion_elapsed, Duration::ZERO);
+        assert_eq!(detector.progress(at(3)).last_reason, None);
+    }
+
+    #[test]
+    fn continued_same_direction_counts_toward_confirmation() {
+        let mut detector = detector();
+        let current = DeskPosition::Sitting;
+        for seconds in [0, 2, 4, 6] {
+            assert_eq!(
+                detector.observe(
+                    MotionObservation::Direction(MotionDirection::Down),
+                    at(seconds),
+                    current,
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            detector.progress(at(6)).stability_elapsed,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            detector.observe(
+                MotionObservation::Direction(MotionDirection::Down),
+                at(7),
+                current,
+            ),
+            Some(Transition {
+                from: DeskPosition::Sitting,
+                to: DeskPosition::Standing,
+                direction: MotionDirection::Down,
+            })
+        );
+    }
+
+    #[test]
+    fn one_opposite_observation_pauses_but_preserves_candidate_evidence() {
+        let mut detector = detector();
+        let current = DeskPosition::Sitting;
+        for (seconds, direction) in [
+            (0, MotionDirection::Down),
+            (2, MotionDirection::Down),
+            (4, MotionDirection::Down),
+        ] {
+            detector.observe(MotionObservation::Direction(direction), at(seconds), current);
+        }
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(5),
+            current,
+        );
+        assert_eq!(detector.progress(at(5)).motion_elapsed, Duration::from_secs(4));
+        assert_eq!(detector.progress(at(5)).stability_elapsed, Duration::ZERO);
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(6),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(8),
+            current,
+        );
+        assert_eq!(
+            detector.observe(
+                MotionObservation::Direction(MotionDirection::Down),
+                at(9),
+                current,
+            ),
+            Some(Transition {
+                from: DeskPosition::Sitting,
+                to: DeskPosition::Standing,
+                direction: MotionDirection::Down,
+            })
+        );
+    }
+
+    #[test]
+    fn two_consecutive_opposite_observations_switch_direction_and_reset_credit() {
+        let mut detector = detector();
+        let current = DeskPosition::Sitting;
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(4),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(5),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(6),
+            current,
+        );
+        assert_eq!(
+            detector.progress(at(6)).candidate_direction,
+            Some(MotionDirection::Up)
+        );
+        assert_eq!(detector.progress(at(6)).motion_elapsed, Duration::ZERO);
+        assert_eq!(detector.progress(at(6)).stability_elapsed, Duration::ZERO);
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(10),
+            current,
+        );
+        assert_eq!(
+            detector.progress(at(10)).motion_elapsed,
+            Duration::from_secs(4)
+        );
+    }
+}

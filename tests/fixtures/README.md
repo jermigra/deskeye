@@ -16,7 +16,10 @@ Keep personal captures and larger evaluation collections in `local/`, which is
 ignored by Git. Use sitting/standing filename labels as described in the main
 README. Never rely on local fixtures for the default test suite. To evaluate
 labeled frames, use the standalone `dy-report` command documented in the main
-README.
+README. To replay a complete recording through DeskEye's detection pipeline,
+use `deskeye-replay`; scenarios can name expected transition positions and time
+windows in a TOML sidecar. Video recordings and generated report directories
+should stay in `local/`.
 
 Before adding public images, review visible personal information and embedded
 metadata, confirm redistribution rights, and document their provenance and any

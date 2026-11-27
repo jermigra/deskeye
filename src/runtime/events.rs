@@ -1,0 +1,28 @@
+use crate::camera::CameraDevice;
+use crate::history::DailySummary;
+use chrono::NaiveDate;
+
+use super::MonitorState;
+
+#[derive(Clone, Debug)]
+pub struct CameraDiscovery {
+    pub devices: Vec<CameraDevice>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum RuntimeEvent {
+    CamerasDiscovered(CameraDiscovery),
+    StateChanged(Box<MonitorState>),
+    ConfigurationApplied,
+    ConfigurationRejected(String),
+    HistoryLoaded {
+        today: DailySummary,
+        dates: Vec<NaiveDate>,
+        summaries: Vec<DailySummary>,
+        selected: Option<DailySummary>,
+        error: Option<String>,
+    },
+    Warning(String),
+    Stopped,
+}

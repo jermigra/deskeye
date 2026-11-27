@@ -1,0 +1,199 @@
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+use crate::{
+    detection::MotionEvidence,
+    domain::{DeskPosition, MotionStatus, TransitionProgress},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActivityStatus {
+    Active,
+    Inactive,
+    Unavailable(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct MonitorState {
+    pub camera_index: Option<i32>,
+    pub camera_connected: bool,
+    pub position: Option<DeskPosition>,
+    pub position_since: Option<Instant>,
+    pub timer_paused: bool,
+    pub activity: ActivityStatus,
+    pub motion_status: MotionStatus,
+    pub latest_motion: Option<MotionEvidence>,
+    pub capture: CaptureDiagnostics,
+    pub transition_progress: TransitionProgress,
+    pub recent_observations: VecDeque<ObservationSample>,
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CaptureDiagnostics {
+    pub configured_fps: u32,
+    /// Interval between frames received by DeskEye, not sensor exposure times.
+    pub measured_frame_interval: Option<Duration>,
+    pub last_frame_received_at: Option<Instant>,
+    pub frame_dimensions: Option<(i32, i32)>,
+    pub last_read_duration: Option<Duration>,
+    pub last_analysis_duration: Option<Duration>,
+    pub frames_received: u64,
+    pub frames_processed: u64,
+    pub dropped_frame_updates: u64,
+    pub dropped_state_snapshots: u64,
+    pub reconnects: u64,
+    pub tracking_resets: u64,
+}
+
+impl Default for CaptureDiagnostics {
+    fn default() -> Self {
+        Self {
+            configured_fps: 2,
+            measured_frame_interval: None,
+            last_frame_received_at: None,
+            frame_dimensions: None,
+            last_read_duration: None,
+            last_analysis_duration: None,
+            frames_received: 0,
+            frames_processed: 0,
+            dropped_frame_updates: 0,
+            dropped_state_snapshots: 0,
+            reconnects: 0,
+            tracking_resets: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ObservationSample {
+    /// Local frame receipt time, not camera exposure time.
+    pub received_at: Instant,
+    pub frame_interval: Option<Duration>,
+    pub evidence: MotionEvidence,
+    pub status: MotionStatus,
+    pub transition: TransitionProgress,
+}
+
+pub const OBSERVATION_HISTORY_LIMIT: usize = 300;
+pub const OBSERVATION_HISTORY_WINDOW: Duration = Duration::from_secs(30);
+
+pub(crate) fn append_observation(
+    history: &mut VecDeque<ObservationSample>,
+    sample: ObservationSample,
+) {
+    while history.front().is_some_and(|oldest| {
+        sample
+            .received_at
+            .saturating_duration_since(oldest.received_at)
+            > OBSERVATION_HISTORY_WINDOW
+    }) {
+        history.pop_front();
+    }
+    history.push_back(sample);
+    while history.len() > OBSERVATION_HISTORY_LIMIT {
+        history.pop_front();
+    }
+}
+
+impl Default for MonitorState {
+    fn default() -> Self {
+        Self {
+            camera_index: None,
+            camera_connected: false,
+            position: None,
+            position_since: None,
+            timer_paused: false,
+            activity: ActivityStatus::Active,
+            motion_status: MotionStatus::Observing,
+            latest_motion: None,
+            capture: CaptureDiagnostics::default(),
+            transition_progress: TransitionProgress::default(),
+            recent_observations: VecDeque::with_capacity(OBSERVATION_HISTORY_LIMIT),
+            warning: None,
+        }
+    }
+}
+
+impl MonitorState {
+    pub fn position_elapsed(&self, now: Instant) -> Option<Duration> {
+        if self.timer_paused {
+            return Some(Duration::ZERO);
+        }
+        self.position_since
+            .map(|since| now.saturating_duration_since(since))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{MotionObservation, MotionStatus};
+
+    fn sample(index: u64) -> ObservationSample {
+        ObservationSample {
+            received_at: Instant::now(),
+            frame_interval: Some(Duration::from_nanos(index)),
+            evidence: MotionEvidence {
+                observation: MotionObservation::Insufficient,
+                reason: crate::detection::MotionReason::TooFewTracks,
+                raw_moving: None,
+                source: deskeye_engine::MotionSource::Unavailable,
+                sparse_moving: None,
+                phase_moving: None,
+                vertical_shift: None,
+                sparse_vertical_shift: None,
+                phase_vertical_shift: None,
+                phase_response: None,
+                phase_frame_span: 0,
+                phase_regions: 0,
+                phase_consensus_regions: 0,
+                phase_agreement: None,
+                sparse_moving_fraction: None,
+                sparse_stationary_fraction: None,
+                sparse_direction_agreement: None,
+                valid_tracks: 0,
+                supporting_regions: 0,
+                spatial_coverage: 0.0,
+                rejected: deskeye_engine::TrackRejections::default(),
+            },
+            status: MotionStatus::Observing,
+            transition: TransitionProgress::default(),
+        }
+    }
+
+    #[test]
+    fn diagnostic_history_discards_oldest_samples_at_its_limit() {
+        let mut history = VecDeque::with_capacity(OBSERVATION_HISTORY_LIMIT);
+        for index in 0..=OBSERVATION_HISTORY_LIMIT {
+            append_observation(&mut history, sample(index as u64));
+        }
+        assert_eq!(history.len(), OBSERVATION_HISTORY_LIMIT);
+        assert_eq!(
+            history.front().unwrap().frame_interval,
+            Some(Duration::from_nanos(1))
+        );
+        assert_eq!(
+            history.back().unwrap().frame_interval,
+            Some(Duration::from_nanos(300))
+        );
+    }
+
+    #[test]
+    fn diagnostic_history_expires_samples_older_than_thirty_seconds() {
+        let base = Instant::now();
+        let mut history = VecDeque::new();
+        for seconds in [0, 10, 20, 30, 31] {
+            let mut next = sample(seconds);
+            next.received_at = base + Duration::from_secs(seconds);
+            append_observation(&mut history, next);
+        }
+        let ages = history
+            .iter()
+            .map(|sample| sample.received_at.duration_since(base).as_secs())
+            .collect::<Vec<_>>();
+        assert_eq!(ages, [10, 20, 30, 31]);
+    }
+}

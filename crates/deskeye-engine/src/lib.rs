@@ -9,7 +9,7 @@ mod types;
 
 pub mod diagnostics;
 
-pub use motion_tracking::{MotionEstimate, SparseMotionTracker};
+pub use motion_tracking::{MotionEstimate, MotionSource, SparseMotionTracker, TrackRejections};
 pub use translation_detection::analysis::{
     Analysis, AnalysisConfig, Analyzed, ImagesLoaded, TranslationEstimate,
 };
