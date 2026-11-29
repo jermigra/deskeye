@@ -17,20 +17,16 @@ use crate::{
 
 use super::theme;
 
-pub(super) struct RenderOptions {
-    pub(super) display_time: Instant,
-    pub(super) frozen: bool,
-    pub(super) scroll: usize,
-    pub(super) motion_target: Duration,
-    pub(super) stable_target: Duration,
+pub struct RenderOptions<'a> {
+    pub display_time: Instant,
+    pub frozen: bool,
+    pub scroll: usize,
+    pub motion_target: Duration,
+    pub stable_target: Duration,
+    pub footer_hint: Option<&'a str>,
 }
 
-pub(super) fn render(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &MonitorState,
-    options: RenderOptions,
-) {
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, options: RenderOptions<'_>) {
     if area.is_empty() {
         return;
     }
@@ -40,6 +36,7 @@ pub(super) fn render(
         scroll,
         motion_target,
         stable_target,
+        footer_hint,
     } = options;
 
     let chunks = Layout::vertical([
@@ -53,7 +50,17 @@ pub(super) fn render(
     let content = chunks[1];
     let compact = content.width < 96;
     let transition_height = if content.width >= 72 { 4 } else { 5 };
-    let summary_height = if compact { 11 } else { 6 };
+    let summary_height = if compact {
+        if content.height >= 18 {
+            12
+        } else if content.height >= 12 {
+            8
+        } else {
+            5
+        }
+    } else {
+        6
+    };
     let sections = Layout::vertical([
         Constraint::Length(summary_height),
         Constraint::Length(transition_height),
@@ -62,8 +69,13 @@ pub(super) fn render(
     .split(content);
 
     if compact {
-        let summaries =
-            Layout::vertical([Constraint::Length(6), Constraint::Min(5)]).split(sections[0]);
+        let capture_height = summary_height.min(6);
+        let evidence_height = summary_height.saturating_sub(capture_height);
+        let summaries = Layout::vertical([
+            Constraint::Length(capture_height),
+            Constraint::Length(evidence_height),
+        ])
+        .split(sections[0]);
         render_capture(frame, summaries[0], state, display_time);
         render_evidence(frame, summaries[1], state);
     } else {
@@ -76,7 +88,7 @@ pub(super) fn render(
 
     render_transition(frame, sections[1], state, motion_target, stable_target);
     render_history(frame, sections[2], state, display_time, scroll);
-    render_footer(frame, chunks[2]);
+    render_footer(frame, chunks[2], footer_hint);
 }
 
 fn render_header(frame: &mut Frame<'_>, area: Rect, frozen: bool) {
@@ -93,7 +105,7 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, frozen: bool) {
                     .fg(theme::CYAN)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled("  /  DIAGNOSTICS", Style::default().fg(theme::MUTED)),
+            Span::styled("  ·  DIAGNOSTICS", Style::default().fg(theme::MUTED)),
         ])),
         columns[0],
     );
@@ -130,10 +142,10 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, now: 
     theme::heading(frame, rows[0], "CAPTURE HEALTH");
 
     let capture = &state.capture;
-    let connection = if state.camera_connected {
-        ("Connected", theme::GREEN)
-    } else {
-        ("Disconnected", theme::AMBER)
+    let connection = match (state.camera_index, state.camera_connected) {
+        (None, _) => ("Not selected", theme::MUTED),
+        (Some(_), true) => ("Connected", theme::GREEN),
+        (Some(_), false) => ("Disconnected", theme::AMBER),
     };
     let dimensions = capture
         .frame_dimensions
@@ -491,11 +503,16 @@ fn render_history(
     );
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect) {
+fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
     if area.is_empty() {
         return;
     }
     theme::rule(frame, Rect::new(area.x, area.y, area.width, 1));
+    let hint = footer_hint.unwrap_or(if area.width >= 96 {
+        "p freeze (monitor keeps running)  ·  ↑/↓ scroll  ·  PgUp/PgDn page  ·  d/Esc back  ·  q quit"
+    } else {
+        "p freeze · monitoring live · arrows/PgUp/PgDn · d/Esc back · q quit"
+    });
     theme::text(
         frame,
         Rect::new(
@@ -504,7 +521,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect) {
             area.width,
             area.height.saturating_sub(1),
         ),
-        "p freeze  ·  ↑/↓ scroll  ·  PgUp/PgDn page  ·  d/Esc back  ·  q quit  ·  monitoring continues",
+        hint,
         Style::default().fg(theme::MUTED),
     );
 }
@@ -664,4 +681,180 @@ fn duration_ms(duration: Option<Duration>) -> String {
     duration
         .map(|duration| format!("{:.1}ms", duration.as_secs_f64() * 1000.0))
         .unwrap_or_else(|| "—".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        time::{Duration, Instant},
+    };
+
+    use deskeye_engine::{MotionSource, TrackRejections};
+
+    use super::{RenderOptions, render};
+    use crate::{
+        detection::{MotionEvidence, MotionReason},
+        domain::{
+            MotionDirection, MotionObservation, MotionStatus, TransitionProgress, TransitionReason,
+        },
+        runtime::{CaptureDiagnostics, MonitorState, ObservationSample},
+    };
+
+    fn state() -> MonitorState {
+        let now = Instant::now();
+        let evidence = MotionEvidence {
+            observation: MotionObservation::Direction(MotionDirection::Down),
+            reason: MotionReason::SupportedDirectionalShift,
+            raw_moving: Some(true),
+            source: MotionSource::Combined,
+            sparse_moving: Some(true),
+            phase_moving: Some(true),
+            vertical_shift: Some(1.4),
+            sparse_vertical_shift: Some(0.8),
+            phase_vertical_shift: Some(1.2),
+            phase_response: Some(0.76),
+            phase_frame_span: 3,
+            phase_regions: 6,
+            phase_consensus_regions: 5,
+            phase_agreement: Some(0.88),
+            sparse_moving_fraction: Some(0.82),
+            sparse_stationary_fraction: Some(0.08),
+            sparse_direction_agreement: Some(0.84),
+            valid_tracks: 42,
+            supporting_regions: 6,
+            spatial_coverage: 0.72,
+            rejected: TrackRejections {
+                forward_backward: 2,
+                track_error: 1,
+                round_trip: 1,
+                horizontal_displacement: 0,
+                vertical_displacement: 1,
+            },
+        };
+        let sample = ObservationSample {
+            received_at: now - Duration::from_millis(500),
+            frame_interval: Some(Duration::from_millis(500)),
+            evidence,
+            status: MotionStatus::Moving(MotionDirection::Down),
+            transition: TransitionProgress::default(),
+        };
+        MonitorState {
+            camera_index: Some(0),
+            camera_connected: true,
+            latest_motion: Some(evidence),
+            capture: CaptureDiagnostics {
+                configured_fps: 2,
+                measured_frame_interval: Some(Duration::from_millis(500)),
+                last_frame_received_at: Some(now - Duration::from_millis(500)),
+                frame_dimensions: Some((1280, 720)),
+                last_read_duration: Some(Duration::from_millis(4)),
+                last_analysis_duration: Some(Duration::from_millis(12)),
+                frames_received: 9,
+                frames_processed: 8,
+                dropped_frame_updates: 1,
+                reconnects: 2,
+                tracking_resets: 3,
+                dropped_state_snapshots: 4,
+            },
+            transition_progress: TransitionProgress {
+                candidate_direction: Some(MotionDirection::Down),
+                motion_elapsed: Duration::from_secs(2),
+                stability_elapsed: Duration::from_millis(500),
+                uncertain_elapsed: Duration::from_millis(300),
+                last_reason: Some(TransitionReason::DirectionStarted),
+            },
+            recent_observations: VecDeque::from([sample]),
+            ..MonitorState::default()
+        }
+    }
+
+    fn draw(state: &MonitorState, width: u16, height: u16, frozen: bool) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let display_time = Instant::now();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    state,
+                    RenderOptions {
+                        display_time,
+                        frozen,
+                        scroll: 0,
+                        motion_target: Duration::from_secs(4),
+                        stable_target: Duration::from_secs(3),
+                        footer_hint: None,
+                    },
+                );
+            })
+            .unwrap();
+        let area = terminal.backend().buffer().area;
+        (area.top()..area.bottom())
+            .map(|y| {
+                let line = (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>();
+                format!("{line}\n")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn diagnostics_show_capture_motion_transition_and_recent_samples() {
+        let rendered = draw(&state(), 120, 32, false);
+        for expected in [
+            "DIAGNOSTICS",
+            "LIVE",
+            "CAPTURE HEALTH",
+            "Connected",
+            "2.0/2 FPS",
+            "1280×720",
+            "Frames 9 in",
+            "MOTION EVIDENCE",
+            "Downward image motion",
+            "sparse + phase",
+            "Phase 6 regions / 5 consensus",
+            "Rejected FB 2",
+            "TRANSITION",
+            "Rising candidate",
+            "RECENT CAPTURES",
+            "Downward motion",
+            "monitor keeps running",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn frozen_disconnect_and_warning_are_visible_on_compact_layout() {
+        let mut state = state();
+        state.camera_connected = false;
+        state.warning = Some("Reconnecting to desk camera".into());
+        let rendered = draw(&state, 80, 24, true);
+        for expected in [
+            "FROZEN",
+            "Disconnected",
+            "Reconnecting to desk camera",
+            "monitoring live",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_render_without_panicking_at_small_terminal_sizes() {
+        let state = MonitorState::default();
+        assert!(draw(&state, 100, 30, false).contains("Not selected"));
+        for (width, height) in [(100, 30), (80, 24), (60, 18), (40, 12), (1, 1)] {
+            let _ = draw(&state, width, height, false);
+        }
+    }
 }

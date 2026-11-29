@@ -898,6 +898,7 @@ impl App {
                 scroll: self.diagnostic_scroll,
                 motion_target: Duration::from_secs(self.config.detection.minimum_motion_duration),
                 stable_target: Duration::from_secs(self.config.detection.stability_duration),
+                footer_hint: None,
             },
         );
     }
