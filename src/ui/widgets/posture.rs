@@ -1,79 +1,117 @@
 use ratatui::{
     Frame,
-    layout::Rect,
-    style::Color,
-    symbols::Marker,
-    widgets::canvas::{Canvas, Circle, Context, Line as CanvasLine},
+    layout::{Alignment, Rect},
+    style::{Color, Style},
+    text::{Line, Span},
+    widgets::Paragraph,
 };
 
 use crate::domain::DeskPosition;
 
-const FLOOR_Y: f64 = 8.0;
-const CENTER_X: f64 = 58.0;
-const WORLD_WIDTH: f64 = 120.0;
-const WORLD_HEIGHT: f64 = 100.0;
-const COLOR_METAL: Color = Color::Rgb(101, 120, 128);
-const COLOR_EDGE: Color = Color::Rgb(137, 157, 163);
-const COLOR_DETAIL: Color = Color::Rgb(74, 94, 102);
-const COLOR_WARM: Color = Color::Rgb(255, 105, 47);
-const COLOR_EYE: Color = Color::Rgb(255, 192, 71);
-const COLOR_PUPIL: Color = Color::Rgb(46, 33, 31);
+const ART_WIDTH: usize = 57;
+const FULL_HEIGHT: usize = 18;
+const COMPACT_HEIGHT: usize = 9;
 
-const FLAME: [(f64, f64); 15] = [
-    (0.0, 9.0),
-    (-2.0, 5.0),
-    (-8.0, 8.0),
-    (-7.0, 3.0),
-    (-12.0, 0.0),
-    (-7.0, -4.0),
-    (-5.0, -8.0),
-    (0.0, -5.0),
-    (4.0, -9.0),
-    (6.0, -4.0),
-    (12.0, 0.0),
-    (7.0, 3.0),
-    (9.0, 7.0),
-    (2.0, 5.0),
-    (0.0, 9.0),
-];
+const DESK: Color = Color::Rgb(122, 142, 149);
+const DESK_LIGHT: Color = Color::Rgb(158, 176, 182);
+const PERSON_SITTING: Color = Color::Rgb(95, 194, 210);
+const PERSON_STANDING: Color = Color::Rgb(106, 201, 145);
+const EYE_FLAME: Color = Color::Rgb(255, 105, 47);
+const EYE_GOLD: Color = Color::Rgb(255, 192, 71);
+const MUTED: Color = Color::Rgb(74, 94, 102);
 
-struct SceneGeometry {
-    desk_y: f64,
-    head_y: f64,
-    shoulder_y: f64,
-    hip_y: f64,
-    knee_y: f64,
+#[derive(Clone, Copy)]
+struct Cell {
+    symbol: char,
+    color: Option<Color>,
 }
 
-impl SceneGeometry {
-    fn for_position(position: Option<DeskPosition>) -> Self {
-        match position {
-            Some(DeskPosition::Sitting) => Self {
-                desk_y: 47.0,
-                head_y: 71.0,
-                shoulder_y: 59.0,
-                hip_y: 43.0,
-                knee_y: 27.0,
-            },
-            Some(DeskPosition::Standing) => Self {
-                desk_y: 59.0,
-                head_y: 83.0,
-                shoulder_y: 71.0,
-                hip_y: 46.0,
-                knee_y: 28.0,
-            },
-            None => Self {
-                desk_y: 53.0,
-                head_y: 0.0,
-                shoulder_y: 0.0,
-                hip_y: 0.0,
-                knee_y: 0.0,
-            },
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            symbol: ' ',
+            color: None,
+        }
+    }
+}
+
+struct Sprite {
+    cells: Vec<Vec<Cell>>,
+    center: usize,
+}
+
+impl Sprite {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            cells: vec![vec![Cell::default(); width]; height],
+            center: width / 2,
         }
     }
 
-    fn eye_center(&self) -> (f64, f64) {
-        (88.0, self.desk_y + 21.0)
+    fn height(&self) -> usize {
+        self.cells.len()
+    }
+
+    fn width(&self) -> usize {
+        self.cells.first().map_or(0, Vec::len)
+    }
+
+    fn put(&mut self, row: usize, column: usize, symbol: char, color: Color) {
+        if let Some(cell) = self
+            .cells
+            .get_mut(row)
+            .and_then(|line| line.get_mut(column))
+        {
+            *cell = Cell {
+                symbol,
+                color: Some(color),
+            };
+        }
+    }
+
+    fn text(&mut self, row: usize, column: usize, text: &str, color: Color) {
+        for (offset, symbol) in text.chars().enumerate() {
+            self.put(row, column + offset, symbol, color);
+        }
+    }
+
+    fn horizontal(&mut self, row: usize, left: usize, right: usize, symbol: char, color: Color) {
+        for column in left..=right {
+            self.put(row, column, symbol, color);
+        }
+    }
+
+    fn vertical(&mut self, column: usize, top: usize, bottom: usize, symbol: char, color: Color) {
+        for row in top..=bottom {
+            self.put(row, column, symbol, color);
+        }
+    }
+
+    fn lines(&self) -> Vec<Line<'static>> {
+        self.cells
+            .iter()
+            .map(|row| {
+                let mut spans = Vec::new();
+                let mut text = String::new();
+                let mut active_color = row.first().and_then(|cell| cell.color);
+                for cell in row {
+                    if cell.color != active_color {
+                        spans.push(span(std::mem::take(&mut text), active_color));
+                        active_color = cell.color;
+                    }
+                    text.push(cell.symbol);
+                }
+                spans.push(span(text, active_color));
+                Line::from(spans)
+            })
+            .collect()
+    }
+}
+
+fn span(text: String, color: Option<Color>) -> Span<'static> {
+    match color {
+        Some(color) => Span::styled(text, Style::default().fg(color)),
+        None => Span::raw(text),
     }
 }
 
@@ -83,495 +121,219 @@ pub fn render_posture(
     position: Option<DeskPosition>,
     activity_active: bool,
 ) {
-    if area.is_empty() {
+    if area.is_empty() || area.width < 34 || area.height < COMPACT_HEIGHT as u16 {
         return;
     }
-    let (x_bounds, y_bounds) = posture_bounds(area);
-    let canvas = Canvas::default()
-        .marker(Marker::Braille)
-        .x_bounds(x_bounds)
-        .y_bounds(y_bounds)
-        .paint(|ctx| paint_workstation(ctx, position, activity_active));
-    frame.render_widget(canvas, area);
+
+    let compact = area.height < FULL_HEIGHT as u16;
+    let height = if compact { COMPACT_HEIGHT } else { FULL_HEIGHT };
+    let mut sprite = Sprite::new(ART_WIDTH.min(usize::from(area.width)), height);
+    paint_workstation(&mut sprite, position, activity_active, compact);
+    frame.render_widget(
+        Paragraph::new(sprite.lines()).alignment(Alignment::Center),
+        area,
+    );
 }
 
-fn posture_bounds(area: Rect) -> ([f64; 2], [f64; 2]) {
-    let dot_width = (f64::from(area.width) * 2.0 - 1.0).max(1.0);
-    let dot_height = (f64::from(area.height) * 4.0 - 1.0).max(1.0);
-    let aspect = dot_width / dot_height;
-    let world_aspect = WORLD_WIDTH / WORLD_HEIGHT;
-    let (width, height) = if aspect >= world_aspect {
-        (WORLD_HEIGHT * aspect, WORLD_HEIGHT)
-    } else {
-        (WORLD_WIDTH, WORLD_WIDTH / aspect)
+fn paint_workstation(
+    sprite: &mut Sprite,
+    position: Option<DeskPosition>,
+    activity_active: bool,
+    compact: bool,
+) {
+    let desk_row = match (position, compact) {
+        (Some(DeskPosition::Standing), false) => 7,
+        (Some(DeskPosition::Standing), true) => 3,
+        (Some(DeskPosition::Sitting) | None, false) => 9,
+        (Some(DeskPosition::Sitting) | None, true) => 4,
     };
-    (
-        [CENTER_X - width / 2.0, CENTER_X + width / 2.0],
-        [
-            WORLD_HEIGHT / 2.0 - height / 2.0,
-            WORLD_HEIGHT / 2.0 + height / 2.0,
-        ],
-    )
-}
+    draw_desk(sprite, desk_row);
 
-fn paint_workstation(ctx: &mut Context<'_>, position: Option<DeskPosition>, activity_active: bool) {
-    let pose = SceneGeometry::for_position(position);
-    let person_color = match position {
-        Some(DeskPosition::Sitting) => Color::Rgb(93, 192, 207),
-        Some(DeskPosition::Standing) => Color::Rgb(106, 201, 145),
-        None => COLOR_EYE,
-    };
-
-    draw_path(ctx, &[(5.0, FLOOR_Y), (115.0, FLOOR_Y)], COLOR_DETAIL);
-    draw_desk_supports(ctx, &pose);
     if position == Some(DeskPosition::Sitting) {
-        draw_chair(ctx);
+        draw_chair(sprite, desk_row, compact);
     }
-    if activity_active && position.is_some() {
-        draw_person(
-            ctx,
-            &pose,
-            person_color,
-            position == Some(DeskPosition::Sitting),
-        );
-    }
-    draw_desktop(ctx, &pose);
-    draw_eye_fixture(ctx, &pose);
 
-    if activity_active && position.is_some() {
-        draw_arms_and_desk_items(ctx, &pose, person_color);
+    if activity_active {
+        match position {
+            Some(DeskPosition::Sitting) => draw_person(sprite, desk_row, false, compact),
+            Some(DeskPosition::Standing) => draw_person(sprite, desk_row, true, compact),
+            None => draw_question(sprite, desk_row, compact),
+        }
+    } else if position.is_none() {
+        draw_question(sprite, desk_row, compact);
     }
-    if position.is_none() {
-        draw_position_question(ctx, &pose);
-    }
+
+    draw_eye(sprite, desk_row, compact);
 }
 
-fn draw_desk_supports(ctx: &mut Context<'_>, pose: &SceneGeometry) {
-    for x in [29.0, 91.0] {
-        draw_path(
-            ctx,
-            &[(x - 4.0, pose.desk_y - 2.0), (x + 4.0, FLOOR_Y)],
-            COLOR_METAL,
-        );
-        draw_path(
-            ctx,
-            &[(x + 4.0, pose.desk_y - 2.0), (x - 4.0, FLOOR_Y)],
-            COLOR_METAL,
-        );
-        draw_path(
-            ctx,
-            &[(x - 2.0, pose.desk_y - 3.0), (x - 2.0, FLOOR_Y + 1.0)],
-            COLOR_EDGE,
-        );
-        draw_path(
-            ctx,
-            &[(x + 2.0, pose.desk_y - 3.0), (x + 2.0, FLOOR_Y + 1.0)],
-            COLOR_EDGE,
-        );
-        draw_path(ctx, &[(x - 7.0, FLOOR_Y), (x + 7.0, FLOOR_Y)], COLOR_EDGE);
+fn draw_desk(sprite: &mut Sprite, top: usize) {
+    let left = 3;
+    let right = sprite.width().saturating_sub(4);
+    let floor = sprite.height().saturating_sub(1);
+    let left_leg = 8;
+    let right_leg = sprite.width().saturating_sub(9);
 
-        let halfway = FLOOR_Y + (pose.desk_y - FLOOR_Y) * 0.48;
-        draw_path(ctx, &[(x - 2.0, halfway), (x + 2.0, halfway)], COLOR_DETAIL);
+    sprite.horizontal(top, left, right, '━', DESK_LIGHT);
+    sprite.horizontal(top + 1, left + 1, right - 1, '─', DESK);
+    sprite.put(top, left, '┏', DESK_LIGHT);
+    sprite.put(top, right, '┓', DESK_LIGHT);
+    sprite.put(top, left_leg, '┳', DESK_LIGHT);
+    sprite.put(top, right_leg, '┳', DESK_LIGHT);
+
+    for leg in [left_leg, right_leg] {
+        sprite.vertical(leg, top + 1, floor.saturating_sub(1), '┃', DESK);
+        sprite.put(floor, leg.saturating_sub(2), '┗', DESK_LIGHT);
+        sprite.horizontal(floor, leg.saturating_sub(1), leg + 1, '━', DESK_LIGHT);
+        sprite.put(floor, leg + 2, '┛', DESK_LIGHT);
     }
+    sprite.horizontal(floor, left + 2, right - 2, '─', MUTED);
 }
 
-fn draw_desktop(ctx: &mut Context<'_>, pose: &SceneGeometry) {
-    let y = pose.desk_y;
-    draw_path(
-        ctx,
-        &[
-            (13.0, y + 2.0),
-            (96.0, y + 2.0),
-            (107.0, y),
-            (23.0, y),
-            (13.0, y + 2.0),
-        ],
-        COLOR_EDGE,
-    );
-    draw_path(
-        ctx,
-        &[
-            (13.0, y + 2.0),
-            (96.0, y + 2.0),
-            (96.0, y - 1.0),
-            (13.0, y - 1.0),
-            (13.0, y + 2.0),
-        ],
-        COLOR_METAL,
-    );
-    draw_path(ctx, &[(18.0, y + 1.0), (94.0, y + 1.0)], COLOR_EDGE);
-    draw_path(
-        ctx,
-        &[
-            (96.0, y + 2.0),
-            (107.0, y),
-            (107.0, y - 3.0),
-            (96.0, y - 1.0),
-        ],
-        COLOR_METAL,
-    );
+fn draw_chair(sprite: &mut Sprite, desk_row: usize, compact: bool) {
+    let center = sprite.center;
+    let left = center.saturating_sub(if compact { 5 } else { 8 });
+    let right = (center + if compact { 5 } else { 8 }).min(sprite.width() - 1);
+    let top = desk_row + 1;
+    let color = DESK;
 
-    // A small height-control pad makes the adjustable frame legible at a glance.
-    draw_path(
-        ctx,
-        &[
-            (99.0, y - 2.0),
-            (105.0, y - 2.0),
-            (105.0, y - 6.0),
-            (99.0, y - 6.0),
-            (99.0, y - 2.0),
-        ],
-        COLOR_DETAIL,
-    );
-    draw_path(
-        ctx,
-        &[(100.5, y - 3.0), (102.0, y - 4.0), (103.5, y - 3.0)],
-        COLOR_EDGE,
-    );
-    draw_path(
-        ctx,
-        &[(100.5, y - 5.0), (102.0, y - 4.0), (103.5, y - 5.0)],
-        COLOR_EDGE,
-    );
-}
-
-fn draw_chair(ctx: &mut Context<'_>) {
-    draw_path(
-        ctx,
-        &[
-            (44.0, 31.0),
-            (43.0, 42.0),
-            (46.0, 48.0),
-            (70.0, 48.0),
-            (73.0, 42.0),
-            (72.0, 31.0),
-            (69.0, 29.0),
-            (47.0, 29.0),
-            (44.0, 31.0),
-        ],
-        COLOR_METAL,
-    );
-    draw_path(ctx, &[(46.0, 39.0), (70.0, 39.0)], COLOR_DETAIL);
-    draw_path(ctx, &[(46.0, 35.0), (70.0, 35.0)], COLOR_DETAIL);
-
-    draw_path(
-        ctx,
-        &[
-            (42.0, 28.0),
-            (47.0, 32.0),
-            (69.0, 32.0),
-            (74.0, 28.0),
-            (71.0, 26.0),
-            (45.0, 26.0),
-            (42.0, 28.0),
-        ],
-        COLOR_EDGE,
-    );
-    draw_path(ctx, &[(58.0, 26.0), (58.0, 15.0)], COLOR_METAL);
-    draw_path(ctx, &[(58.0, 15.0), (44.0, 10.0)], COLOR_METAL);
-    draw_path(ctx, &[(58.0, 15.0), (72.0, 10.0)], COLOR_METAL);
-    draw_path(ctx, &[(58.0, 15.0), (58.0, FLOOR_Y + 0.5)], COLOR_METAL);
-    for x in [42.0, 74.0] {
-        draw_path(ctx, &[(x - 3.0, 9.0), (x + 3.0, 9.0)], COLOR_EDGE);
+    sprite.put(top, left, '╭', color);
+    sprite.put(top, right, '╮', color);
+    sprite.horizontal(top, left + 1, right - 1, '─', color);
+    if compact {
+        sprite.vertical(left, top + 1, top + 1, '│', color);
+        sprite.vertical(right, top + 1, top + 1, '│', color);
+        sprite.put(top + 2, left, '╰', color);
+        sprite.put(top + 2, center, '┬', color);
+        sprite.put(top + 2, right, '╯', color);
+        sprite.horizontal(top + 2, left + 1, center - 1, '─', color);
+        sprite.horizontal(top + 2, center + 1, right - 1, '─', color);
+        sprite.put(top + 3, center, '│', color);
+        sprite.horizontal(top + 3, center - 4, center + 4, '─', color);
+        return;
     }
-    draw_path(ctx, &[(55.0, 9.0), (61.0, 9.0)], COLOR_EDGE);
+
+    sprite.vertical(left, top + 1, top + 2, '│', color);
+    sprite.vertical(right, top + 1, top + 2, '│', color);
+    sprite.horizontal(top + 1, left + 1, right - 1, ' ', color);
+    sprite.horizontal(top + 2, left + 1, right - 1, ' ', color);
+    sprite.put(top + 3, left, '╰', color);
+    sprite.put(top + 3, center, '┬', color);
+    sprite.put(top + 3, right, '╯', color);
+    sprite.horizontal(top + 3, left + 1, center - 1, '─', color);
+    sprite.horizontal(top + 3, center + 1, right - 1, '─', color);
+    sprite.put(top + 4, center, '│', color);
+    sprite.put(top + 5, center, '│', color);
+    sprite.put(top + 6, center - 4, '╱', color);
+    sprite.horizontal(top + 6, center - 3, center + 3, '─', color);
+    sprite.put(top + 6, center + 4, '╲', color);
 }
 
-fn draw_person(ctx: &mut Context<'_>, pose: &SceneGeometry, color: Color, sitting: bool) {
-    let center = CENTER_X;
-    ctx.draw(&Circle {
-        x: center,
-        y: pose.head_y,
-        radius: 5.8,
-        color,
-    });
-
-    // Hairline and neck give the rear-facing head a clear silhouette.
-    draw_path(
-        ctx,
-        &[
-            (center - 5.1, pose.head_y + 1.2),
-            (center - 4.2, pose.head_y + 4.2),
-            (center - 1.0, pose.head_y + 5.6),
-            (center + 2.4, pose.head_y + 5.1),
-            (center + 5.0, pose.head_y + 2.3),
-        ],
-        COLOR_DETAIL,
-    );
-    draw_path(
-        ctx,
-        &[
-            (center - 2.5, pose.head_y - 5.2),
-            (center - 2.5, pose.head_y - 9.2),
-            (center + 2.5, pose.head_y - 9.2),
-            (center + 2.5, pose.head_y - 5.2),
-        ],
-        color,
-    );
-
-    let shoulder = pose.shoulder_y;
-    let hip = pose.hip_y;
-    draw_path(
-        ctx,
-        &[
-            (center - 3.0, shoulder + 1.0),
-            (center - 8.0, shoulder),
-            (center - 14.0, shoulder - 3.0),
-            (center - 17.0, shoulder - 7.0),
-            (center - 13.0, hip + 4.0),
-            (center - 9.0, hip),
-            (center + 9.0, hip),
-            (center + 13.0, hip + 4.0),
-            (center + 17.0, shoulder - 7.0),
-            (center + 14.0, shoulder - 3.0),
-            (center + 8.0, shoulder),
-            (center + 3.0, shoulder + 1.0),
-        ],
-        color,
-    );
-
-    // A subtle center seam suggests a shaped jacket rather than a stick figure.
-    draw_path(
-        ctx,
-        &[
-            (center, shoulder - 2.0),
-            (center - 1.5, shoulder - 8.0),
-            (center, hip + 2.0),
-        ],
-        COLOR_DETAIL,
-    );
-    draw_legs(ctx, pose, color, sitting);
-}
-
-fn draw_legs(ctx: &mut Context<'_>, pose: &SceneGeometry, color: Color, sitting: bool) {
-    let center = CENTER_X;
-    if sitting {
-        draw_path(
-            ctx,
-            &[
-                (center - 8.0, pose.hip_y),
-                (center - 12.0, pose.knee_y + 4.0),
-                (center - 9.0, pose.knee_y),
-                (center - 7.0, FLOOR_Y + 2.0),
-                (center - 13.0, FLOOR_Y + 1.0),
-            ],
-            color,
-        );
-        draw_path(
-            ctx,
-            &[
-                (center + 8.0, pose.hip_y),
-                (center + 12.0, pose.knee_y + 4.0),
-                (center + 9.0, pose.knee_y),
-                (center + 7.0, FLOOR_Y + 2.0),
-                (center + 13.0, FLOOR_Y + 1.0),
-            ],
-            color,
-        );
-        draw_path(
-            ctx,
-            &[(center - 14.0, FLOOR_Y), (center - 5.0, FLOOR_Y)],
-            COLOR_EDGE,
-        );
-        draw_path(
-            ctx,
-            &[(center + 5.0, FLOOR_Y), (center + 14.0, FLOOR_Y)],
-            COLOR_EDGE,
-        );
+fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bool) {
+    let color = if standing {
+        PERSON_STANDING
     } else {
-        for side in [-1.0, 1.0] {
-            let hip_x = center + side * 6.0;
-            let knee_x = center + side * 8.0;
-            let ankle_x = center + side * 9.0;
-            draw_path(
-                ctx,
-                &[
-                    (hip_x, pose.hip_y),
-                    (knee_x - side * 2.0, pose.knee_y + 3.0),
-                    (knee_x, pose.knee_y),
-                    (ankle_x, FLOOR_Y + 2.0),
-                ],
-                color,
-            );
-            draw_path(
-                ctx,
-                &[
-                    (knee_x, pose.knee_y),
-                    (ankle_x + side, FLOOR_Y + 2.0),
-                    (ankle_x + side * 6.0, FLOOR_Y),
-                ],
-                color,
-            );
-            draw_path(
-                ctx,
-                &[(ankle_x + side, FLOOR_Y), (ankle_x + side * 7.0, FLOOR_Y)],
-                COLOR_EDGE,
-            );
+        PERSON_SITTING
+    };
+    let center = sprite.center;
+    if compact {
+        sprite.put(0, center, '◯', color);
+        let shoulder_row = 1;
+        sprite.put(shoulder_row, center - 5, '╭', color);
+        sprite.horizontal(shoulder_row, center - 4, center + 4, '─', color);
+        sprite.put(shoulder_row, center + 5, '╮', color);
+        sprite.vertical(center - 3, shoulder_row + 1, desk_row - 1, '│', color);
+        sprite.vertical(center + 3, shoulder_row + 1, desk_row - 1, '│', color);
+
+        let arm_row = desk_row - 1;
+        sprite.put(arm_row.saturating_sub(1), center - 6, '╲', color);
+        sprite.put(arm_row.saturating_sub(1), center + 6, '╱', color);
+        sprite.horizontal(arm_row, center - 12, center - 6, '─', color);
+        sprite.horizontal(arm_row, center + 6, center + 12, '─', color);
+
+        if standing {
+            let floor = sprite.height() - 1;
+            let foot_row = floor - 1;
+            let knee_row = desk_row + 2;
+            for leg in [center - 3, center + 3] {
+                sprite.vertical(leg, desk_row + 1, knee_row, '│', color);
+                sprite.vertical(leg, knee_row + 1, foot_row, '│', color);
+            }
+            sprite.horizontal(foot_row, center - 6, center - 2, '━', color);
+            sprite.horizontal(foot_row, center + 2, center + 6, '━', color);
+        }
+    } else {
+        let head_top = if standing { 0 } else { 1 };
+        draw_head(sprite, center, head_top, color);
+        let neck_row = head_top + 3;
+        sprite.put(neck_row, center - 1, '│', color);
+        sprite.put(neck_row, center + 1, '│', color);
+
+        let shoulder_row = head_top + 4;
+        let shoulder_left = center - 7;
+        let shoulder_right = center + 7;
+        sprite.put(shoulder_row, shoulder_left, '╭', color);
+        sprite.horizontal(
+            shoulder_row,
+            shoulder_left + 1,
+            shoulder_right - 1,
+            '─',
+            color,
+        );
+        sprite.put(shoulder_row, shoulder_right, '╮', color);
+        sprite.vertical(shoulder_left, shoulder_row + 1, desk_row - 1, '│', color);
+        sprite.vertical(shoulder_right, shoulder_row + 1, desk_row - 1, '│', color);
+
+        let arm_row = desk_row - 1;
+        for offset in 8..=15 {
+            let row = (shoulder_row + offset - 7).min(arm_row);
+            sprite.put(row, center - offset, '╲', color);
+            sprite.put(row, center + offset, '╱', color);
+        }
+        sprite.horizontal(arm_row, center - 14, center - 8, '─', color);
+        sprite.horizontal(arm_row, center + 8, center + 14, '─', color);
+
+        if standing {
+            let knee_row = sprite.height() - 4;
+            let foot_row = sprite.height() - 2;
+            for leg in [center - 4, center + 4] {
+                sprite.vertical(leg, desk_row + 1, knee_row, '│', color);
+                sprite.vertical(leg, knee_row + 1, foot_row, '│', color);
+            }
+            sprite.horizontal(foot_row + 1, center - 7, center - 2, '━', color);
+            sprite.horizontal(foot_row + 1, center + 2, center + 7, '━', color);
         }
     }
 }
 
-fn draw_arms_and_desk_items(ctx: &mut Context<'_>, pose: &SceneGeometry, color: Color) {
-    let shoulder = pose.shoulder_y;
-    let desk = pose.desk_y;
-    for side in [-1.0, 1.0] {
-        let shoulder_x = CENTER_X + side * 15.0;
-        let elbow_x = CENTER_X + side * 21.0;
-        let wrist_x = CENTER_X + side * 12.0;
-        draw_path(
-            ctx,
-            &[
-                (shoulder_x, shoulder - 3.0),
-                (elbow_x, desk + 7.0),
-                (wrist_x, desk + 2.0),
-            ],
-            color,
-        );
-        draw_path(
-            ctx,
-            &[
-                (elbow_x, desk + 7.0),
-                (wrist_x, desk + 2.0),
-                (CENTER_X + side * 8.0, desk + 1.0),
-            ],
-            color,
-        );
-        ctx.draw(&Circle {
-            x: CENTER_X + side * 8.0,
-            y: desk + 1.0,
-            radius: 1.2,
-            color,
-        });
-    }
-
-    draw_path(
-        ctx,
-        &[
-            (CENTER_X - 9.0, desk + 2.2),
-            (CENTER_X + 8.0, desk + 2.2),
-            (CENTER_X + 10.0, desk + 1.0),
-            (CENTER_X - 7.0, desk + 1.0),
-            (CENTER_X - 9.0, desk + 2.2),
-        ],
-        COLOR_EDGE,
-    );
-    for y_offset in [1.5, 1.9] {
-        draw_path(
-            ctx,
-            &[
-                (CENTER_X - 7.0, desk + y_offset),
-                (CENTER_X + 7.0, desk + y_offset),
-            ],
-            COLOR_DETAIL,
-        );
-    }
-    ctx.draw(&Circle {
-        x: CENTER_X + 17.0,
-        y: desk + 1.5,
-        radius: 1.5,
-        color: COLOR_EDGE,
-    });
+fn draw_head(sprite: &mut Sprite, center: usize, top: usize, color: Color) {
+    let left = center - 3;
+    let right = center + 3;
+    sprite.put(top, left, '╭', color);
+    sprite.horizontal(top, left + 1, right - 1, '─', color);
+    sprite.put(top, right, '╮', color);
+    sprite.put(top + 1, left, '│', color);
+    sprite.put(top + 1, right, '│', color);
+    sprite.put(top + 2, left, '╰', color);
+    sprite.horizontal(top + 2, left + 1, right - 1, '─', color);
+    sprite.put(top + 2, right, '╯', color);
 }
 
-fn draw_eye_fixture(ctx: &mut Context<'_>, pose: &SceneGeometry) {
-    let (center_x, center_y) = pose.eye_center();
-    draw_path(
-        ctx,
-        &[
-            (92.0, pose.desk_y),
-            (92.0, center_y - 11.0),
-            (center_x, center_y - 6.0),
-        ],
-        COLOR_METAL,
-    );
-    draw_path(
-        ctx,
-        &[
-            (92.0, pose.desk_y),
-            (84.0, center_y - 10.0),
-            (center_x, center_y - 6.0),
-        ],
-        COLOR_METAL,
-    );
-    draw_path(
-        ctx,
-        &[(89.0, center_y - 6.0), (95.0, center_y - 6.0)],
-        COLOR_EDGE,
-    );
-
-    draw_path(
-        ctx,
-        &FLAME.map(|(x, y)| (center_x + x, center_y + y)),
-        COLOR_WARM,
-    );
-    draw_path(
-        ctx,
-        &[
-            (center_x - 8.0, center_y),
-            (center_x - 4.0, center_y + 3.0),
-            (center_x, center_y + 4.0),
-            (center_x + 4.0, center_y + 3.0),
-            (center_x + 8.0, center_y),
-            (center_x + 4.0, center_y - 3.0),
-            (center_x, center_y - 4.0),
-            (center_x - 4.0, center_y - 3.0),
-            (center_x - 8.0, center_y),
-        ],
-        COLOR_EYE,
-    );
-    ctx.layer();
-    ctx.draw(&Circle {
-        x: center_x,
-        y: center_y,
-        radius: 2.0,
-        color: COLOR_PUPIL,
-    });
-    draw_path(
-        ctx,
-        &[
-            (center_x - 0.7, center_y - 2.0),
-            (center_x - 0.9, center_y),
-            (center_x, center_y + 2.0),
-            (center_x + 0.9, center_y),
-            (center_x + 0.7, center_y - 2.0),
-        ],
-        COLOR_EYE,
-    );
-}
-
-fn draw_position_question(ctx: &mut Context<'_>, pose: &SceneGeometry) {
-    let y = pose.desk_y + 13.0;
-    draw_path(
-        ctx,
-        &[
-            (CENTER_X - 2.5, y + 2.0),
-            (CENTER_X - 1.5, y + 4.0),
-            (CENTER_X + 1.5, y + 4.0),
-            (CENTER_X + 2.5, y + 2.0),
-            (CENTER_X + 2.5, y),
-            (CENTER_X, y - 2.0),
-            (CENTER_X, y - 4.0),
-        ],
-        COLOR_EYE,
-    );
-    ctx.draw(&Circle {
-        x: CENTER_X,
-        y: y - 7.0,
-        radius: 0.8,
-        color: COLOR_EYE,
-    });
-}
-
-fn draw_path(ctx: &mut Context<'_>, points: &[(f64, f64)], color: Color) {
-    for segment in points.windows(2) {
-        ctx.draw(&CanvasLine {
-            x1: segment[0].0,
-            y1: segment[0].1,
-            x2: segment[1].0,
-            y2: segment[1].1,
-            color,
-        });
+fn draw_eye(sprite: &mut Sprite, desk_row: usize, compact: bool) {
+    let center = sprite.width().saturating_sub(14);
+    let top = desk_row.saturating_sub(if compact { 3 } else { 5 });
+    sprite.text(top, center - 1, "╱╲", EYE_FLAME);
+    sprite.text(top + 1, center - 2, "‹◉›", EYE_GOLD);
+    sprite.text(top + 2, center - 1, "╲╱", EYE_FLAME);
+    if top + 3 < desk_row {
+        sprite.vertical(center, top + 3, desk_row - 1, '│', DESK_LIGHT);
     }
+    sprite.put(desk_row, center, '┻', DESK_LIGHT);
+}
+
+fn draw_question(sprite: &mut Sprite, desk_row: usize, compact: bool) {
+    let row = desk_row.saturating_sub(if compact { 2 } else { 3 });
+    let center = sprite.center;
+    sprite.text(row, center - 1, "?", EYE_GOLD);
 }
 
 #[cfg(test)]
@@ -582,10 +344,9 @@ mod tests {
     use crate::domain::DeskPosition;
 
     #[test]
-    fn workstation_scene_renders_at_wide_compact_and_tiny_sizes() {
+    fn clean_workstation_art_renders_at_full_compact_and_tiny_sizes() {
         for (width, height) in [(72, 20), (54, 10), (1, 1)] {
-            let backend = TestBackend::new(width, height);
-            let mut terminal = Terminal::new(backend).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| {
                     render_posture(frame, frame.area(), Some(DeskPosition::Sitting), true);
@@ -596,7 +357,26 @@ mod tests {
     }
 
     #[test]
-    fn sitting_standing_away_and_unknown_scenes_are_distinct() {
+    fn workstation_art_is_omitted_when_compact_sprite_cannot_fit() {
+        let mut terminal = Terminal::new(TestBackend::new(40, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_posture(frame, frame.area(), Some(DeskPosition::Sitting), true);
+            })
+            .unwrap();
+
+        let area = terminal.backend().buffer().area;
+        let mut rendered = String::new();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                rendered.push_str(terminal.backend().buffer()[(x, y)].symbol());
+            }
+        }
+        assert!(rendered.chars().all(|symbol| symbol == ' '));
+    }
+
+    #[test]
+    fn sitting_standing_away_and_unknown_art_are_distinct_and_clean() {
         let sitting = render_scene(Some(DeskPosition::Sitting), true);
         let standing = render_scene(Some(DeskPosition::Standing), true);
         let away = render_scene(Some(DeskPosition::Sitting), false);
@@ -605,10 +385,36 @@ mod tests {
         assert_ne!(sitting, standing);
         assert_ne!(sitting, away);
         assert_ne!(away, unknown);
+        assert!(sitting.contains("╭─────╮"));
+        assert!(sitting.contains("╭───────────────╮"));
+        assert!(sitting.contains("‹◉›"));
+        assert!(!sitting.contains("⣰"));
+    }
+
+    #[test]
+    fn compact_scenes_keep_the_person_chair_and_eye_legible() {
+        let sitting = render_scene_at(54, 9, Some(DeskPosition::Sitting), true);
+        let standing = render_scene_at(54, 9, Some(DeskPosition::Standing), true);
+        let threshold = render_scene_at(72, 17, Some(DeskPosition::Sitting), true);
+
+        assert!(sitting.contains("◯"));
+        assert!(sitting.contains("╭─────────╮"));
+        assert!(sitting.contains("‹◉›"));
+        assert_ne!(sitting, standing);
+        assert!(threshold.contains("◯"));
     }
 
     fn render_scene(position: Option<DeskPosition>, activity_active: bool) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(72, 20)).unwrap();
+        render_scene_at(72, 20, position, activity_active)
+    }
+
+    fn render_scene_at(
+        width: u16,
+        height: u16,
+        position: Option<DeskPosition>,
+        activity_active: bool,
+    ) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
                 render_posture(frame, frame.area(), position, activity_active);
@@ -617,9 +423,10 @@ mod tests {
         let area = terminal.backend().buffer().area;
         (area.top()..area.bottom())
             .map(|y| {
-                (area.left()..area.right())
+                let line = (area.left()..area.right())
                     .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                    .collect::<String>()
+                    .collect::<String>();
+                format!("{line}\n")
             })
             .collect()
     }
