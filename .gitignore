@@ -1,4 +1,5 @@
 target/
 .direnv/
+/.pre-commit-config.yaml
 tests/fixtures/local/
 /deskeye-replay-report/
