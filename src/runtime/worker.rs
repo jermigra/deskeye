@@ -1,5 +1,6 @@
 use std::{
     io,
+    sync::Arc,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -7,7 +8,7 @@ use std::{
 
 use crate::{
     activity::{self, ActivitySource},
-    camera::{self, CameraCaptureWorker},
+    camera::{self, CameraBackend, CameraCaptureWorker},
     config::{AppConfig, ConfigStore},
     detection::DetectionSession,
     domain::MotionStatus,
@@ -80,6 +81,7 @@ struct Worker {
     events: SyncSender<RuntimeEvent>,
     state: MonitorState,
     camera: Option<CameraCaptureWorker>,
+    camera_backend: Arc<dyn CameraBackend>,
     detection: DetectionSession,
     activity: Option<Box<dyn ActivitySource>>,
     next_frame_at: Instant,
@@ -98,6 +100,14 @@ struct Worker {
     sitting_reminder_since: Option<Instant>,
 }
 
+/// Selected backends and storage are supplied once, keeping desktop services
+/// out of runtime tests and concrete backend choices out of runtime behavior.
+struct WorkerSources {
+    activity: io::Result<Box<dyn ActivitySource>>,
+    history: io::Result<HistoryStore>,
+    camera: Arc<dyn CameraBackend>,
+}
+
 impl Worker {
     fn new(
         config: AppConfig,
@@ -109,7 +119,17 @@ impl Worker {
         let history = default_history_path().and_then(|path| {
             HistoryStore::open(path).map_err(|error| io::Error::other(error.to_string()))
         });
-        Self::with_sources(config, store, commands, events, activity, history)
+        Self::with_sources(
+            config,
+            store,
+            commands,
+            events,
+            WorkerSources {
+                activity,
+                history,
+                camera: camera::default_backend(),
+            },
+        )
     }
 
     fn with_sources(
@@ -117,15 +137,14 @@ impl Worker {
         store: ConfigStore,
         commands: Receiver<RuntimeCommand>,
         events: SyncSender<RuntimeEvent>,
-        activity: io::Result<Box<dyn ActivitySource>>,
-        history: io::Result<HistoryStore>,
+        sources: WorkerSources,
     ) -> Self {
         let now = Instant::now();
         let detection = DetectionSession::new(
             Duration::from_secs(config.detection.minimum_motion_duration),
             Duration::from_secs(config.detection.stability_duration),
         );
-        let activity = match activity {
+        let activity = match sources.activity {
             Ok(source) => Some(source),
             Err(error) => {
                 let _ = events.send(RuntimeEvent::Warning(format!(
@@ -142,7 +161,7 @@ impl Worker {
             },
             ..MonitorState::default()
         };
-        let history = match history {
+        let history = match sources.history {
             Ok(history) => Some(history),
             Err(error) => {
                 let _ = events.send(RuntimeEvent::Warning(format!(
@@ -159,6 +178,7 @@ impl Worker {
             events,
             state,
             camera: None,
+            camera_backend: sources.camera,
             detection,
             activity,
             next_frame_at: now,
@@ -231,7 +251,7 @@ impl Worker {
     fn handle_command(&mut self, command: RuntimeCommand) {
         match command {
             RuntimeCommand::DiscoverCameras => {
-                let (devices, error) = match camera::available_devices() {
+                let (devices, error) = match self.camera_backend.available_devices() {
                     Ok(devices) => (devices, None),
                     Err(error) => (Vec::new(), Some(error.to_string())),
                 };
@@ -358,7 +378,11 @@ impl Worker {
         if self.state.warning.is_some() {
             self.state.capture.reconnects = self.state.capture.reconnects.saturating_add(1);
         }
-        match CameraCaptureWorker::start(index, self.config.camera.processing_fps) {
+        match CameraCaptureWorker::start_with_backend(
+            index,
+            self.config.camera.processing_fps,
+            Arc::clone(&self.camera_backend),
+        ) {
             Ok(camera) => {
                 self.camera = Some(camera);
                 self.state.camera_index = Some(index);
@@ -787,9 +811,24 @@ mod tests {
             store,
             commands,
             events,
-            Err(io::Error::other("test activity unavailable")),
-            Err(io::Error::other("test history disabled")),
+            WorkerSources {
+                activity: Err(io::Error::other("test activity unavailable")),
+                history: Err(io::Error::other("test history disabled")),
+                camera: Arc::new(NoCamera),
+            },
         )
+    }
+
+    struct NoCamera;
+
+    impl CameraBackend for NoCamera {
+        fn available_devices(&self) -> io::Result<Vec<camera::CameraDevice>> {
+            Ok(Vec::new())
+        }
+
+        fn open(&self, _: i32, _: u32) -> io::Result<Box<dyn camera::FrameSource>> {
+            Err(io::Error::other("test camera unavailable"))
+        }
     }
 
     struct FakeActivity(io::Result<Duration>);
