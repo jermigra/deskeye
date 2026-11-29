@@ -214,7 +214,7 @@ fn draw_chair(sprite: &mut Sprite, desk_row: usize, compact: bool) {
 
     if compact {
         sprite.centered_stencil(desk_row + 1, "╭───────╮", color);
-        sprite.centered_stencil(desk_row + 2, "│       │", color);
+        sprite.centered_line(desk_row + 2, "│       │", color);
         sprite.centered_stencil(desk_row + 3, "╰───┬───╯", color);
         sprite.put(desk_row + 4, center, '┃', color);
         return;
@@ -222,7 +222,7 @@ fn draw_chair(sprite: &mut Sprite, desk_row: usize, compact: bool) {
 
     sprite.centered_stencil(desk_row - 2, "╭─────────╮", color);
     for row in desk_row - 1..desk_row + 3 {
-        sprite.centered_stencil(row, "│         │", color);
+        sprite.centered_line(row, "│         │", color);
     }
     sprite.centered_stencil(desk_row + 3, "╰────┬────╯", color);
     sprite.vertical(center, desk_row + 4, sprite.height() - 3, '┃', color);
@@ -243,9 +243,9 @@ fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bo
             (3, "╭───┘ └───╮"),
             (4, "╱ │       │ ╲"),
             (5, "╰─╯       ╰─╯"),
-            (6, "│ ╭─────╮ │"),
-            (7, "│ │     │ │"),
-            (8, "│ │     │ │"),
+            (6, "│         │"),
+            (7, "│         │"),
+            (8, "│         │"),
             (9, "╰─┴─────┴─╯"),
             (10, "│ │ │ │"),
             (11, "│ │ │ │"),
@@ -279,8 +279,8 @@ fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bo
             (1, "│   │"),
             (2, "╰┐ ┌╯"),
             (3, "╰─╯     ╰─╯"),
-            (4, "│ ╭───╮ │"),
-            (5, "│ │   │ │"),
+            (4, "│         │"),
+            (5, "│         │"),
             (6, "╰─┬───┬─╯"),
             (7, "││   ││"),
             (8, "╰━━╯ ╰━━╯"),
@@ -297,7 +297,7 @@ fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bo
         ],
     };
     for &(row, stencil) in stencils {
-        if row == desk_row {
+        if standing || row == desk_row {
             sprite.centered_line(row, stencil, color);
         } else {
             sprite.centered_stencil(row, stencil, color);
@@ -385,7 +385,8 @@ mod tests {
         assert!(sitting.contains("╭──╰────┬────╯──╮"));
         assert!(sitting.contains("│  │    ┃    │  │"));
         assert!(standing.contains("╭───╮"));
-        assert!(standing.contains("│ │     │ │"));
+        assert!(standing.contains("│         │"));
+        assert!(!standing.contains("╭─────╮"));
         assert!(standing.contains("╰━━━━╯"));
         assert!(!sitting.contains("⣰"));
     }
@@ -406,7 +407,7 @@ mod tests {
         assert!(threshold.contains("◯"));
         assert!(standing.contains("╭───╮"));
         assert!(standing.contains("╰━━╯"));
-        assert!(standing.contains("│ │   │ │"));
+        assert!(standing.contains("│         │"));
     }
 
     #[test]
@@ -515,6 +516,32 @@ mod tests {
         for column in [center - 5, center + 9] {
             assert_eq!(sitting.cells[sitting_floor][column].symbol, '╯');
         }
+    }
+
+    #[test]
+    fn chair_and_standing_person_hide_the_desk_behind_them() {
+        let mut empty_chair = Sprite::new(ART_WIDTH, FULL_HEIGHT);
+        paint_workstation(&mut empty_chair, Some(DeskPosition::Sitting), false, false);
+        let center = empty_chair.center;
+        let desk_row = 9;
+
+        assert_eq!(empty_chair.cells[desk_row][center - 6].symbol, '━');
+        for row in desk_row - 1..desk_row + 3 {
+            for column in center - 4..=center + 4 {
+                assert_eq!(empty_chair.cells[row][column].symbol, ' ');
+            }
+        }
+        assert_eq!(empty_chair.cells[desk_row][center - 5].symbol, '│');
+        assert_eq!(empty_chair.cells[desk_row][center + 5].symbol, '│');
+
+        let mut standing = Sprite::new(ART_WIDTH, FULL_HEIGHT);
+        paint_workstation(&mut standing, Some(DeskPosition::Standing), true, false);
+        let desk_front = 6;
+        for column in center - 4..=center + 4 {
+            assert_eq!(standing.cells[desk_front][column].symbol, ' ');
+        }
+        assert_eq!(standing.cells[desk_front][center - 5].symbol, '│');
+        assert_eq!(standing.cells[desk_front][center + 5].symbol, '│');
     }
 
     fn render_scene(position: Option<DeskPosition>, activity_active: bool) -> String {
