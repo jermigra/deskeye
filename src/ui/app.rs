@@ -10,26 +10,21 @@ use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use deskeye_engine::MotionSource;
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Gauge, Paragraph, Row, Table},
+    widgets::{Block, Borders, Paragraph, Row, Table},
 };
 
 use crate::{
     camera::CameraDevice,
     config::AppConfig,
-    detection::MotionReason,
-    domain::{DeskPosition, MotionDirection, MotionObservation, MotionStatus, TransitionReason},
+    domain::{DeskPosition, MotionStatus},
     history::DailySummary,
-    runtime::{
-        MonitorRuntime, MonitorState, OBSERVATION_HISTORY_WINDOW, RuntimeEvent,
-        commands::RuntimeCommand,
-    },
+    runtime::{MonitorRuntime, MonitorState, RuntimeEvent, commands::RuntimeCommand},
 };
 
 pub fn run(mut runtime: MonitorRuntime, config: AppConfig) -> io::Result<()> {
@@ -893,262 +888,18 @@ impl App {
             .as_ref()
             .map(|(state, at)| (state, *at))
             .unwrap_or((&self.state, Instant::now()));
-        let capture = &state.capture;
-        let samples = state
-            .recent_observations
-            .iter()
-            .filter(|sample| {
-                display_time.saturating_duration_since(sample.received_at)
-                    <= OBSERVATION_HISTORY_WINDOW
-            })
-            .collect::<Vec<_>>();
-        let areas = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Length(6),
-            Constraint::Length(5),
-            Constraint::Min(10),
-        ])
-        .split(frame.area());
-        let frozen = if self.diagnostics_frozen.is_some() {
-            "FROZEN"
-        } else {
-            "LIVE"
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    "DeskEye Diagnostics",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(format!(
-                    " · {frozen} · d/Esc back · p freeze · arrows/PgUp/PgDn scroll"
-                )),
-            ]))
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::ALL)),
-            areas[0],
+        super::diagnostics::render(
+            frame,
+            frame.area(),
+            state,
+            super::diagnostics::RenderOptions {
+                display_time,
+                frozen: self.diagnostics_frozen.is_some(),
+                scroll: self.diagnostic_scroll,
+                motion_target: Duration::from_secs(self.config.detection.minimum_motion_duration),
+                stable_target: Duration::from_secs(self.config.detection.stability_duration),
+            },
         );
-
-        let summary_areas =
-            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(areas[1]);
-        let connection = if state.camera_connected {
-            "CONNECTED"
-        } else {
-            "DISCONNECTED"
-        };
-        let dimensions = capture
-            .frame_dimensions
-            .map(|(width, height)| format!("{width}×{height}"))
-            .unwrap_or_else(|| "—".into());
-        let received_age = capture
-            .last_frame_received_at
-            .map(|received| format_relative_age(display_time.saturating_duration_since(received)))
-            .unwrap_or_else(|| "never".into());
-        let measured_fps = capture
-            .measured_frame_interval
-            .filter(|interval| !interval.is_zero())
-            .map(|interval| format!("{:.1} FPS", 1.0 / interval.as_secs_f64()))
-            .unwrap_or_else(|| "—".into());
-        let capture_lines = vec![
-            Line::from(vec![
-                Span::styled(
-                    connection,
-                    if state.camera_connected {
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
-                    },
-                ),
-                Span::raw(format!(
-                    " · fps {}/{} · {}",
-                    capture.configured_fps, measured_fps, dimensions
-                )),
-            ]),
-            Line::from(format!(
-                "Rx age {} · read {} · analyze {}",
-                received_age,
-                format_duration_ms(capture.last_read_duration),
-                format_duration_ms(capture.last_analysis_duration)
-            )),
-            Line::from(format!(
-                "Frames in/proc/replaced {}/{}/{}",
-                capture.frames_received, capture.frames_processed, capture.dropped_frame_updates
-            )),
-            Line::from(format!(
-                "Warn:{} · r{} reset{} skip{}",
-                state.warning.as_deref().unwrap_or("none"),
-                capture.reconnects,
-                capture.tracking_resets,
-                capture.dropped_state_snapshots
-            )),
-        ];
-        frame.render_widget(
-            Paragraph::new(capture_lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Capture health "),
-            ),
-            summary_areas[0],
-        );
-
-        let progress = state.transition_progress;
-        let evidence_lines = if let Some(evidence) = state.latest_motion {
-            let (title, style) = evidence_title(evidence.reason, evidence.observation);
-            let heading = format!(
-                "{title} · {}",
-                source_label(evidence.source, evidence.phase_frame_span)
-            );
-            let mut lines = vec![Line::from(Span::styled(heading, style))];
-            lines.push(Line::from(format!(
-                "dy {} · LK {} · phase {}/{}",
-                format_shift(evidence.vertical_shift),
-                format_shift(evidence.sparse_vertical_shift),
-                format_shift(evidence.phase_vertical_shift),
-                format_number(evidence.phase_response)
-            )));
-            lines.push(Line::from(format!(
-                "LK {}t/{}c · {} · Phase {}/{} · {}",
-                evidence.valid_tracks,
-                evidence.supporting_regions,
-                format_percent(evidence.sparse_direction_agreement),
-                evidence.phase_consensus_regions,
-                evidence.phase_regions,
-                format_percent(evidence.phase_agreement),
-            )));
-            lines.push(Line::from(format!(
-                "Rejected FB {} · error {} · round-trip {} · limits {}",
-                evidence.rejected.forward_backward,
-                evidence.rejected.track_error,
-                evidence.rejected.round_trip,
-                evidence.rejected.horizontal_displacement + evidence.rejected.vertical_displacement
-            )));
-            lines
-        } else {
-            vec![Line::from("Waiting for the first motion sample…")]
-        };
-        frame.render_widget(
-            Paragraph::new(evidence_lines).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Motion evidence "),
-            ),
-            summary_areas[1],
-        );
-
-        let motion_target = Duration::from_secs(self.config.detection.minimum_motion_duration);
-        let stable_target = Duration::from_secs(self.config.detection.stability_duration);
-        let motion_ratio = duration_ratio(progress.motion_elapsed, motion_target);
-        let stable_ratio = duration_ratio(progress.stability_elapsed, stable_target);
-        let motion_label = format!(
-            "Motion  {:.1} / {:.0}s",
-            progress.motion_elapsed.as_secs_f64(),
-            motion_target.as_secs_f64()
-        );
-        let stable_label = format!(
-            "Confirm  {:.1} / {:.0}s",
-            progress.stability_elapsed.as_secs_f64(),
-            stable_target.as_secs_f64()
-        );
-        let transition_area = Block::default()
-            .borders(Borders::ALL)
-            .title(" Transition confirmation ");
-        let transition_inner = transition_area.inner(areas[2]);
-        frame.render_widget(transition_area, areas[2]);
-        let transition_rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(transition_inner);
-        frame.render_widget(
-            Gauge::default()
-                .ratio(motion_ratio)
-                .label(motion_label)
-                .gauge_style(Style::default().fg(Color::Cyan)),
-            transition_rows[0],
-        );
-        frame.render_widget(
-            Gauge::default()
-                .ratio(stable_ratio)
-                .label(stable_label)
-                .gauge_style(Style::default().fg(Color::Green)),
-            transition_rows[1],
-        );
-        frame.render_widget(
-            Paragraph::new(format!(
-                "{}  ·  {}  ·  uncertain {:.1}s",
-                progress
-                    .candidate_direction
-                    .map(direction_label)
-                    .unwrap_or("No candidate"),
-                transition_reason_label(progress.last_reason),
-                progress.uncertain_elapsed.as_secs_f64()
-            )),
-            transition_rows[2],
-        );
-
-        let history_area = Block::default().borders(Borders::ALL).title(format!(
-            " Recent captures · last 30s · {} samples · newest first ",
-            samples.len()
-        ));
-        let history_inner = history_area.inner(areas[3]);
-        frame.render_widget(history_area, areas[3]);
-        let visible_rows = history_inner.height.saturating_sub(1) as usize;
-        let offset = self
-            .diagnostic_scroll
-            .min(samples.len().saturating_sub(visible_rows));
-        let rows = samples
-            .iter()
-            .rev()
-            .skip(offset)
-            .take(visible_rows)
-            .map(|sample| {
-                let evidence = sample.evidence;
-                let support = format!(
-                    "{} tracks / {} regions",
-                    evidence.valid_tracks, evidence.supporting_regions
-                );
-                let row_style = match evidence.observation {
-                    MotionObservation::Direction(_) => Style::default().fg(Color::Cyan),
-                    MotionObservation::Stable => Style::default().fg(Color::Green),
-                    MotionObservation::Insufficient => Style::default().fg(Color::DarkGray),
-                };
-                Row::new(vec![
-                    Cell::from(format_relative_age(
-                        display_time.saturating_duration_since(sample.received_at),
-                    )),
-                    Cell::from(observation_label(evidence.observation)),
-                    Cell::from(format_shift(evidence.vertical_shift)),
-                    Cell::from(support),
-                    Cell::from(sample_status_label(sample.status)),
-                ])
-                .style(row_style)
-            })
-            .collect::<Vec<_>>();
-        let header = Row::new(["AGE", "OBSERVATION", "SHIFT", "SUPPORT", "STATE"]).style(
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(8),
-                Constraint::Length(15),
-                Constraint::Length(10),
-                Constraint::Length(22),
-                Constraint::Min(16),
-            ],
-        )
-        .header(header)
-        .column_spacing(1)
-        .row_highlight_style(Style::default().add_modifier(Modifier::BOLD));
-        frame.render_widget(table, history_inner);
     }
 
     fn render_config(&self, frame: &mut ratatui::Frame<'_>) {
@@ -1339,144 +1090,6 @@ fn position_color(position: DeskPosition) -> Color {
         DeskPosition::Sitting => Color::Cyan,
         DeskPosition::Standing => Color::Green,
     }
-}
-
-fn sample_status_label(status: MotionStatus) -> &'static str {
-    match status {
-        MotionStatus::Observing => "Observing",
-        MotionStatus::InsufficientEvidence => "Uncertain",
-        MotionStatus::WaitingForStability(_) => "Confirming",
-        MotionStatus::Moving(direction) => match direction.resulting_position() {
-            DeskPosition::Standing => "Rising",
-            DeskPosition::Sitting => "Lowering",
-        },
-    }
-}
-
-fn observation_label(observation: MotionObservation) -> &'static str {
-    match observation {
-        MotionObservation::Direction(MotionDirection::Up) => "Upward motion",
-        MotionObservation::Direction(MotionDirection::Down) => "Downward motion",
-        MotionObservation::Stable => "Stable",
-        MotionObservation::Insufficient => "Uncertain",
-    }
-}
-
-fn direction_label(direction: MotionDirection) -> &'static str {
-    match direction {
-        MotionDirection::Up => "Upward candidate",
-        MotionDirection::Down => "Downward candidate",
-    }
-}
-
-fn evidence_title(reason: MotionReason, observation: MotionObservation) -> (&'static str, Style) {
-    match observation {
-        MotionObservation::Direction(MotionDirection::Up) => (
-            "Upward image motion",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        MotionObservation::Direction(MotionDirection::Down) => (
-            "Downward image motion",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        MotionObservation::Stable => ("Scene appears stable", Style::default().fg(Color::Green)),
-        MotionObservation::Insufficient => evidence_reason_title(reason),
-    }
-}
-
-fn evidence_reason_title(reason: MotionReason) -> (&'static str, Style) {
-    match reason {
-        MotionReason::EngineMoving => (
-            "Directional flow detected",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        MotionReason::SupportedDirectionalShift => (
-            "Supported directional shift",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        MotionReason::EngineStationary => {
-            ("Scene appears stable", Style::default().fg(Color::Green))
-        }
-        MotionReason::TooFewTracks => ("Insufficient tracks", Style::default().fg(Color::Yellow)),
-        MotionReason::TooFewRegions => ("Weak spatial support", Style::default().fg(Color::Yellow)),
-        MotionReason::AmbiguousFlow => ("Ambiguous flow", Style::default().fg(Color::Yellow)),
-        MotionReason::PhaseCorrelation => (
-            "Phase-consensus motion",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-    }
-}
-
-fn source_label(source: MotionSource, phase_frame_span: usize) -> String {
-    match source {
-        MotionSource::SparseFlow => "sparse flow".into(),
-        MotionSource::PhaseCorrelation if phase_frame_span > 1 => {
-            format!("phase · {phase_frame_span}-frame baseline")
-        }
-        MotionSource::PhaseCorrelation => "phase correlation".into(),
-        MotionSource::Combined => "sparse + phase".into(),
-        MotionSource::Unavailable => "no consensus".into(),
-    }
-}
-
-fn transition_reason_label(reason: Option<TransitionReason>) -> &'static str {
-    match reason {
-        Some(TransitionReason::DirectionStarted) => "motion candidate started",
-        Some(TransitionReason::DirectionReversed) => "direction reversed",
-        Some(TransitionReason::StabilityStarted) => "confirmation timing started",
-        Some(TransitionReason::UncertainEvidence) => "evidence temporarily uncertain",
-        Some(TransitionReason::UncertainGapReset) => "candidate reset after evidence gap",
-        Some(TransitionReason::MotionTooShort) => "motion did not meet minimum duration",
-        Some(TransitionReason::Confirmed) => "position transition confirmed",
-        Some(TransitionReason::PositionUnchanged) => "confirmed direction matches current position",
-        None => "no recent transition event",
-    }
-}
-
-fn format_shift(value: Option<f64>) -> String {
-    value
-        .map(|value| format!("{value:+.1} px"))
-        .unwrap_or_else(|| "—".into())
-}
-
-fn format_number(value: Option<f64>) -> String {
-    value
-        .map(|value| format!("{value:.2}"))
-        .unwrap_or_else(|| "—".into())
-}
-
-fn format_percent(value: Option<f64>) -> String {
-    value
-        .map(|value| format!("{:.0}%", value * 100.0))
-        .unwrap_or_else(|| "—".into())
-}
-
-fn format_relative_age(age: Duration) -> String {
-    format!("−{:.1}s", age.as_secs_f64())
-}
-
-fn duration_ratio(elapsed: Duration, target: Duration) -> f64 {
-    if target.is_zero() {
-        0.0
-    } else {
-        (elapsed.as_secs_f64() / target.as_secs_f64()).clamp(0.0, 1.0)
-    }
-}
-
-fn format_duration_ms(duration: Option<Duration>) -> String {
-    duration
-        .map(|duration| format!("{:.1}ms", duration.as_secs_f64() * 1000.0))
-        .unwrap_or_else(|| "--".into())
 }
 
 fn bounded_step(value: u64, increase: bool, step: u64, minimum: u64, maximum: u64) -> u64 {
