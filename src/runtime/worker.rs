@@ -794,6 +794,14 @@ fn clear_camera_warning(warning: &mut Option<String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use crate::notifications::{
+        self, ActionHandler, NotificationAction, Notifier, ReminderNotification,
+    };
 
     fn test_worker(
         config: AppConfig,
@@ -833,6 +841,255 @@ mod tests {
         fn open(&self, _: i32, _: u32) -> io::Result<Box<dyn camera::FrameSource>> {
             Err(io::Error::other("test camera unavailable"))
         }
+    }
+
+    struct RecoveringCamera {
+        opens: Arc<AtomicUsize>,
+        discovery_fails: bool,
+    }
+
+    impl CameraBackend for RecoveringCamera {
+        fn available_devices(&self) -> io::Result<Vec<camera::CameraDevice>> {
+            if self.discovery_fails {
+                Err(io::Error::other("fake discovery failure"))
+            } else {
+                Ok(vec![camera::CameraDevice { index: 4 }])
+            }
+        }
+
+        fn open(&self, index: i32, fps: u32) -> io::Result<Box<dyn camera::FrameSource>> {
+            assert_eq!((index, fps), (4, 2));
+            if self.opens.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::Error::other("fake camera disconnected"));
+            }
+            Ok(Box::new(ContinuousFrames))
+        }
+    }
+
+    struct ContinuousFrames;
+
+    impl camera::FrameSource for ContinuousFrames {
+        fn read(&mut self) -> io::Result<camera::CapturedFrame> {
+            thread::sleep(Duration::from_millis(1));
+            Ok(camera::CapturedFrame {
+                image: opencv::core::Mat::default(),
+                received_at: Instant::now(),
+                sequence: 0,
+                read_duration: Duration::from_millis(1),
+            })
+        }
+
+        fn dimensions(&self) -> (i32, i32) {
+            (640, 480)
+        }
+    }
+
+    fn wait_for_capture(worker: &Worker, condition: impl Fn(&camera::CameraCaptureStatus) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !condition(&worker.camera.as_ref().unwrap().status()) {
+            assert!(
+                Instant::now() < deadline,
+                "capture worker did not reach expected status"
+            );
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn camera_discovery_uses_injected_backend_and_reports_errors() {
+        for fails in [false, true] {
+            let (_tx, commands) = mpsc::channel();
+            let (events, received) = mpsc::sync_channel(32);
+            let mut worker = test_worker(
+                AppConfig::default(),
+                ConfigStore::new("unused.toml".into()),
+                commands,
+                events,
+            );
+            worker.camera_backend = Arc::new(RecoveringCamera {
+                opens: Arc::new(AtomicUsize::new(0)),
+                discovery_fails: fails,
+            });
+            worker.handle_command(RuntimeCommand::DiscoverCameras);
+            let discovery = received
+                .try_iter()
+                .find_map(|event| match event {
+                    RuntimeEvent::CamerasDiscovered(discovery) => Some(discovery),
+                    _ => None,
+                })
+                .unwrap();
+            if fails {
+                assert!(discovery.devices.is_empty());
+                assert_eq!(discovery.error.as_deref(), Some("fake discovery failure"));
+            } else {
+                assert_eq!(discovery.devices, vec![camera::CameraDevice { index: 4 }]);
+                assert!(discovery.error.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_reconnects_camera_after_backend_open_failure() {
+        let (_tx, commands) = mpsc::channel();
+        let (events, _received) = mpsc::sync_channel(32);
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            commands,
+            events,
+        );
+        let opens = Arc::new(AtomicUsize::new(0));
+        worker.camera_backend = Arc::new(RecoveringCamera {
+            opens: Arc::clone(&opens),
+            discovery_fails: false,
+        });
+        worker.config.camera.device_index = Some(4);
+        worker.start_camera_worker();
+        wait_for_capture(&worker, |status| !status.running);
+        worker.next_frame_at = Instant::now();
+        worker.process_due_camera();
+        assert!(worker.camera.is_none());
+        assert!(!worker.state.camera_connected);
+        assert!(
+            worker
+                .state
+                .warning
+                .as_deref()
+                .unwrap()
+                .contains("fake camera disconnected")
+        );
+        assert!(worker.next_reconnect_at > Instant::now());
+        worker.process_due_camera();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        worker.next_reconnect_at = Instant::now();
+        worker.process_due_camera();
+        wait_for_capture(&worker, |status| status.received_frames > 0);
+        worker.next_frame_at = Instant::now();
+        worker.process_due_camera();
+        assert!(worker.state.camera_connected);
+        assert!(worker.state.warning.is_none());
+        assert_eq!(worker.state.capture.reconnects, 1);
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+    }
+
+    struct ReportSuspend;
+
+    impl SuspendDetector for ReportSuspend {
+        fn observe(&mut self, _: Instant, _: SystemTime) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn detected_suspend_closes_history_at_checkpoint_and_starts_a_new_interval() {
+        let (_tx, commands) = mpsc::channel();
+        let (events, _received) = mpsc::sync_channel(32);
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            commands,
+            events,
+        );
+        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker.suspend_detector = Box::new(ReportSuspend);
+        worker.state.camera_connected = true;
+        worker.state.position = Some(crate::domain::DeskPosition::Sitting);
+        let start = unix_now() - 120;
+        worker.start_history_session(crate::domain::DeskPosition::Sitting, start);
+        let previous_session = worker.open_history_session.unwrap();
+        worker
+            .history
+            .as_mut()
+            .unwrap()
+            .checkpoint_session(previous_session, start + 20)
+            .unwrap();
+        worker.last_history_checkpoint = start + 20;
+
+        worker.sync_history_activity(true, Duration::ZERO, Instant::now());
+        assert_ne!(worker.open_history_session.unwrap(), previous_session);
+        let history = worker.history.as_ref().unwrap();
+        let total: u64 = history
+            .dates(365)
+            .unwrap()
+            .into_iter()
+            .map(|date| history.summary(date).unwrap().sitting_seconds)
+            .sum();
+        assert_eq!(total, 20, "the resumed gap must not enter history");
+        assert!(worker.last_history_checkpoint >= start + 120);
+    }
+
+    struct DeferredNotifier {
+        fail: bool,
+        action: Mutex<Option<ActionHandler>>,
+    }
+
+    impl Notifier for DeferredNotifier {
+        fn show(&self, _: ReminderNotification, action: ActionHandler) -> io::Result<()> {
+            if self.fail {
+                Err(io::Error::other("fake delivery failure"))
+            } else {
+                *self.action.lock().unwrap() = Some(action);
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn notification_failure_preserves_banner_and_late_snooze_is_validated() {
+        let (commands, command_rx) = mpsc::channel();
+        let (events, received) = mpsc::sync_channel(32);
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            command_rx,
+            events,
+        );
+        let now = Instant::now();
+        worker.state.camera_connected = true;
+        worker.state.position = Some(crate::domain::DeskPosition::Sitting);
+        worker.sitting_reminder_since = Some(now);
+        worker.update_sitting_reminder(now + Duration::from_secs(45 * 60));
+        let request = received
+            .try_iter()
+            .find_map(|event| match event {
+                RuntimeEvent::ReminderNotificationRequested {
+                    reminder_id,
+                    snooze_minutes,
+                } => Some(ReminderNotification {
+                    reminder_id,
+                    snooze_minutes,
+                }),
+                _ => None,
+            })
+            .unwrap();
+
+        let failed = DeferredNotifier {
+            fail: true,
+            action: Mutex::new(None),
+        };
+        assert!(notifications::show_with_notifier(&failed, commands.clone(), request).is_err());
+        assert!(worker.state.sitting_reminder_active);
+        assert!(worker.commands.try_recv().is_err());
+
+        let notifier = DeferredNotifier {
+            fail: false,
+            action: Mutex::new(None),
+        };
+        notifications::show_with_notifier(&notifier, commands, request).unwrap();
+        let callback = notifier.action.lock().unwrap().take().unwrap();
+        callback(NotificationAction::Snooze);
+        let command = worker.commands.try_recv().unwrap();
+        worker.handle_command(command);
+        assert!(worker.sitting_reminder_snoozed_until.is_some());
+        assert!(worker.state.sitting_reminder_active);
+
+        worker.clear_sitting_reminder();
+        callback(NotificationAction::Snooze);
+        let command = worker.commands.try_recv().unwrap();
+        worker.handle_command(command);
+        assert!(worker.sitting_reminder_snoozed_until.is_none());
+        assert!(!worker.state.sitting_reminder_active);
     }
 
     struct FakeActivity(io::Result<Duration>);

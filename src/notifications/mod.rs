@@ -46,7 +46,7 @@ pub fn show_sitting_reminder(
     );
 }
 
-fn show_with_notifier(
+pub(crate) fn show_with_notifier(
     notifier: &dyn Notifier,
     commands: Sender<RuntimeCommand>,
     request: ReminderNotification,

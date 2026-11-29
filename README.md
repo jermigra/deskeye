@@ -228,6 +228,44 @@ replays videos through the same detection pipeline as the application. The engin
 crate is an internal implementation boundary, not a supported public API. The app
 currently uses Linux V4L2 camera capture and X11 activity detection.
 
+### Platform boundaries
+
+Platform integration stays in Rust modules in the application crate; there is
+no separate OS abstraction crate. Only the current Linux/X11 backends are
+implemented. This separation does not add Windows, macOS, or Wayland support.
+
+| Boundary | Shared contract / entry point | Current backend |
+| --- | --- | --- |
+| Desktop activity | `src/activity/mod.rs`: `ActivitySource`, `default_source()` | `src/activity/x11.rs` |
+| Cameras | `src/camera/mod.rs`: `CameraBackend`, `FrameSource`, `default_backend()` | `src/camera/v4l2.rs` |
+| Application paths | `src/paths/mod.rs`: default configuration and history paths | `src/paths/linux.rs` |
+| Desktop notifications | `src/notifications/mod.rs`: `Notifier`, reminder requests and actions | `src/notifications/linux.rs` |
+| Suspend detection | `src/suspend/mod.rs`: `SuspendDetector`, `default_detector()` | `src/suspend/linux.rs` |
+
+To add a backend later, implement the relevant contract in a sibling module and
+update that boundary's default factory or path delegation. Paths use functions,
+not a service trait. Existing configuration and history default-path functions
+forward to this module; an explicit `--config` path still takes precedence.
+
+The shared camera worker owns each stream on its capture thread and keeps only
+the newest frame. OpenCV matrices and motion analysis remain shared. Device
+indices retain their existing Linux meaning; portable device identifiers are
+not part of this refactor. Shutdown is cooperative and cannot interrupt a
+blocked native camera read.
+
+Notification backends deliver asynchronously and report optional generic
+actions. The shared facade translates Snooze into a tokenized runtime command;
+delivery failure never disables the dashboard reminder. Suspend detection keeps
+the existing Linux clock-comparison heuristic (a wall/monotonic discrepancy
+greater than ten seconds), not native power events. Wall-clock adjustments can
+also trigger it. History still closes at its last durable checkpoint on a gap.
+
+Runtime tests inject fake providers and use disabled or in-memory history,
+without requiring an X server, a camera, a notification service, or access to
+the user's real history database. On a Linux/X11 host, manually check camera
+selection/recovery, inactivity/resumption, configuration replacement, history,
+notification Snooze, and suspend/resume before release.
+
 With Nix installed, enter the development environment with:
 
 ```sh
