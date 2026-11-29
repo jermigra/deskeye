@@ -5,14 +5,21 @@ use ratatui::{
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Gauge, Paragraph},
 };
 
 use crate::{
     domain::{DeskPosition, MotionStatus},
     history::DailySummary,
-    runtime::MonitorState,
+    runtime::{ActivityStatus, MonitorState},
 };
+
+const COLOR_TEXT: Color = Color::Rgb(230, 237, 239);
+const COLOR_MUTED: Color = Color::Rgb(130, 148, 154);
+const COLOR_RULE: Color = Color::Rgb(54, 72, 79);
+const COLOR_CYAN: Color = Color::Rgb(95, 194, 210);
+const COLOR_GREEN: Color = Color::Rgb(112, 204, 151);
+const COLOR_AMBER: Color = Color::Rgb(242, 177, 83);
 
 pub fn render(
     frame: &mut Frame<'_>,
@@ -22,127 +29,446 @@ pub fn render(
     displayed_motion_status: MotionStatus,
     footer_hint: Option<&str>,
 ) {
-    let mut constraints = vec![
-        Constraint::Length(3),
-        Constraint::Length(3),
-        Constraint::Length(3),
-    ];
-    if state.sitting_reminder_active {
-        constraints.push(Constraint::Length(3));
+    if area.is_empty() {
+        return;
     }
-    constraints.extend([Constraint::Min(4), Constraint::Length(3)]);
-    let chunks = Layout::vertical(constraints).split(area);
-    render_brand(frame, chunks[0]);
-    render_motion_status(frame, chunks[1], state, displayed_motion_status);
-    render_today_summary(frame, chunks[2], today_summary);
-    let (posture, footer) = if state.sitting_reminder_active {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "TIME TO STAND UP — raise your desk and stretch",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).title(" Reminder ")),
-            chunks[3],
+
+    let chunks = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(2),
+    ])
+    .split(area);
+    render_header(frame, chunks[0], state);
+    let content = chunks[1];
+    if content.width >= 96 && content.height >= 16 {
+        let columns = Layout::horizontal([Constraint::Percentage(64), Constraint::Percentage(36)])
+            .split(content);
+        render_scene(
+            frame,
+            inset(columns[0], 1, 0),
+            state,
+            displayed_motion_status,
         );
-        (chunks[4], chunks[5])
+        render_activity(
+            frame,
+            inset(columns[1], 1, 0),
+            state,
+            today_summary,
+            displayed_motion_status,
+        );
     } else {
-        (chunks[3], chunks[4])
-    };
-    render_posture(frame, posture, state);
-    render_footer(frame, footer, footer_hint);
+        let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .split(content);
+        render_scene(frame, inset(rows[0], 1, 0), state, displayed_motion_status);
+        render_compact_activity(
+            frame,
+            inset(rows[1], 1, 0),
+            state,
+            today_summary,
+            displayed_motion_status,
+        );
+    }
+    render_footer(frame, chunks[2], footer_hint);
 }
 
-fn render_today_summary(frame: &mut Frame<'_>, area: Rect, today_summary: Option<DailySummary>) {
-    let text = match today_summary {
-        Some(summary) if summary.sitting_seconds + summary.standing_seconds > 0 => format!(
-            "Today  Sitting {} · Standing {} · Standing {}% · Avg sessions sit {} / stand {}",
-            super::app::format_duration(summary.sitting_seconds),
-            super::app::format_duration(summary.standing_seconds),
-            summary.standing_percent().unwrap_or(0),
-            super::app::format_optional_duration(summary.average_sitting_seconds()),
-            super::app::format_optional_duration(summary.average_standing_seconds()),
-        ),
-        _ => "Today  No tracked data yet".into(),
+fn render_header(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
+    if area.is_empty() {
+        return;
+    }
+    let top = Rect::new(area.x, area.y, area.width, 1);
+    let brand = Layout::horizontal([Constraint::Min(1), Constraint::Length(22)]).split(top);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(
+                "DESKEYE",
+                Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  /  DESK MONITOR", Style::default().fg(COLOR_MUTED)),
+        ])),
+        brand[0],
+    );
+    let (indicator, color) = if state.camera_index.is_some() && !state.camera_connected {
+        ("○ CAMERA OFFLINE", COLOR_AMBER)
+    } else {
+        ("● MONITORING", COLOR_GREEN)
     };
     frame.render_widget(
-        Paragraph::new(text)
-            .alignment(Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).title(" Activity ")),
-        area,
+        Paragraph::new(indicator)
+            .alignment(Alignment::Right)
+            .style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
+        brand[1],
     );
+
+    render_rule(
+        frame,
+        Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+    );
+    if state.sitting_reminder_active && area.height >= 3 {
+        frame.render_widget(
+            Paragraph::new("TIME TO STAND · Raise your desk and stretch").style(
+                Style::default()
+                    .fg(COLOR_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
+        );
+    }
 }
 
-fn render_brand(frame: &mut Frame<'_>, area: Rect) {
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            "ＤｅｓｋＥｙｅ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ))
-        .alignment(Alignment::Center),
-        area,
-    );
-}
-
-fn render_motion_status(
+fn render_scene(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &MonitorState,
     displayed_motion_status: MotionStatus,
 ) {
-    let status = dashboard_status_label(state, displayed_motion_status);
-    let title = if let Some(warning) = state.warning.as_ref() {
-        format!(" {status} · {warning} ")
-    } else {
-        format!(" {status} ")
-    };
+    if area.is_empty() {
+        return;
+    }
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(area);
     frame.render_widget(
-        Paragraph::new(" ").block(Block::default().borders(Borders::ALL).title(title)),
+        Paragraph::new("YOUR DESK").style(Style::default().fg(COLOR_MUTED)),
+        rows[0],
+    );
+
+    let (position, color) = match state.position {
+        Some(DeskPosition::Sitting) => ("SITTING", COLOR_CYAN),
+        Some(DeskPosition::Standing) => ("STANDING", COLOR_GREEN),
+        None => ("POSITION NOT SET", COLOR_AMBER),
+    };
+    let elapsed = if state.timer_paused {
+        "PAUSED".to_owned()
+    } else {
+        super::app::format_elapsed(state.position_elapsed(Instant::now()))
+    };
+    let position_line =
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(14)]).split(rows[1]);
+    frame.render_widget(
+        Paragraph::new(position).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
+        position_line[0],
+    );
+    frame.render_widget(
+        Paragraph::new(elapsed)
+            .alignment(Alignment::Right)
+            .style(Style::default().fg(COLOR_TEXT)),
+        position_line[1],
+    );
+    frame.render_widget(
+        Paragraph::new(live_motion_status_label(state, displayed_motion_status))
+            .style(Style::default().fg(COLOR_MUTED)),
+        rows[2],
+    );
+    render_rule(frame, rows[3]);
+    super::widgets::render_posture(
+        frame,
+        rows[4],
+        state.position,
+        state.activity != ActivityStatus::Inactive,
+    );
+}
+
+fn render_activity(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &MonitorState,
+    summary: Option<DailySummary>,
+    displayed_motion_status: MotionStatus,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let rows = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+    ])
+    .split(area);
+    section_heading(frame, rows[0], "TODAY");
+    render_metric(
+        frame,
+        rows[1],
+        "Sitting",
+        summary.map(|item| item.sitting_seconds),
+        COLOR_CYAN,
+    );
+    render_metric(
+        frame,
+        rows[2],
+        "Standing",
+        summary.map(|item| item.standing_seconds),
+        COLOR_GREEN,
+    );
+    render_gauge(frame, rows[3], summary);
+    render_balance(frame, rows[4], summary);
+    section_heading(frame, rows[6], "SESSION AVERAGES");
+    render_optional_metric(
+        frame,
+        rows[7],
+        "Sitting",
+        summary.and_then(DailySummary::average_sitting_seconds),
+        COLOR_CYAN,
+    );
+    render_optional_metric(
+        frame,
+        rows[8],
+        "Standing",
+        summary.and_then(DailySummary::average_standing_seconds),
+        COLOR_GREEN,
+    );
+    section_heading(frame, rows[10], "LIVE STATUS");
+    render_activity_state(frame, rows[11], &state.activity);
+    render_labeled_status(
+        frame,
+        rows[12],
+        "Motion",
+        &live_motion_status_label(state, displayed_motion_status),
+        Style::default().fg(COLOR_TEXT),
+    );
+}
+
+fn render_compact_activity(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &MonitorState,
+    summary: Option<DailySummary>,
+    displayed_motion_status: MotionStatus,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let mut y = area.y;
+    section_heading(frame, row(area, y), "TODAY");
+    y = y.saturating_add(1);
+    let totals = summary.map_or_else(
+        || "No tracked data yet".to_owned(),
+        |item| {
+            format!(
+                "SIT {}   STAND {}",
+                super::app::format_duration(item.sitting_seconds),
+                super::app::format_duration(item.standing_seconds),
+            )
+        },
+    );
+    render_text(
+        frame,
+        row(area, y),
+        &totals,
+        Style::default().fg(COLOR_TEXT),
+    );
+    y = y.saturating_add(1);
+    render_gauge(frame, row(area, y), summary);
+    y = y.saturating_add(1);
+    render_balance(frame, row(area, y), summary);
+    y = y.saturating_add(1);
+    let averages = summary.map_or_else(
+        || "Average sessions  —".to_owned(),
+        |item| {
+            format!(
+                "AVG  {} sit · {} stand",
+                super::app::format_optional_duration(item.average_sitting_seconds()),
+                super::app::format_optional_duration(item.average_standing_seconds()),
+            )
+        },
+    );
+    render_text(
+        frame,
+        row(area, y),
+        &averages,
+        Style::default().fg(COLOR_MUTED),
+    );
+    y = y.saturating_add(1);
+    render_text(
+        frame,
+        row(area, y),
+        &format!("ACTIVITY  {}", activity_status_label(&state.activity)),
+        activity_style(&state.activity),
+    );
+    y = y.saturating_add(1);
+    render_text(
+        frame,
+        row(area, y),
+        &format!(
+            "MOTION  {}",
+            live_motion_status_label(state, displayed_motion_status)
+        ),
+        Style::default().fg(COLOR_MUTED),
+    );
+}
+
+fn render_metric(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    label: &str,
+    seconds: Option<u64>,
+    color: Color,
+) {
+    let columns = Layout::horizontal([Constraint::Min(1), Constraint::Length(12)]).split(area);
+    render_text(frame, columns[0], label, Style::default().fg(COLOR_TEXT));
+    render_text(
+        frame,
+        columns[1],
+        &seconds.map_or_else(|| "—".to_owned(), super::app::format_duration),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    );
+}
+
+fn render_optional_metric(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    label: &str,
+    seconds: Option<u64>,
+    color: Color,
+) {
+    let columns = Layout::horizontal([Constraint::Min(1), Constraint::Length(12)]).split(area);
+    render_text(frame, columns[0], label, Style::default().fg(COLOR_MUTED));
+    render_text(
+        frame,
+        columns[1],
+        &super::app::format_optional_duration(seconds),
+        Style::default().fg(color),
+    );
+}
+
+fn render_gauge(frame: &mut Frame<'_>, area: Rect, summary: Option<DailySummary>) {
+    let ratio = summary
+        .and_then(DailySummary::standing_percent)
+        .map_or(0.0, |percent| f64::from(percent) / 100.0);
+    frame.render_widget(
+        Gauge::default()
+            .ratio(ratio)
+            .gauge_style(Style::default().fg(COLOR_GREEN).bg(COLOR_RULE))
+            .use_unicode(true),
         area,
     );
 }
 
-fn render_posture(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
-    let title = match state.position {
-        Some(position) => format!(
-            " {} · {} ",
-            position.as_str().to_uppercase(),
-            super::app::format_elapsed(state.position_elapsed(Instant::now()))
-        ),
-        None => " Awaiting initial position ".into(),
-    };
-    let block = Block::default().borders(Borders::ALL).title(title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.is_empty() {
-        return;
-    }
-    super::widgets::render_posture(
+fn render_balance(frame: &mut Frame<'_>, area: Rect, summary: Option<DailySummary>) {
+    let text = summary
+        .and_then(DailySummary::standing_percent)
+        .map_or_else(
+            || "Standing — · Sitting —".to_owned(),
+            |standing| format!("Standing {standing}% · Sitting {}%", 100 - standing),
+        );
+    render_text(frame, area, &text, Style::default().fg(COLOR_MUTED));
+}
+
+fn render_activity_state(frame: &mut Frame<'_>, area: Rect, status: &ActivityStatus) {
+    render_labeled_status(
         frame,
-        inner,
-        state.position,
-        state.activity != crate::runtime::ActivityStatus::Inactive,
+        area,
+        "Activity",
+        activity_status_label(status),
+        activity_style(status),
     );
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
-    let mut footer = vec![Span::raw(
-        "f: flip · h: history · c: config · d: diagnostics · q / Esc / Ctrl+C: quit",
-    )];
-    if let Some(hint) = footer_hint {
-        footer.extend([
-            Span::raw(" · "),
-            Span::styled(hint, Style::default().fg(Color::Cyan)),
-        ]);
+fn render_labeled_status(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    label: &str,
+    value: &str,
+    value_style: Style,
+) {
+    let columns = Layout::horizontal([Constraint::Length(10), Constraint::Min(1)]).split(area);
+    render_text(frame, columns[0], label, Style::default().fg(COLOR_MUTED));
+    render_text(frame, columns[1], value, value_style);
+}
+
+fn section_heading(frame: &mut Frame<'_>, area: Rect, text: &str) {
+    render_text(
+        frame,
+        area,
+        text,
+        Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+    );
+}
+
+fn render_text(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
+    if !area.is_empty() {
+        frame.render_widget(Paragraph::new(text).style(style), area);
     }
-    let footer = Paragraph::new(Line::from(footer))
-        .alignment(Alignment::Center)
-        .block(Block::default().borders(Borders::ALL));
-    frame.render_widget(footer, area);
+}
+
+fn render_rule(frame: &mut Frame<'_>, area: Rect) {
+    if !area.is_empty() {
+        frame.render_widget(
+            Paragraph::new("─".repeat(usize::from(area.width)))
+                .style(Style::default().fg(COLOR_RULE)),
+            area,
+        );
+    }
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
+    if area.is_empty() {
+        return;
+    }
+    render_rule(frame, Rect::new(area.x, area.y, area.width, 1));
+    let text = footer_hint.unwrap_or("f correct · h history · c settings · d diagnostics · q quit");
+    frame.render_widget(
+        Paragraph::new(text).style(Style::default().fg(COLOR_MUTED)),
+        Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height.saturating_sub(1),
+        ),
+    );
+}
+
+fn live_motion_status_label(state: &MonitorState, displayed_status: MotionStatus) -> String {
+    dashboard_status_label(state, displayed_status)
+}
+
+fn activity_status_label(status: &ActivityStatus) -> &'static str {
+    match status {
+        ActivityStatus::Active => "Active",
+        ActivityStatus::Inactive => "Away · paused",
+        ActivityStatus::Unavailable(_) => "Unavailable",
+    }
+}
+
+fn activity_style(status: &ActivityStatus) -> Style {
+    match status {
+        ActivityStatus::Active => Style::default().fg(COLOR_GREEN),
+        ActivityStatus::Inactive => Style::default().fg(COLOR_MUTED),
+        ActivityStatus::Unavailable(_) => Style::default().fg(COLOR_AMBER),
+    }
+}
+
+fn inset(area: Rect, horizontal: u16, vertical: u16) -> Rect {
+    Rect::new(
+        area.x.saturating_add(horizontal),
+        area.y.saturating_add(vertical),
+        area.width.saturating_sub(horizontal.saturating_mul(2)),
+        area.height.saturating_sub(vertical.saturating_mul(2)),
+    )
+}
+
+fn row(area: Rect, y: u16) -> Rect {
+    if y >= area.bottom() {
+        Rect::default()
+    } else {
+        Rect::new(area.x, y, area.width, 1)
+    }
 }
 
 pub(super) fn dashboard_status_label(

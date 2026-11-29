@@ -1715,7 +1715,7 @@ mod tests {
     }
 
     #[test]
-    fn extracted_dashboard_keeps_its_existing_content() {
+    fn dashboard_renders_position_activity_and_controls() {
         let backend = ratatui::backend::TestBackend::new(100, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(AppConfig::default());
@@ -1741,7 +1741,13 @@ mod tests {
                     .collect::<String>()
             })
             .collect::<String>();
-        for expected in ["Observing", "Activity", "Today", "SITTING", "f: flip"] {
+        for expected in [
+            "Observing",
+            "TODAY",
+            "SESSION AVERAGES",
+            "SITTING",
+            "f correct",
+        ] {
             assert!(
                 rendered.contains(expected),
                 "missing {expected:?} in dashboard"
