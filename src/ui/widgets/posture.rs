@@ -9,7 +9,6 @@ use ratatui::{
 use crate::domain::DeskPosition;
 
 const ART_WIDTH: usize = 47;
-const STANDING_HEIGHT: usize = 15;
 const FULL_HEIGHT: usize = 19;
 const COMPACT_HEIGHT: usize = 9;
 
@@ -19,6 +18,7 @@ const PERSON_SITTING: Color = Color::Rgb(95, 194, 210);
 const PERSON_STANDING: Color = Color::Rgb(106, 201, 145);
 const EYE_FLAME: Color = Color::Rgb(255, 105, 47);
 const EYE_GOLD: Color = Color::Rgb(255, 192, 71);
+
 #[derive(Clone, Copy)]
 struct Cell {
     symbol: char,
@@ -143,13 +143,7 @@ pub fn render_posture(
     }
 
     let compact = area.height < FULL_HEIGHT as u16;
-    let height = if compact {
-        COMPACT_HEIGHT
-    } else if position == Some(DeskPosition::Standing) {
-        STANDING_HEIGHT
-    } else {
-        FULL_HEIGHT
-    };
+    let height = if compact { COMPACT_HEIGHT } else { FULL_HEIGHT };
     let mut sprite = Sprite::new(ART_WIDTH.min(usize::from(area.width)), height);
     paint_workstation(&mut sprite, position, activity_active, compact);
     let render_area = Rect::new(
@@ -251,13 +245,17 @@ fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bo
             (5, "╰─╯       ╰─╯"),
             (6, "│ ╭─────╮ │"),
             (7, "│ │     │ │"),
-            (8, "╰─┬─────┬─╯"),
-            (9, "  │ │   │ │"),
-            (10, "  │ │   │ │"),
-            (11, "  ╰─╯ ╰─╯"),
-            (12, "  ││   ││"),
-            (13, "╭────╮ ╭────╮"),
-            (14, "╰━━━━╯ ╰━━━━╯"),
+            (8, "│ │     │ │"),
+            (9, "╰─┴─────┴─╯"),
+            (10, "│ │ │ │"),
+            (11, "│ │ │ │"),
+            (12, "│ │ │ │"),
+            (13, "│ │ │ │"),
+            (14, "│ │ │ │"),
+            (15, "╰─╯ ╰─╯"),
+            (16, "││   ││"),
+            (17, "╭────╮ ╭────╮"),
+            (18, "╰━━━━╯ ╰━━━━╯"),
         ],
         (false, false) => &[
             (2, "╭───╮"),
@@ -277,14 +275,14 @@ fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bo
             (18, "╰━━━╯         ╰━━━╯"),
         ],
         (true, true) => &[
-            (0, "◯"),
-            (1, "╭───┘ └───╮"),
-            (2, "╱ │     │ ╲"),
+            (0, "╭───╮"),
+            (1, "│   │"),
+            (2, "╰┐ ┌╯"),
             (3, "╰─╯     ╰─╯"),
             (4, "│ ╭───╮ │"),
             (5, "│ │   │ │"),
             (6, "╰─┬───┬─╯"),
-            (7, "  ││ ││"),
+            (7, "││   ││"),
             (8, "╰━━╯ ╰━━╯"),
         ],
         (false, true) => &[
@@ -333,7 +331,7 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 
     use super::{
-        ART_WIDTH, COMPACT_HEIGHT, FULL_HEIGHT, STANDING_HEIGHT, Sprite, draw_eye,
+        ART_WIDTH, COMPACT_HEIGHT, FULL_HEIGHT, PERSON_SITTING, PERSON_STANDING, Sprite, draw_eye,
         paint_workstation, render_posture,
     };
     use crate::domain::DeskPosition;
@@ -387,7 +385,7 @@ mod tests {
         assert!(sitting.contains("╭──╰────┬────╯──╮"));
         assert!(sitting.contains("│  │    ┃    │  │"));
         assert!(standing.contains("╭───╮"));
-        assert!(standing.contains("│ │   │ │"));
+        assert!(standing.contains("│ │     │ │"));
         assert!(standing.contains("╰━━━━╯"));
         assert!(!sitting.contains("⣰"));
     }
@@ -406,6 +404,7 @@ mod tests {
         assert!(sitting.contains("╰━━╯"));
         assert_ne!(sitting, standing);
         assert!(threshold.contains("◯"));
+        assert!(standing.contains("╭───╮"));
         assert!(standing.contains("╰━━╯"));
         assert!(standing.contains("│ │   │ │"));
     }
@@ -429,7 +428,7 @@ mod tests {
 
     #[test]
     fn poses_are_centered_and_shoes_touch_the_ground() {
-        let mut standing = Sprite::new(ART_WIDTH, STANDING_HEIGHT);
+        let mut standing = Sprite::new(ART_WIDTH, FULL_HEIGHT);
         paint_workstation(&mut standing, Some(DeskPosition::Standing), true, false);
         let mut sitting = Sprite::new(ART_WIDTH, FULL_HEIGHT);
         paint_workstation(&mut sitting, Some(DeskPosition::Sitting), true, false);
@@ -454,6 +453,54 @@ mod tests {
         assert!(standing_desk_row < sitting_desk_row);
 
         let floor = standing.height() - 1;
+        assert_eq!(floor, sitting.height() - 1);
+        assert_eq!(standing.cells[floor][7].symbol, '┻');
+        assert_eq!(sitting.cells[floor][7].symbol, '┻');
+
+        let person_rows = |sprite: &Sprite, color| {
+            sprite
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(row, cells)| {
+                    cells
+                        .iter()
+                        .any(|cell| cell.color == Some(color))
+                        .then_some(row)
+                })
+                .collect::<Vec<_>>()
+        };
+        let standing_person_rows = person_rows(&standing, PERSON_STANDING);
+        let sitting_person_rows = person_rows(&sitting, PERSON_SITTING);
+        assert!(standing_person_rows.len() > sitting_person_rows.len());
+        assert_eq!(standing_person_rows.first(), Some(&0));
+        assert_eq!(sitting_person_rows.first(), Some(&2));
+        assert_eq!(standing_person_rows.last(), Some(&floor));
+        assert_eq!(sitting_person_rows.last(), Some(&floor));
+
+        for (sprite, row) in [(&standing, 0), (&sitting, 2)] {
+            let head_edges = sprite.cells[row]
+                .iter()
+                .enumerate()
+                .filter_map(|(column, cell)| matches!(cell.symbol, '╭' | '╮').then_some(column))
+                .collect::<Vec<_>>();
+            assert_eq!(head_edges[0] + head_edges[1], center * 2);
+        }
+        for &row in &standing_person_rows {
+            let columns = standing.cells[row]
+                .iter()
+                .enumerate()
+                .filter_map(|(column, cell)| {
+                    (cell.color == Some(PERSON_STANDING)).then_some(column)
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                columns
+                    .iter()
+                    .all(|column| columns.contains(&(center * 2 - column)))
+            );
+        }
+
         for column in [center - 6, center + 1] {
             assert_eq!(standing.cells[floor][column].symbol, '╰');
         }
