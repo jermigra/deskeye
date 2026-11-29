@@ -8,18 +8,13 @@ use ratatui::{
     widgets::{Gauge, Paragraph},
 };
 
+use super::theme::{COLOR_AMBER, COLOR_CYAN, COLOR_GREEN, COLOR_MUTED, COLOR_RULE, COLOR_TEXT};
+
 use crate::{
     domain::{DeskPosition, MotionStatus},
     history::DailySummary,
     runtime::{ActivityStatus, MonitorState},
 };
-
-const COLOR_TEXT: Color = Color::Rgb(230, 237, 239);
-const COLOR_MUTED: Color = Color::Rgb(130, 148, 154);
-const COLOR_RULE: Color = Color::Rgb(54, 72, 79);
-const COLOR_CYAN: Color = Color::Rgb(95, 194, 210);
-const COLOR_GREEN: Color = Color::Rgb(112, 204, 151);
-const COLOR_AMBER: Color = Color::Rgb(242, 177, 83);
 
 pub fn render(
     frame: &mut Frame<'_>,
@@ -440,30 +435,12 @@ fn render_text(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
 }
 
 fn render_rule(frame: &mut Frame<'_>, area: Rect) {
-    if !area.is_empty() {
-        frame.render_widget(
-            Paragraph::new("─".repeat(usize::from(area.width)))
-                .style(Style::default().fg(COLOR_RULE)),
-            area,
-        );
-    }
+    super::theme::render_rule(frame, area);
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
-    if area.is_empty() {
-        return;
-    }
-    render_rule(frame, Rect::new(area.x, area.y, area.width, 1));
     let text = footer_hint.unwrap_or("f correct · h history · c settings · d diagnostics · q quit");
-    frame.render_widget(
-        Paragraph::new(text).style(Style::default().fg(COLOR_MUTED)),
-        Rect::new(
-            area.x,
-            area.y.saturating_add(1),
-            area.width,
-            area.height.saturating_sub(1),
-        ),
-    );
+    super::theme::render_footer(frame, area, text);
 }
 
 fn live_motion_status_label(state: &MonitorState, displayed_status: MotionStatus) -> String {
