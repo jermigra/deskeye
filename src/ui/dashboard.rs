@@ -14,12 +14,13 @@ use crate::{
     runtime::MonitorState,
 };
 
-pub(super) fn render(
+pub fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &MonitorState,
     today_summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
+    footer_hint: Option<&str>,
 ) {
     let mut constraints = vec![
         Constraint::Length(3),
@@ -51,7 +52,7 @@ pub(super) fn render(
         (chunks[3], chunks[4])
     };
     render_posture(frame, posture, state);
-    render_footer(frame, footer);
+    render_footer(frame, footer, footer_hint);
 }
 
 fn render_today_summary(frame: &mut Frame<'_>, area: Rect, today_summary: Option<DailySummary>) {
@@ -128,12 +129,19 @@ fn render_posture(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
     );
 }
 
-fn render_footer(frame: &mut Frame<'_>, area: Rect) {
-    let footer = Paragraph::new(Line::from(vec![Span::raw(
+fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
+    let mut footer = vec![Span::raw(
         "f: flip · h: history · c: config · d: diagnostics · q / Esc / Ctrl+C: quit",
-    )]))
-    .alignment(Alignment::Center)
-    .block(Block::default().borders(Borders::ALL));
+    )];
+    if let Some(hint) = footer_hint {
+        footer.extend([
+            Span::raw(" · "),
+            Span::styled(hint, Style::default().fg(Color::Cyan)),
+        ]);
+    }
+    let footer = Paragraph::new(Line::from(footer))
+        .alignment(Alignment::Center)
+        .block(Block::default().borders(Borders::ALL));
     frame.render_widget(footer, area);
 }
 

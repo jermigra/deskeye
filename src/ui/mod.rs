@@ -1,5 +1,5 @@
 mod app;
-pub(super) mod dashboard;
+pub mod dashboard;
 mod widgets;
 
 pub use app::run;

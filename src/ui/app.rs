@@ -702,6 +702,7 @@ impl App {
                 &self.state,
                 self.today_summary,
                 self.displayed_motion_status,
+                None,
             ),
             Screen::Diagnostics => self.render_diagnostics(frame),
             Screen::Config => self.render_config(frame),
