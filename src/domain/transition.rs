@@ -160,9 +160,9 @@ impl TransitionDetector {
         let elapsed = previous_at
             .map(|previous| at.saturating_duration_since(previous))
             .unwrap_or_default();
-        let uncertain_duration = self
-            .uncertain_started_at
-            .map(|started| at.saturating_duration_since(started));
+        let uncertain_started_at = self.uncertain_started_at;
+        let uncertain_duration =
+            uncertain_started_at.map(|started| at.saturating_duration_since(started));
         self.last_reason = None;
         // A single opposing classification is treated as a noisy blip. The
         // interval around it is excluded from elapsed evidence. A second
@@ -245,8 +245,13 @@ impl TransitionDetector {
                         // Brief weak frames are common at low frame rates. Bridge
                         // the gap so stability does not need to restart from zero;
                         // gaps beyond the grace period still discard the candidate.
-                        if let Some(last_stable_at) = self.last_stable_at {
-                            let bridged = at.saturating_duration_since(last_stable_at);
+                        if let (Some(last_stable_at), Some(uncertain_started_at)) =
+                            (self.last_stable_at, uncertain_started_at)
+                        {
+                            // Preserve only the stable evidence before the gap;
+                            // the uncertain interval itself must not advance the timer.
+                            let bridged =
+                                uncertain_started_at.saturating_duration_since(last_stable_at);
                             self.stable_elapsed = self.stable_elapsed.saturating_add(bridged);
                             self.add_confirmation_time(bridged);
                         }
@@ -548,7 +553,10 @@ mod tests {
         );
         detector.observe(MotionObservation::Stable, at(5), current);
         detector.observe(MotionObservation::Insufficient, at(6), current);
-        detector.observe(MotionObservation::Stable, at(7), current);
+        assert_eq!(
+            detector.observe(MotionObservation::Stable, at(7), current),
+            None
+        );
         detector.observe(MotionObservation::Insufficient, at(8), current);
         assert_eq!(
             detector.observe(MotionObservation::Stable, at(9), current),
