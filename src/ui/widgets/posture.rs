@@ -190,8 +190,9 @@ fn draw_desk(sprite: &mut Sprite, top: usize) {
 
 fn draw_chair(sprite: &mut Sprite, desk_row: usize, compact: bool) {
     let center = sprite.center;
-    let left = center.saturating_sub(if compact { 5 } else { 8 });
-    let right = (center + if compact { 5 } else { 8 }).min(sprite.width() - 1);
+    let width = if compact { 3 } else { 8 };
+    let left = center.saturating_sub(width);
+    let right = (center + width).min(sprite.width() - 1);
     let top = desk_row + 1;
     let color = DESK;
 
@@ -206,7 +207,7 @@ fn draw_chair(sprite: &mut Sprite, desk_row: usize, compact: bool) {
         sprite.put(top + 2, right, '╯', color);
         sprite.horizontal(top + 2, left + 1, center - 1, '─', color);
         sprite.horizontal(top + 2, center + 1, right - 1, '─', color);
-        sprite.horizontal(top + 3, center - 4, center + 4, '─', color);
+        sprite.horizontal(top + 3, center - 3, center + 3, '─', color);
         sprite.put(top + 3, center, '│', color);
         return;
     }
@@ -242,6 +243,8 @@ fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bo
         draw_arms(sprite, center, 1, desk_row, color);
         if standing {
             draw_standing_legs(sprite, desk_row, color, true);
+        } else {
+            draw_sitting_legs(sprite, desk_row, color, true);
         }
         return;
     }
@@ -254,6 +257,8 @@ fn draw_person(sprite: &mut Sprite, desk_row: usize, standing: bool, compact: bo
     draw_arms(sprite, center, shoulder_row, desk_row, color);
     if standing {
         draw_standing_legs(sprite, desk_row, color, false);
+    } else {
+        draw_sitting_legs(sprite, desk_row, color, false);
     }
 }
 
@@ -351,11 +356,12 @@ fn draw_standing_legs(sprite: &mut Sprite, desk_row: usize, color: Color, compac
         sprite.put(hip_row, center - 4, '╭', color);
         sprite.horizontal(hip_row, center - 3, center + 3, '─', color);
         sprite.put(hip_row, center + 4, '╮', color);
-        let shoe_row = floor - 1;
-        for row in hip_row + 1..shoe_row {
-            draw_pant_legs(sprite, center, row, row == shoe_row - 1, color, 4);
+        let ankle_row = floor - 1;
+        for row in hip_row + 1..ankle_row {
+            draw_pant_legs(sprite, center, row, row == ankle_row - 2, color, 4);
         }
-        draw_compact_shoes(sprite, center, shoe_row, color);
+        draw_compact_ankles(sprite, center, ankle_row, color, 4);
+        draw_compact_shoes(sprite, center, floor, 6, 1, color);
         return;
     }
 
@@ -369,7 +375,90 @@ fn draw_standing_legs(sprite: &mut Sprite, desk_row: usize, color: Color, compac
         draw_pant_legs(sprite, center, row, row == knee_row, color, 6);
     }
     draw_cuffs(sprite, center, cuff_row, color);
-    draw_shoes(sprite, center, floor - 2, floor - 1, color);
+    draw_full_ankles(sprite, center, cuff_row + 1, color, 6);
+    draw_shoes(sprite, center, floor - 1, floor, 8, 2, color);
+}
+
+fn draw_sitting_legs(sprite: &mut Sprite, desk_row: usize, color: Color, compact: bool) {
+    let center = sprite.center;
+    let floor = sprite.height() - 1;
+    if compact {
+        let hip_row = desk_row + 2;
+        draw_sitting_thighs(sprite, center, hip_row, true, color);
+        draw_compact_ankles(sprite, center, floor - 1, color, 8);
+        draw_compact_shoes(sprite, center, floor, 10, 6, color);
+        return;
+    }
+
+    let hip_row = desk_row + 4;
+    draw_sitting_thighs(sprite, center, hip_row, false, color);
+    draw_sitting_ankles(sprite, center, floor - 2, color);
+    draw_shoes(sprite, center, floor - 1, floor, 10, 5, color);
+}
+
+fn draw_sitting_thighs(
+    sprite: &mut Sprite,
+    center: usize,
+    top: usize,
+    compact: bool,
+    color: Color,
+) {
+    let (outer, inner) = if compact { (8, 4) } else { (8, 3) };
+    sprite.put(top, center - outer, '╭', color);
+    sprite.horizontal(top, center - outer + 1, center - inner - 1, '░', color);
+    sprite.put(top, center - inner, '╮', color);
+    sprite.put(top, center + inner, '╭', color);
+    sprite.horizontal(top, center + inner + 1, center + outer - 1, '░', color);
+    sprite.put(top, center + outer, '╮', color);
+
+    if compact {
+        return;
+    }
+
+    let next = top + 1;
+    sprite.put(next, center - outer, '│', color);
+    sprite.put(next, center - inner, '│', color);
+    sprite.horizontal(next, center - outer + 1, center - inner - 1, '▒', color);
+    sprite.put(next, center + inner, '│', color);
+    sprite.put(next, center + outer, '│', color);
+    sprite.horizontal(next, center + inner + 1, center + outer - 1, '▒', color);
+}
+
+fn draw_compact_ankles(sprite: &mut Sprite, center: usize, row: usize, color: Color, outer: usize) {
+    let inner = outer - 2;
+    for (outside, inside) in [
+        (center - outer, center - inner),
+        (center + inner, center + outer),
+    ] {
+        sprite.put(row, outside, '│', color);
+        sprite.put(row, inside, '│', color);
+        sprite.horizontal(
+            row,
+            outside.min(inside) + 1,
+            outside.max(inside) - 1,
+            '░',
+            color,
+        );
+    }
+}
+
+fn draw_full_ankles(sprite: &mut Sprite, center: usize, row: usize, color: Color, outer: usize) {
+    for (outside, inside) in [
+        (center - outer, center - outer + 2),
+        (center + outer - 2, center + outer),
+    ] {
+        sprite.put(row, outside, '│', color);
+        sprite.horizontal(row, outside + 1, inside - 1, '░', color);
+        sprite.put(row, inside, '│', color);
+    }
+}
+
+fn draw_sitting_ankles(sprite: &mut Sprite, center: usize, row: usize, color: Color) {
+    for (outside, inside) in [(center - 9, center - 6), (center + 6, center + 9)] {
+        sprite.put(row, outside, '│', color);
+        sprite.horizontal(row, outside + 1, inside - 1, '░', color);
+        sprite.put(row, inside, '│', color);
+    }
 }
 
 fn draw_pant_legs(
@@ -398,17 +487,37 @@ fn draw_cuffs(sprite: &mut Sprite, center: usize, row: usize, color: Color) {
     sprite.put(row, center + 6, '╯', color);
 }
 
-fn draw_compact_shoes(sprite: &mut Sprite, center: usize, row: usize, color: Color) {
-    sprite.put(row, center - 6, '╭', color);
-    sprite.horizontal(row, center - 5, center - 2, '━', color);
-    sprite.put(row, center - 1, '╮', color);
-    sprite.put(row, center + 1, '╭', color);
-    sprite.horizontal(row, center + 2, center + 5, '━', color);
-    sprite.put(row, center + 6, '╮', color);
+fn draw_compact_shoes(
+    sprite: &mut Sprite,
+    center: usize,
+    row: usize,
+    outer: usize,
+    inner: usize,
+    color: Color,
+) {
+    for (left, right) in [
+        (center - outer, center - inner),
+        (center + inner, center + outer),
+    ] {
+        sprite.put(row, left, '╰', color);
+        sprite.horizontal(row, left + 1, right - 1, '━', color);
+        sprite.put(row, right, '╯', color);
+    }
 }
 
-fn draw_shoes(sprite: &mut Sprite, center: usize, top: usize, bottom: usize, color: Color) {
-    for (left, right) in [(center - 8, center - 2), (center + 2, center + 8)] {
+fn draw_shoes(
+    sprite: &mut Sprite,
+    center: usize,
+    top: usize,
+    bottom: usize,
+    outer: usize,
+    inner: usize,
+    color: Color,
+) {
+    for (left, right) in [
+        (center - outer, center - inner),
+        (center + inner, center + outer),
+    ] {
         sprite.put(top, left, '╭', color);
         sprite.horizontal(top, left + 1, right - 1, '─', color);
         sprite.put(top, right, '╮', color);
@@ -443,7 +552,9 @@ fn draw_question(sprite: &mut Sprite, desk_row: usize, compact: bool) {
 mod tests {
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
 
-    use super::{ART_WIDTH, COMPACT_HEIGHT, FULL_HEIGHT, Sprite, draw_eye, render_posture};
+    use super::{
+        ART_WIDTH, COMPACT_HEIGHT, FULL_HEIGHT, Sprite, draw_eye, paint_workstation, render_posture,
+    };
     use crate::domain::DeskPosition;
 
     #[test]
@@ -491,6 +602,7 @@ mod tests {
         assert!(sitting.contains("╭───╮"));
         assert!(sitting.contains("╭───────────────╮"));
         assert!(sitting.contains("‹◉›"));
+        assert!(sitting.contains("╰━━━━╯"));
         assert!(standing.contains("░░░░"));
         assert!(standing.contains("▒▒▒▒"));
         assert!(standing.contains("╰━━━━━╯"));
@@ -504,12 +616,13 @@ mod tests {
         let threshold = render_scene_at(72, 17, Some(DeskPosition::Sitting), true);
 
         assert!(sitting.contains("◯"));
-        assert!(sitting.contains("╭─────────╮"));
+        assert!(sitting.contains("╭─────╮"));
         assert!(sitting.contains("╭───────╮"));
         assert!(sitting.contains("‹◉›"));
+        assert!(sitting.contains("╰━━━╯"));
         assert_ne!(sitting, standing);
         assert!(threshold.contains("◯"));
-        assert!(standing.contains("╭━━━━╮"));
+        assert!(standing.contains("╰━━━━╯"));
         assert!(standing.contains("▒▒▒▒"));
     }
 
@@ -527,6 +640,49 @@ mod tests {
             assert_eq!(sprite.cells[eye_row][center + 1].symbol, '›');
             assert_eq!(sprite.cells[desk_row][center].symbol, '┻');
             assert_eq!(sprite.cells[desk_row - 1][center].symbol, '│');
+        }
+    }
+
+    #[test]
+    fn poses_are_centered_and_shoes_touch_the_ground() {
+        let mut standing = Sprite::new(ART_WIDTH, FULL_HEIGHT);
+        paint_workstation(&mut standing, Some(DeskPosition::Standing), true, false);
+        let mut sitting = Sprite::new(ART_WIDTH, FULL_HEIGHT);
+        paint_workstation(&mut sitting, Some(DeskPosition::Sitting), true, false);
+
+        let center = standing.center;
+        let standing_desk_row = standing
+            .cells
+            .iter()
+            .position(|row| row.iter().any(|cell| cell.symbol == '┏'))
+            .unwrap();
+        let sitting_desk_row = sitting
+            .cells
+            .iter()
+            .position(|row| row.iter().any(|cell| cell.symbol == '┏'))
+            .unwrap();
+        let desk_edges = standing.cells[standing_desk_row]
+            .iter()
+            .enumerate()
+            .filter_map(|(column, cell)| matches!(cell.symbol, '┏' | '┓').then_some(column))
+            .collect::<Vec<_>>();
+        assert_eq!(desk_edges[0] + desk_edges[1], center * 2);
+        assert!(standing_desk_row < sitting_desk_row);
+
+        let floor = standing.height() - 1;
+        for column in [center - 8, center + 2] {
+            assert_eq!(standing.cells[floor][column].symbol, '╰');
+        }
+        for column in [center - 2, center + 8] {
+            assert_eq!(standing.cells[floor][column].symbol, '╯');
+        }
+
+        let sitting_floor = sitting.height() - 1;
+        for column in [center - 10, center + 5] {
+            assert_eq!(sitting.cells[sitting_floor][column].symbol, '╰');
+        }
+        for column in [center - 5, center + 10] {
+            assert_eq!(sitting.cells[sitting_floor][column].symbol, '╯');
         }
     }
 
