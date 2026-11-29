@@ -707,7 +707,15 @@ impl App {
             ),
             Screen::Diagnostics => self.render_diagnostics(frame),
             Screen::Config => self.render_config(frame),
-            Screen::History => self.render_history(frame),
+            Screen::History => super::history::render(
+                frame,
+                frame.area(),
+                &self.history_dates,
+                &self.history_summaries,
+                self.history_selected,
+                self.selected_summary,
+                self.clear_history_confirmation,
+            ),
         }
     }
 
@@ -780,110 +788,6 @@ impl App {
                     .title(" DeskEye · Starting position "),
             ),
             area,
-        );
-    }
-
-    fn render_history(&self, frame: &mut ratatui::Frame<'_>) {
-        let chunks = Layout::vertical([
-            Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(5),
-            Constraint::Length(3),
-        ])
-        .split(frame.area());
-        frame.render_widget(
-            Paragraph::new("Daily active desk-position history")
-                .alignment(Alignment::Center)
-                .block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" DeskEye · History "),
-                ),
-            chunks[0],
-        );
-        let visible_days = usize::from(chunks[1].height.saturating_sub(3)).max(1);
-        let first_day = self
-            .history_selected
-            .saturating_sub(visible_days.saturating_sub(1) / 2);
-        let rows = self
-            .history_dates
-            .iter()
-            .enumerate()
-            .skip(first_day)
-            .take(visible_days)
-            .map(|(index, date)| {
-                let summary = self.history_summaries.get(index).copied();
-                let sitting =
-                    summary.map_or_else(|| "—".into(), |s| format_duration(s.sitting_seconds));
-                let standing =
-                    summary.map_or_else(|| "—".into(), |s| format_duration(s.standing_seconds));
-                let percentage = summary
-                    .and_then(DailySummary::standing_percent)
-                    .map_or_else(|| "—".into(), |value| format!("{value}%"));
-                Row::new(vec![
-                    date.format("%Y-%m-%d").to_string(),
-                    sitting,
-                    standing,
-                    percentage,
-                ])
-                .style(if index == self.history_selected {
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default()
-                })
-            });
-        let history = Table::new(
-            rows,
-            [
-                Constraint::Percentage(28),
-                Constraint::Percentage(24),
-                Constraint::Percentage(24),
-                Constraint::Percentage(24),
-            ],
-        )
-        .header(
-            Row::new(["Date", "Sitting", "Standing", "Standing %"])
-                .style(Style::default().add_modifier(Modifier::BOLD)),
-        )
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Recent days "),
-        );
-        frame.render_widget(history, chunks[1]);
-
-        let detail = self.selected_summary.map_or_else(
-            || "Select a day with ↑/↓. No recorded days yet.".to_owned(),
-            |summary| format!(
-                "{}  ·  Sitting {}  ·  Standing {}  ·  Standing {}%\nAverage sitting session: {}  ·  Average standing session: {}",
-                summary.date.format("%A, %B %-d"),
-                format_duration(summary.sitting_seconds),
-                format_duration(summary.standing_seconds),
-                summary.standing_percent().map_or_else(|| "—".into(), |v| format!("{v}")),
-                format_optional_duration(summary.average_sitting_seconds()),
-                format_optional_duration(summary.average_standing_seconds()),
-            ),
-        );
-        frame.render_widget(
-            Paragraph::new(detail).block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Selected day "),
-            ),
-            chunks[2],
-        );
-        let footer = if self.clear_history_confirmation {
-            "Delete all local history? y: confirm · n / Esc: cancel"
-        } else {
-            "↑/↓ select day · x: clear history · Esc: dashboard · q: quit"
-        };
-        frame.render_widget(
-            Paragraph::new(footer)
-                .alignment(Alignment::Center)
-                .block(Block::default().borders(Borders::ALL)),
-            chunks[3],
         );
     }
 
@@ -1711,6 +1615,125 @@ mod tests {
             app.history_dates = vec![chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()];
             app.history_summaries = vec![app.today_summary.unwrap()];
             app.selected_summary = app.today_summary;
+            terminal.draw(|frame| app.render(frame)).unwrap();
+        }
+    }
+
+    #[test]
+    fn history_renders_the_full_width_table_and_selected_day_summary() {
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::History;
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let summary = DailySummary {
+            date,
+            sitting_seconds: 3_600,
+            standing_seconds: 1_800,
+            sitting_sessions: 2,
+            standing_sessions: 1,
+        };
+        app.history_dates = vec![date];
+        app.history_summaries = vec![summary];
+        app.selected_summary = Some(summary);
+
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        let area = terminal.backend().buffer().area;
+        let rendered = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "DeskEye · History",
+            "1 recorded day",
+            "RECENT DAYS",
+            "Standing %",
+            "› Fri, Jan 2",
+            "FRIDAY, JANUARY 2",
+            "TRACKED TIME",
+            "SESSION AVERAGES",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in history view:\n{rendered}"
+            );
+        }
+        assert!(!rendered.contains("┌"));
+        assert!(!rendered.contains("┘"));
+    }
+
+    #[test]
+    fn history_empty_state_renders_without_panels() {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::History;
+
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        let area = terminal.backend().buffer().area;
+        let rendered = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("No recorded days yet."));
+        assert!(rendered.contains("↑/↓ select day"));
+        assert!(!rendered.contains("┌"));
+        assert!(!rendered.contains("┘"));
+    }
+
+    #[test]
+    fn history_clear_confirmation_renders_as_an_emphasized_footer() {
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::History;
+        app.history_dates = vec![chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap()];
+        app.clear_history_confirmation = true;
+
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        let area = terminal.backend().buffer().area;
+        let rendered = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Delete all local history? y: confirm"));
+        assert!(!rendered.contains("↑/↓ select day"));
+    }
+
+    #[test]
+    fn history_layout_renders_at_compact_terminal_sizes() {
+        for (width, height) in [(56, 15), (40, 10)] {
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let mut app = App::new(AppConfig::default());
+            app.screen = Screen::History;
+            let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+            let summary = DailySummary {
+                date,
+                sitting_seconds: 3_600,
+                standing_seconds: 1_800,
+                sitting_sessions: 2,
+                standing_sessions: 1,
+            };
+            app.history_dates = vec![date];
+            app.history_summaries = vec![summary];
+            app.selected_summary = Some(summary);
+
             terminal.draw(|frame| app.render(frame)).unwrap();
         }
     }
