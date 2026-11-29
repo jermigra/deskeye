@@ -209,11 +209,10 @@ than forcing the unload. If the error persists, inspect the virtual device with
 ## Development
 
 The repository is a Cargo workspace: the application is the root package,
-`crates/deskeye-engine` contains image-analysis code, and `tools/dy-report` is a
-developer utility. `tools/deskeye-replay` replays videos through the same
-detection pipeline as the application. The engine crate is an internal implementation boundary, not
-a supported public API. The app currently uses Linux V4L2 camera capture and
-X11 activity detection.
+`crates/deskeye-engine` contains the motion tracker, and `tools/deskeye-replay`
+replays videos through the same detection pipeline as the application. The engine
+crate is an internal implementation boundary, not a supported public API. The app
+currently uses Linux V4L2 camera capture and X11 activity detection.
 
 With Nix installed, enter the development environment with:
 
@@ -227,15 +226,6 @@ Run checks with:
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-```
-
-The `dy-report` developer utility evaluates labeled JPG/JPEG/PNG images; it is
-separate from the DeskEye application interface:
-
-```sh
-cargo run --locked -p dy-report -- \
-  --frames-dir tests/fixtures/local \
-  --output dy-report.csv
 ```
 
 Replay a local video without a camera or X11. Without a scenario, DeskEye prints

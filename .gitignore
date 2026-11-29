@@ -1,6 +1,4 @@
 target/
 .direnv/
 tests/fixtures/local/
-/dy-report.csv
-/dy-filtered-report.csv
 /deskeye-replay-report/

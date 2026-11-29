@@ -1,7 +1,7 @@
 //! Low-cost sparse optical-flow measurements for detecting scene motion.
 //!
 //! This module deliberately reports motion evidence only. It does not infer a
-//! desk position; callers must confirm a stable endpoint against calibration.
+//! desk position; callers apply their own transition rules to this evidence.
 
 use std::collections::VecDeque;
 
