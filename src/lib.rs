@@ -10,4 +10,5 @@ pub mod history;
 pub mod notifications;
 pub mod paths;
 pub mod runtime;
+pub mod suspend;
 pub mod ui;

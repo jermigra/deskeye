@@ -13,6 +13,7 @@ use crate::{
     detection::DetectionSession,
     domain::MotionStatus,
     history::{HistoryStore, default_history_path},
+    suspend::{self, SuspendDetector},
 };
 
 use super::{
@@ -92,7 +93,7 @@ struct Worker {
     open_history_session: Option<i64>,
     last_history_checkpoint: i64,
     last_history_input_at: Option<i64>,
-    previous_activity_sample: Option<(Instant, SystemTime)>,
+    suspend_detector: Box<dyn SuspendDetector>,
     shutdown: bool,
     sitting_reminder_id: u64,
     sitting_reminder_notified: bool,
@@ -106,6 +107,7 @@ struct WorkerSources {
     activity: io::Result<Box<dyn ActivitySource>>,
     history: io::Result<HistoryStore>,
     camera: Arc<dyn CameraBackend>,
+    suspend: Box<dyn SuspendDetector>,
 }
 
 impl Worker {
@@ -128,6 +130,7 @@ impl Worker {
                 activity,
                 history,
                 camera: camera::default_backend(),
+                suspend: suspend::default_detector(),
             },
         )
     }
@@ -189,7 +192,7 @@ impl Worker {
             open_history_session: None,
             last_history_checkpoint: 0,
             last_history_input_at: None,
-            previous_activity_sample: None,
+            suspend_detector: sources.suspend,
             shutdown: false,
             sitting_reminder_id: 0,
             sitting_reminder_notified: false,
@@ -560,18 +563,10 @@ impl Worker {
 
     fn sync_history_activity(&mut self, active: bool, idle: Duration, now: Instant) {
         let system_now = SystemTime::now();
-        if let Some((previous_mono, previous_wall)) = self.previous_activity_sample
-            && let (Some(mono_delta), Ok(wall_delta)) = (
-                now.checked_duration_since(previous_mono),
-                system_now.duration_since(previous_wall),
-            )
-            && wall_delta > mono_delta + Duration::from_secs(10)
-        {
-            // CLOCK_MONOTONIC excludes Linux suspend time. Stop at the last
-            // durable checkpoint rather than counting the resumed gap.
+        if self.suspend_detector.observe(now, system_now) {
+            // Stop at the last durable checkpoint rather than counting the gap.
             self.end_history_session(self.last_history_checkpoint);
         }
-        self.previous_activity_sample = Some((now, system_now));
         let wall_now = system_now
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -815,11 +810,20 @@ mod tests {
                 activity: Err(io::Error::other("test activity unavailable")),
                 history: Err(io::Error::other("test history disabled")),
                 camera: Arc::new(NoCamera),
+                suspend: Box::new(NoSuspend),
             },
         )
     }
 
     struct NoCamera;
+
+    struct NoSuspend;
+
+    impl SuspendDetector for NoSuspend {
+        fn observe(&mut self, _: Instant, _: SystemTime) -> bool {
+            false
+        }
+    }
 
     impl CameraBackend for NoCamera {
         fn available_devices(&self) -> io::Result<Vec<camera::CameraDevice>> {
