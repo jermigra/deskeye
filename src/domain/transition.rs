@@ -526,15 +526,9 @@ mod tests {
             DeskPosition::Sitting,
         );
         detector.observe(MotionObservation::Stable, at(6), DeskPosition::Sitting);
-        assert_eq!(
-            detector.progress(at(6)).stability_elapsed,
-            Duration::ZERO
-        );
+        assert_eq!(detector.progress(at(6)).stability_elapsed, Duration::ZERO);
         detector.observe(MotionObservation::Stable, at(7), DeskPosition::Sitting);
-        assert_eq!(
-            detector.progress(at(7)).stability_elapsed,
-            Duration::ZERO
-        );
+        assert_eq!(detector.progress(at(7)).stability_elapsed, Duration::ZERO);
     }
 
     #[test]
@@ -631,14 +625,21 @@ mod tests {
             (2, MotionDirection::Down),
             (4, MotionDirection::Down),
         ] {
-            detector.observe(MotionObservation::Direction(direction), at(seconds), current);
+            detector.observe(
+                MotionObservation::Direction(direction),
+                at(seconds),
+                current,
+            );
         }
         detector.observe(
             MotionObservation::Direction(MotionDirection::Up),
             at(5),
             current,
         );
-        assert_eq!(detector.progress(at(5)).motion_elapsed, Duration::from_secs(4));
+        assert_eq!(
+            detector.progress(at(5)).motion_elapsed,
+            Duration::from_secs(4)
+        );
         assert_eq!(detector.progress(at(5)).stability_elapsed, Duration::ZERO);
         detector.observe(
             MotionObservation::Direction(MotionDirection::Down),

@@ -1,6 +1,6 @@
 //! Local, privacy-preserving posture history.
 
-use std::{env, io, path::PathBuf};
+use std::{io, path::PathBuf};
 
 use chrono::{Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, params};
@@ -208,12 +208,7 @@ impl HistoryStore {
 }
 
 pub fn default_history_path() -> io::Result<PathBuf> {
-    if let Some(data_home) = env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(data_home).join("deskeye/history.sqlite3"));
-    }
-    env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/share/deskeye/history.sqlite3"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "set XDG_DATA_HOME or HOME"))
+    crate::paths::default_history_path()
 }
 
 pub fn unix_now() -> i64 {

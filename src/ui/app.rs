@@ -618,7 +618,7 @@ impl App {
                     draft.activity.poll_interval = value;
                 }
             }
-            (SettingsTab::User, 0 | 1 | 2) if value <= 1_440 => {
+            (SettingsTab::User, 0..=2) if value <= 1_440 => {
                 if let Some(draft) = &mut self.settings_draft {
                     match self.settings_row {
                         0 => draft.user.sitting_reminder_minutes = value,

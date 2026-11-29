@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    activity::{ActivitySource, X11ActivitySource},
+    activity::{self, ActivitySource},
     camera::{self, CameraCaptureWorker},
     config::{AppConfig, ConfigStore},
     detection::DetectionSession,
@@ -105,13 +105,28 @@ impl Worker {
         commands: Receiver<RuntimeCommand>,
         events: SyncSender<RuntimeEvent>,
     ) -> Self {
+        let activity = activity::default_source();
+        let history = default_history_path().and_then(|path| {
+            HistoryStore::open(path).map_err(|error| io::Error::other(error.to_string()))
+        });
+        Self::with_sources(config, store, commands, events, activity, history)
+    }
+
+    fn with_sources(
+        config: AppConfig,
+        store: ConfigStore,
+        commands: Receiver<RuntimeCommand>,
+        events: SyncSender<RuntimeEvent>,
+        activity: io::Result<Box<dyn ActivitySource>>,
+        history: io::Result<HistoryStore>,
+    ) -> Self {
         let now = Instant::now();
         let detection = DetectionSession::new(
             Duration::from_secs(config.detection.minimum_motion_duration),
             Duration::from_secs(config.detection.stability_duration),
         );
-        let activity = match X11ActivitySource::connect() {
-            Ok(source) => Some(Box::new(source) as Box<dyn ActivitySource>),
+        let activity = match activity {
+            Ok(source) => Some(source),
             Err(error) => {
                 let _ = events.send(RuntimeEvent::Warning(format!(
                     "activity detection unavailable: {error}"
@@ -123,13 +138,11 @@ impl Worker {
             activity: if activity.is_some() {
                 super::ActivityStatus::Active
             } else {
-                super::ActivityStatus::Unavailable("X11 activity detection unavailable".into())
+                super::ActivityStatus::Unavailable("activity detection unavailable".into())
             },
             ..MonitorState::default()
         };
-        let history = match default_history_path().and_then(|path| {
-            HistoryStore::open(path).map_err(|error| io::Error::other(error.to_string()))
-        }) {
+        let history = match history {
             Ok(history) => Some(history),
             Err(error) => {
                 let _ = events.send(RuntimeEvent::Warning(format!(
@@ -763,13 +776,72 @@ fn clear_camera_warning(warning: &mut Option<String>) -> bool {
 mod tests {
     use super::*;
 
+    fn test_worker(
+        config: AppConfig,
+        store: ConfigStore,
+        commands: Receiver<RuntimeCommand>,
+        events: SyncSender<RuntimeEvent>,
+    ) -> Worker {
+        Worker::with_sources(
+            config,
+            store,
+            commands,
+            events,
+            Err(io::Error::other("test activity unavailable")),
+            Err(io::Error::other("test history disabled")),
+        )
+    }
+
+    struct FakeActivity(io::Result<Duration>);
+
+    impl ActivitySource for FakeActivity {
+        fn idle_duration(&mut self) -> io::Result<Duration> {
+            std::mem::replace(&mut self.0, Ok(Duration::ZERO))
+        }
+    }
+
+    #[test]
+    fn activity_polling_handles_idle_active_and_provider_failure() {
+        let (_tx, rx) = mpsc::channel();
+        let (events, _rx) = mpsc::sync_channel(32);
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new(std::env::temp_dir().join("unused-activity-test.toml")),
+            rx,
+            events,
+        );
+        worker.state.activity = super::super::ActivityStatus::Active;
+        for (result, expected) in [
+            (
+                Ok(Duration::from_secs(300)),
+                super::super::ActivityStatus::Inactive,
+            ),
+            (Ok(Duration::ZERO), super::super::ActivityStatus::Active),
+        ] {
+            worker.activity = Some(Box::new(FakeActivity(result)));
+            worker.next_activity_at = Instant::now();
+            worker.process_due_activity();
+            assert_eq!(worker.state.activity, expected);
+        }
+        worker.activity = Some(Box::new(FakeActivity(Err(io::Error::other(
+            "lost activity",
+        )))));
+        worker.next_activity_at = Instant::now();
+        worker.process_due_activity();
+        assert!(worker.activity.is_none());
+        assert!(matches!(
+            worker.state.activity,
+            super::super::ActivityStatus::Unavailable(_)
+        ));
+    }
+
     #[test]
     fn config_apply_rejects_invalid_values_before_persisting() {
         let temp =
             std::env::temp_dir().join(format!("deskeye-runtime-{}.toml", std::process::id()));
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, _event_rx) = mpsc::sync_channel(32);
-        let mut worker = Worker::new(
+        let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new(temp.clone()),
             command_rx,
@@ -806,7 +878,7 @@ mod tests {
         ));
         let (_command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::sync_channel(32);
-        let mut worker = Worker::new(
+        let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new(temp),
             command_rx,
@@ -849,7 +921,7 @@ mod tests {
         ));
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, _event_rx) = mpsc::sync_channel(32);
-        let mut worker = Worker::new(
+        let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new(temp),
             command_rx,

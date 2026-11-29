@@ -1,5 +1,5 @@
 use std::{
-    env, fs, io,
+    fs, io,
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -31,12 +31,7 @@ impl ConfigStore {
 }
 
 pub fn default_config_path() -> io::Result<PathBuf> {
-    if let Some(config_home) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(config_home).join("deskeye/config.toml"));
-    }
-    env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".config/deskeye/config.toml"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "set XDG_CONFIG_HOME or HOME"))
+    crate::paths::default_config_path()
 }
 
 pub fn load(path: &Path) -> io::Result<AppConfig> {
@@ -95,6 +90,7 @@ pub fn save(path: &Path, config: &AppConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
 
     fn temp_path() -> PathBuf {
         env::temp_dir().join(format!(
@@ -115,6 +111,9 @@ mod tests {
         config.user.sitting_reminder_minutes = 0;
         config.user.sitting_reminder_snooze_minutes = 25;
         config.user.daily_standing_goal_minutes = 95;
+        save(&path, &config).unwrap();
+        assert_eq!(load(&path).unwrap(), config);
+        config.camera.device_index = Some(3);
         save(&path, &config).unwrap();
         assert_eq!(load(&path).unwrap(), config);
         fs::remove_file(path).unwrap();
