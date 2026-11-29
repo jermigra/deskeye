@@ -53,7 +53,7 @@ correct the position with `f`. Feedback and bug reports are welcome through
 ## More details
 
 - [Configuration, history, and detection](docs/reference.md)
-- [Sharing a webcam with other apps](docs/reference.md#sharing-a-camera-on-ubuntu)
+- [Sharing a webcam with other apps](docs/camera-sharing.md)
 - [Development and video replay](docs/reference.md#development)
 
 ## License
