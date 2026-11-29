@@ -618,7 +618,7 @@ impl App {
                     draft.activity.poll_interval = value;
                 }
             }
-            (SettingsTab::User, 0 | 1 | 2) if value <= 1_440 => {
+            (SettingsTab::User, 0..=2) if value <= 1_440 => {
                 if let Some(draft) = &mut self.settings_draft {
                     match self.settings_row {
                         0 => draft.user.sitting_reminder_minutes = value,
@@ -696,7 +696,13 @@ impl App {
         match self.screen {
             Screen::Camera => self.render_camera(frame),
             Screen::Position => self.render_position(frame),
-            Screen::Dashboard => self.render_dashboard(frame),
+            Screen::Dashboard => super::dashboard::render(
+                frame,
+                frame.area(),
+                &self.state,
+                self.today_summary,
+                self.displayed_motion_status,
+            ),
             Screen::Diagnostics => self.render_diagnostics(frame),
             Screen::Config => self.render_config(frame),
             Screen::History => self.render_history(frame),
@@ -771,61 +777,6 @@ impl App {
                     .borders(Borders::ALL)
                     .title(" DeskEye · Starting position "),
             ),
-            area,
-        );
-    }
-
-    fn render_dashboard(&self, frame: &mut ratatui::Frame<'_>) {
-        let mut constraints = vec![
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-        ];
-        if self.state.sitting_reminder_active {
-            constraints.push(Constraint::Length(3));
-        }
-        constraints.extend([Constraint::Min(4), Constraint::Length(3)]);
-        let chunks = Layout::vertical(constraints).split(frame.area());
-        self.render_brand(frame, chunks[0]);
-        self.render_motion_status(frame, chunks[1]);
-        self.render_today_summary(frame, chunks[2]);
-        let (posture, footer) = if self.state.sitting_reminder_active {
-            frame.render_widget(
-                Paragraph::new(Span::styled(
-                    "TIME TO STAND UP — raise your desk and stretch",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ))
-                .alignment(Alignment::Center)
-                .block(Block::default().borders(Borders::ALL).title(" Reminder ")),
-                chunks[3],
-            );
-            (chunks[4], chunks[5])
-        } else {
-            (chunks[3], chunks[4])
-        };
-        self.render_posture(frame, posture);
-        self.render_footer(frame, footer);
-    }
-
-    fn render_today_summary(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let summary = self.today_summary;
-        let text = match summary {
-            Some(summary) if summary.sitting_seconds + summary.standing_seconds > 0 => format!(
-                "Today  Sitting {} · Standing {} · Standing {}% · Avg sessions sit {} / stand {}",
-                format_duration(summary.sitting_seconds),
-                format_duration(summary.standing_seconds),
-                summary.standing_percent().unwrap_or(0),
-                format_optional_duration(summary.average_sitting_seconds()),
-                format_optional_duration(summary.average_standing_seconds()),
-            ),
-            _ => "Today  No tracked data yet".into(),
-        };
-        frame.render_widget(
-            Paragraph::new(text)
-                .alignment(Alignment::Center)
-                .block(Block::default().borders(Borders::ALL).title(" Activity ")),
             area,
         );
     }
@@ -1198,19 +1149,6 @@ impl App {
         frame.render_widget(table, history_inner);
     }
 
-    fn render_brand(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                "ＤｅｓｋＥｙｅ",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ))
-            .alignment(ratatui::layout::Alignment::Center),
-            area,
-        );
-    }
-
     fn render_config(&self, frame: &mut ratatui::Frame<'_>) {
         let area = centered(frame.area(), 88, 24);
         let Some(draft) = self.settings_draft.as_ref() else {
@@ -1344,54 +1282,6 @@ impl App {
             area,
         );
     }
-
-    fn render_motion_status(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let status = dashboard_status_label(&self.state, self.displayed_motion_status);
-        let warning = self.state.warning.as_ref();
-        let title = if let Some(warning) = warning {
-            format!(" {status} · {warning} ")
-        } else {
-            format!(" {status} ")
-        };
-        frame.render_widget(
-            Paragraph::new(" ").block(Block::default().borders(Borders::ALL).title(title)),
-            area,
-        );
-    }
-
-    fn render_posture(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let position = self.state.position;
-        let timer = self.state.position_elapsed(Instant::now());
-        let title = match position {
-            Some(position) => format!(
-                " {} · {} ",
-                position.as_str().to_uppercase(),
-                format_elapsed(timer)
-            ),
-            None => " Awaiting initial position ".into(),
-        };
-        let block = Block::default().borders(Borders::ALL).title(title);
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        if inner.is_empty() {
-            return;
-        }
-        super::widgets::render_posture(
-            frame,
-            inner,
-            position,
-            self.state.activity != crate::runtime::ActivityStatus::Inactive,
-        );
-    }
-
-    fn render_footer(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
-        let footer = Paragraph::new(Line::from(vec![Span::raw(
-            "f: flip · h: history · c: config · d: diagnostics · q / Esc / Ctrl+C: quit",
-        )]))
-        .alignment(ratatui::layout::Alignment::Center)
-        .block(Block::default().borders(Borders::ALL));
-        frame.render_widget(footer, area);
-    }
 }
 
 fn debounce_status(
@@ -1414,7 +1304,7 @@ fn debounce_status(
     }
 }
 
-fn format_elapsed(duration: Option<Duration>) -> String {
+pub(super) fn format_elapsed(duration: Option<Duration>) -> String {
     match duration {
         Some(duration) => {
             let minutes = duration.as_secs() / 60;
@@ -1428,7 +1318,7 @@ fn format_elapsed(duration: Option<Duration>) -> String {
     }
 }
 
-fn format_duration(seconds: u64) -> String {
+pub(super) fn format_duration(seconds: u64) -> String {
     let hours = seconds / 3_600;
     let minutes = (seconds % 3_600) / 60;
     if hours > 0 {
@@ -1438,7 +1328,7 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
-fn format_optional_duration(seconds: Option<u64>) -> String {
+pub(super) fn format_optional_duration(seconds: Option<u64>) -> String {
     seconds.map_or_else(|| "—".into(), format_duration)
 }
 
@@ -1446,18 +1336,6 @@ fn position_color(position: DeskPosition) -> Color {
     match position {
         DeskPosition::Sitting => Color::Cyan,
         DeskPosition::Standing => Color::Green,
-    }
-}
-
-fn motion_status_label(status: MotionStatus) -> String {
-    match status {
-        MotionStatus::Observing => "Observing".to_owned(),
-        MotionStatus::InsufficientEvidence => "Uncertain motion evidence".to_owned(),
-        MotionStatus::WaitingForStability(_) => "Waiting for confirmation".to_owned(),
-        MotionStatus::Moving(direction) => match direction.resulting_position() {
-            DeskPosition::Standing => "Desk rising".to_owned(),
-            DeskPosition::Sitting => "Desk lowering".to_owned(),
-        },
     }
 }
 
@@ -1593,14 +1471,6 @@ fn duration_ratio(elapsed: Duration, target: Duration) -> f64 {
     }
 }
 
-fn dashboard_status_label(state: &MonitorState, displayed_status: MotionStatus) -> String {
-    if state.camera_index.is_some() && !state.camera_connected {
-        "Camera disconnected".to_owned()
-    } else {
-        motion_status_label(displayed_status)
-    }
-}
-
 fn format_duration_ms(duration: Option<Duration>) -> String {
     duration
         .map(|duration| format!("{:.1}ms", duration.as_secs_f64() * 1000.0))
@@ -1722,12 +1592,15 @@ mod tests {
     #[test]
     fn uncertain_and_stability_states_are_distinct_from_idle_observation() {
         assert_eq!(
-            motion_status_label(MotionStatus::InsufficientEvidence),
+            super::super::dashboard::motion_status_label(MotionStatus::InsufficientEvidence),
             "Uncertain motion evidence"
         );
-        assert_eq!(motion_status_label(MotionStatus::Observing), "Observing");
         assert_eq!(
-            motion_status_label(MotionStatus::WaitingForStability(
+            super::super::dashboard::motion_status_label(MotionStatus::Observing),
+            "Observing"
+        );
+        assert_eq!(
+            super::super::dashboard::motion_status_label(MotionStatus::WaitingForStability(
                 crate::domain::MotionDirection::Up
             ),),
             "Waiting for confirmation"
@@ -1737,11 +1610,15 @@ mod tests {
     #[test]
     fn live_motion_direction_is_displayed_without_waiting_for_position_confirmation() {
         assert_eq!(
-            motion_status_label(MotionStatus::Moving(crate::domain::MotionDirection::Down),),
+            super::super::dashboard::motion_status_label(MotionStatus::Moving(
+                crate::domain::MotionDirection::Down
+            ),),
             "Desk rising"
         );
         assert_eq!(
-            motion_status_label(MotionStatus::Moving(crate::domain::MotionDirection::Up),),
+            super::super::dashboard::motion_status_label(MotionStatus::Moving(
+                crate::domain::MotionDirection::Up
+            ),),
             "Desk lowering"
         );
     }
@@ -1793,7 +1670,7 @@ mod tests {
             ..MonitorState::default()
         };
         assert_eq!(
-            dashboard_status_label(
+            super::super::dashboard::dashboard_status_label(
                 &state,
                 MotionStatus::Moving(crate::domain::MotionDirection::Down),
             ),
@@ -1833,6 +1710,41 @@ mod tests {
             app.history_summaries = vec![app.today_summary.unwrap()];
             app.selected_summary = app.today_summary;
             terminal.draw(|frame| app.render(frame)).unwrap();
+        }
+    }
+
+    #[test]
+    fn extracted_dashboard_keeps_its_existing_content() {
+        let backend = ratatui::backend::TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::Dashboard;
+        app.state.camera_index = Some(0);
+        app.state.camera_connected = true;
+        app.state.position = Some(DeskPosition::Sitting);
+        app.state.position_since = Some(Instant::now());
+        app.today_summary = Some(DailySummary {
+            date: chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
+            sitting_seconds: 3_600,
+            standing_seconds: 1_800,
+            sitting_sessions: 2,
+            standing_sessions: 1,
+        });
+        terminal.draw(|frame| app.render(frame)).unwrap();
+
+        let area = terminal.backend().buffer().area;
+        let rendered = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<String>();
+        for expected in ["Observing", "Activity", "Today", "SITTING", "f: flip"] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in dashboard"
+            );
         }
     }
 }
