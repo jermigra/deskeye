@@ -113,6 +113,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.camera.device_index = Some(2);
         config.user.sitting_reminder_minutes = 0;
+        config.user.sitting_reminder_snooze_minutes = 25;
         config.user.daily_standing_goal_minutes = 95;
         save(&path, &config).unwrap();
         assert_eq!(load(&path).unwrap(), config);

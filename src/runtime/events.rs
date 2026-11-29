@@ -16,6 +16,10 @@ pub enum RuntimeEvent {
     StateChanged(Box<MonitorState>),
     ConfigurationApplied,
     ConfigurationRejected(String),
+    ReminderNotificationRequested {
+        reminder_id: u64,
+        snooze_minutes: u64,
+    },
     HistoryLoaded {
         today: DailySummary,
         dates: Vec<NaiveDate>,

@@ -95,7 +95,8 @@ impl SettingsTab {
 
     fn count(self) -> usize {
         match self {
-            Self::Camera | Self::Detection | Self::Activity | Self::User => 2,
+            Self::User => 3,
+            Self::Camera | Self::Detection | Self::Activity => 2,
         }
     }
 }
@@ -245,6 +246,16 @@ impl App {
                 self.awaiting_config = false;
                 self.message = None;
                 self.error = Some(message);
+            }
+            RuntimeEvent::ReminderNotificationRequested {
+                reminder_id,
+                snooze_minutes,
+            } => {
+                crate::notifications::show_sitting_reminder(
+                    runtime.command_sender(),
+                    reminder_id,
+                    snooze_minutes,
+                );
             }
             RuntimeEvent::HistoryLoaded {
                 today,
@@ -564,6 +575,17 @@ impl App {
                     );
                 }
             }
+            (SettingsTab::User, 2) => {
+                if let Some(draft) = &mut self.settings_draft {
+                    draft.user.sitting_reminder_snooze_minutes = bounded_step(
+                        draft.user.sitting_reminder_snooze_minutes,
+                        increase,
+                        5,
+                        1,
+                        1_440,
+                    );
+                }
+            }
             _ => {}
         }
         self.discard_confirmation = false;
@@ -596,12 +618,15 @@ impl App {
                     draft.activity.poll_interval = value;
                 }
             }
-            (SettingsTab::User, 0 | 1) if value <= 1_440 => {
+            (SettingsTab::User, 0 | 1 | 2) if value <= 1_440 => {
                 if let Some(draft) = &mut self.settings_draft {
-                    if self.settings_row == 0 {
-                        draft.user.sitting_reminder_minutes = value;
-                    } else {
-                        draft.user.daily_standing_goal_minutes = value;
+                    match self.settings_row {
+                        0 => draft.user.sitting_reminder_minutes = value,
+                        1 => draft.user.daily_standing_goal_minutes = value,
+                        2 if value > 0 => draft.user.sitting_reminder_snooze_minutes = value,
+                        _ => {
+                            self.message = Some("Snooze duration must be at least 1 minute".into())
+                        }
                     }
                 }
             }
@@ -751,19 +776,37 @@ impl App {
     }
 
     fn render_dashboard(&self, frame: &mut ratatui::Frame<'_>) {
-        let chunks = Layout::vertical([
+        let mut constraints = vec![
             Constraint::Length(3),
             Constraint::Length(3),
             Constraint::Length(3),
-            Constraint::Min(4),
-            Constraint::Length(3),
-        ])
-        .split(frame.area());
+        ];
+        if self.state.sitting_reminder_active {
+            constraints.push(Constraint::Length(3));
+        }
+        constraints.extend([Constraint::Min(4), Constraint::Length(3)]);
+        let chunks = Layout::vertical(constraints).split(frame.area());
         self.render_brand(frame, chunks[0]);
         self.render_motion_status(frame, chunks[1]);
         self.render_today_summary(frame, chunks[2]);
-        self.render_posture(frame, chunks[3]);
-        self.render_footer(frame, chunks[4]);
+        let (posture, footer) = if self.state.sitting_reminder_active {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "TIME TO STAND UP — raise your desk and stretch",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .alignment(Alignment::Center)
+                .block(Block::default().borders(Borders::ALL).title(" Reminder ")),
+                chunks[3],
+            );
+            (chunks[4], chunks[5])
+        } else {
+            (chunks[3], chunks[4])
+        };
+        self.render_posture(frame, posture);
+        self.render_footer(frame, footer);
     }
 
     fn render_today_summary(&self, frame: &mut ratatui::Frame<'_>, area: Rect) {
@@ -1238,6 +1281,10 @@ impl App {
                     "Daily standing goal",
                     format_optional_minutes(draft.user.daily_standing_goal_minutes),
                 ),
+                (
+                    "Reminder snooze duration",
+                    format!("{} minutes", draft.user.sitting_reminder_snooze_minutes),
+                ),
             ],
         };
         for (index, (label, value)) in settings.into_iter().enumerate() {
@@ -1653,10 +1700,13 @@ mod tests {
         app.set_numeric_setting(0);
         app.settings_row = 1;
         app.set_numeric_setting(95);
+        app.settings_row = 2;
+        app.set_numeric_setting(20);
 
         let draft = app.settings_draft.unwrap();
         assert_eq!(draft.user.sitting_reminder_minutes, 0);
         assert_eq!(draft.user.daily_standing_goal_minutes, 95);
+        assert_eq!(draft.user.sitting_reminder_snooze_minutes, 20);
         assert_eq!(app.message, None);
     }
 

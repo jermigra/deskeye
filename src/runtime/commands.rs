@@ -10,5 +10,6 @@ pub enum RuntimeCommand {
     LoadHistory(Option<NaiveDate>),
     ClearHistory,
     ApplyConfig(AppConfig),
+    SnoozeReminder { reminder_id: u64 },
     Shutdown,
 }
