@@ -155,7 +155,7 @@ fn render_scene(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
         frame,
         rows[3],
         state.position,
-        state.activity != ActivityStatus::Inactive,
+        state.activity == ActivityStatus::Active,
     );
 }
 
@@ -349,6 +349,7 @@ fn render_gauge(
     frame.render_widget(
         Gauge::default()
             .ratio(ratio)
+            .label(" ")
             .gauge_style(Style::default().fg(COLOR_GREEN).bg(COLOR_RULE))
             .use_unicode(true),
         area,
@@ -505,9 +506,9 @@ fn row(area: Rect, y: u16) -> Rect {
 fn below_scene_heading(area: Rect) -> Rect {
     Rect::new(
         area.x,
-        area.y.saturating_add(2),
+        area.y.saturating_add(3),
         area.width,
-        area.height.saturating_sub(2),
+        area.height.saturating_sub(3),
     )
 }
 

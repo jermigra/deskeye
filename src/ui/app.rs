@@ -1765,6 +1765,6 @@ mod tests {
             .lines()
             .position(|line| line.contains("TODAY"))
             .unwrap();
-        assert_eq!(today_row, your_desk_row + 2);
+        assert_eq!(today_row, your_desk_row + 3);
     }
 }
