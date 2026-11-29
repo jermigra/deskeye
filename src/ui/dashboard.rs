@@ -8,18 +8,15 @@ use ratatui::{
     widgets::{Gauge, Paragraph},
 };
 
+use super::theme;
 use crate::{
     domain::{DeskPosition, MotionStatus},
     history::DailySummary,
     runtime::{ActivityStatus, MonitorState},
 };
 
-const COLOR_TEXT: Color = Color::Rgb(230, 237, 239);
-const COLOR_MUTED: Color = Color::Rgb(130, 148, 154);
-const COLOR_RULE: Color = Color::Rgb(54, 72, 79);
-const COLOR_CYAN: Color = Color::Rgb(95, 194, 210);
-const COLOR_GREEN: Color = Color::Rgb(112, 204, 151);
-const COLOR_AMBER: Color = Color::Rgb(242, 177, 83);
+use theme::{AMBER as COLOR_AMBER, CYAN as COLOR_CYAN, GREEN as COLOR_GREEN};
+use theme::{MUTED as COLOR_MUTED, RULE as COLOR_RULE, TEXT as COLOR_TEXT};
 
 pub fn render(
     frame: &mut Frame<'_>,
@@ -425,28 +422,15 @@ fn render_labeled_status(
 }
 
 fn section_heading(frame: &mut Frame<'_>, area: Rect, text: &str) {
-    render_text(
-        frame,
-        area,
-        text,
-        Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
-    );
+    theme::heading(frame, area, text);
 }
 
 fn render_text(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
-    if !area.is_empty() {
-        frame.render_widget(Paragraph::new(text).style(style), area);
-    }
+    theme::text(frame, area, text, style);
 }
 
 fn render_rule(frame: &mut Frame<'_>, area: Rect) {
-    if !area.is_empty() {
-        frame.render_widget(
-            Paragraph::new("─".repeat(usize::from(area.width)))
-                .style(Style::default().fg(COLOR_RULE)),
-            area,
-        );
-    }
+    theme::rule(frame, area);
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
