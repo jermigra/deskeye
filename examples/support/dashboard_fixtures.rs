@@ -12,6 +12,7 @@ pub struct DashboardFixture {
     pub state: MonitorState,
     pub today: Option<DailySummary>,
     pub displayed_motion: MotionStatus,
+    pub standing_goal_minutes: u64,
 }
 
 pub fn all() -> Vec<DashboardFixture> {
@@ -45,24 +46,28 @@ pub fn all() -> Vec<DashboardFixture> {
             state: state(Some(DeskPosition::Sitting), ActivityStatus::Active),
             today,
             displayed_motion: MotionStatus::Observing,
+            standing_goal_minutes: 60,
         },
         DashboardFixture {
             name: "Standing · stable",
             state: state(Some(DeskPosition::Standing), ActivityStatus::Active),
             today,
             displayed_motion: MotionStatus::Observing,
+            standing_goal_minutes: 60,
         },
         DashboardFixture {
             name: "Desk rising",
             state: rising,
             today,
             displayed_motion: MotionStatus::Moving(MotionDirection::Down),
+            standing_goal_minutes: 60,
         },
         DashboardFixture {
             name: "Away · timer paused",
             state: away,
             today,
             displayed_motion: MotionStatus::Observing,
+            standing_goal_minutes: 60,
         },
         DashboardFixture {
             name: "Activity unavailable",
@@ -72,24 +77,28 @@ pub fn all() -> Vec<DashboardFixture> {
             ),
             today: None,
             displayed_motion: MotionStatus::Observing,
+            standing_goal_minutes: 60,
         },
         DashboardFixture {
             name: "Camera disconnected",
             state: disconnected,
             today,
             displayed_motion: MotionStatus::Observing,
+            standing_goal_minutes: 60,
         },
         DashboardFixture {
             name: "Position not set",
             state: state(None, ActivityStatus::Active),
             today: None,
             displayed_motion: MotionStatus::InsufficientEvidence,
+            standing_goal_minutes: 60,
         },
         DashboardFixture {
             name: "Stand reminder",
             state: reminder,
             today,
             displayed_motion: MotionStatus::Observing,
+            standing_goal_minutes: 60,
         },
     ]
 }

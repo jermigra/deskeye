@@ -47,6 +47,7 @@ fn main() -> io::Result<()> {
                 &fixture.state,
                 fixture.today,
                 fixture.displayed_motion,
+                fixture.standing_goal_minutes,
                 Some(&footer),
             );
         })?;

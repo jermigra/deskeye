@@ -702,6 +702,7 @@ impl App {
                 &self.state,
                 self.today_summary,
                 self.displayed_motion_status,
+                self.config.user.daily_standing_goal_minutes,
                 None,
             ),
             Screen::Diagnostics => self.render_diagnostics(frame),
@@ -1736,9 +1737,10 @@ mod tests {
         let area = terminal.backend().buffer().area;
         let rendered = (area.top()..area.bottom())
             .map(|y| {
-                (area.left()..area.right())
+                let line = (area.left()..area.right())
                     .map(|x| terminal.backend().buffer()[(x, y)].symbol())
-                    .collect::<String>()
+                    .collect::<String>();
+                format!("{line}\n")
             })
             .collect::<String>();
         for expected in [
@@ -1753,5 +1755,16 @@ mod tests {
                 "missing {expected:?} in dashboard"
             );
         }
+        assert_eq!(rendered.matches("Observing").count(), 1);
+        assert!(!rendered.contains("DESK MONITOR"));
+        let your_desk_row = rendered
+            .lines()
+            .position(|line| line.contains("YOUR DESK"))
+            .unwrap();
+        let today_row = rendered
+            .lines()
+            .position(|line| line.contains("TODAY"))
+            .unwrap();
+        assert_eq!(today_row, your_desk_row + 2);
     }
 }

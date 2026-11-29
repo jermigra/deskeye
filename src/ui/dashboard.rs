@@ -27,6 +27,7 @@ pub fn render(
     state: &MonitorState,
     today_summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
+    standing_goal_minutes: u64,
     footer_hint: Option<&str>,
 ) {
     if area.is_empty() {
@@ -44,29 +45,27 @@ pub fn render(
     if content.width >= 96 && content.height >= 16 {
         let columns = Layout::horizontal([Constraint::Percentage(64), Constraint::Percentage(36)])
             .split(content);
-        render_scene(
-            frame,
-            inset(columns[0], 1, 0),
-            state,
-            displayed_motion_status,
-        );
+        render_scene(frame, inset(columns[0], 1, 0), state);
+        let activity_area = inset(columns[1], 1, 0);
         render_activity(
             frame,
-            inset(columns[1], 1, 0),
+            below_scene_heading(activity_area),
             state,
             today_summary,
             displayed_motion_status,
+            standing_goal_minutes,
         );
     } else {
         let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
             .split(content);
-        render_scene(frame, inset(rows[0], 1, 0), state, displayed_motion_status);
+        render_scene(frame, inset(rows[0], 1, 0), state);
         render_compact_activity(
             frame,
             inset(rows[1], 1, 0),
             state,
             today_summary,
             displayed_motion_status,
+            standing_goal_minutes,
         );
     }
     render_footer(frame, chunks[2], footer_hint);
@@ -79,13 +78,10 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
     let top = Rect::new(area.x, area.y, area.width, 1);
     let brand = Layout::horizontal([Constraint::Min(1), Constraint::Length(22)]).split(top);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                "DESKEYE",
-                Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  /  DESK MONITOR", Style::default().fg(COLOR_MUTED)),
-        ])),
+        Paragraph::new(Line::from(vec![Span::styled(
+            "DeskEye",
+            Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+        )])),
         brand[0],
     );
     let (indicator, color) = if state.camera_index.is_some() && !state.camera_connected {
@@ -116,17 +112,11 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
     }
 }
 
-fn render_scene(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &MonitorState,
-    displayed_motion_status: MotionStatus,
-) {
+fn render_scene(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
     if area.is_empty() {
         return;
     }
     let rows = Layout::vertical([
-        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -160,15 +150,10 @@ fn render_scene(
             .style(Style::default().fg(COLOR_TEXT)),
         position_line[1],
     );
-    frame.render_widget(
-        Paragraph::new(live_motion_status_label(state, displayed_motion_status))
-            .style(Style::default().fg(COLOR_MUTED)),
-        rows[2],
-    );
-    render_rule(frame, rows[3]);
+    render_rule(frame, rows[2]);
     super::widgets::render_posture(
         frame,
-        rows[4],
+        rows[3],
         state.position,
         state.activity != ActivityStatus::Inactive,
     );
@@ -180,6 +165,7 @@ fn render_activity(
     state: &MonitorState,
     summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
+    standing_goal_minutes: u64,
 ) {
     if area.is_empty() {
         return;
@@ -216,8 +202,8 @@ fn render_activity(
         summary.map(|item| item.standing_seconds),
         COLOR_GREEN,
     );
-    render_gauge(frame, rows[3], summary);
-    render_balance(frame, rows[4], summary);
+    render_gauge(frame, rows[3], summary, standing_goal_minutes);
+    render_goal_progress(frame, rows[4], summary, standing_goal_minutes);
     section_heading(frame, rows[6], "SESSION AVERAGES");
     render_optional_metric(
         frame,
@@ -250,6 +236,7 @@ fn render_compact_activity(
     state: &MonitorState,
     summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
+    standing_goal_minutes: u64,
 ) {
     if area.is_empty() {
         return;
@@ -274,9 +261,9 @@ fn render_compact_activity(
         Style::default().fg(COLOR_TEXT),
     );
     y = y.saturating_add(1);
-    render_gauge(frame, row(area, y), summary);
+    render_gauge(frame, row(area, y), summary, standing_goal_minutes);
     y = y.saturating_add(1);
-    render_balance(frame, row(area, y), summary);
+    render_goal_progress(frame, row(area, y), summary, standing_goal_minutes);
     y = y.saturating_add(1);
     let averages = summary.map_or_else(
         || "Average sessions  —".to_owned(),
@@ -298,18 +285,19 @@ fn render_compact_activity(
     render_text(
         frame,
         row(area, y),
-        &format!("ACTIVITY  {}", activity_status_label(&state.activity)),
-        activity_style(&state.activity),
+        "LIVE STATUS",
+        Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
     );
     y = y.saturating_add(1);
     render_text(
         frame,
         row(area, y),
         &format!(
-            "MOTION  {}",
+            "Activity: {} · Motion: {}",
+            activity_status_label(&state.activity),
             live_motion_status_label(state, displayed_motion_status)
         ),
-        Style::default().fg(COLOR_MUTED),
+        activity_style(&state.activity),
     );
 }
 
@@ -347,10 +335,17 @@ fn render_optional_metric(
     );
 }
 
-fn render_gauge(frame: &mut Frame<'_>, area: Rect, summary: Option<DailySummary>) {
-    let ratio = summary
-        .and_then(DailySummary::standing_percent)
-        .map_or(0.0, |percent| f64::from(percent) / 100.0);
+fn render_gauge(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    summary: Option<DailySummary>,
+    standing_goal_minutes: u64,
+) {
+    if standing_goal_minutes == 0 || summary.is_none() {
+        return;
+    }
+    let ratio =
+        goal_progress(summary, standing_goal_minutes).map_or(0.0, |progress| progress.ratio);
     frame.render_widget(
         Gauge::default()
             .ratio(ratio)
@@ -360,14 +355,50 @@ fn render_gauge(frame: &mut Frame<'_>, area: Rect, summary: Option<DailySummary>
     );
 }
 
-fn render_balance(frame: &mut Frame<'_>, area: Rect, summary: Option<DailySummary>) {
-    let text = summary
-        .and_then(DailySummary::standing_percent)
-        .map_or_else(
-            || "Standing — · Sitting —".to_owned(),
-            |standing| format!("Standing {standing}% · Sitting {}%", 100 - standing),
-        );
+fn render_goal_progress(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    summary: Option<DailySummary>,
+    standing_goal_minutes: u64,
+) {
+    let text = match (summary, standing_goal_minutes) {
+        (_, 0) => "Standing goal off".to_owned(),
+        (None, _) => "Goal progress unavailable".to_owned(),
+        (Some(_), goal) => goal_progress(summary, goal).map_or_else(
+            || "Goal progress unavailable".to_owned(),
+            |progress| {
+                format!(
+                    "{} / {} · {}% of goal",
+                    super::app::format_duration(progress.standing_seconds),
+                    super::app::format_duration(progress.goal_seconds),
+                    progress.percent,
+                )
+            },
+        ),
+    };
     render_text(frame, area, &text, Style::default().fg(COLOR_MUTED));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GoalProgress {
+    standing_seconds: u64,
+    goal_seconds: u64,
+    ratio: f64,
+    percent: u8,
+}
+
+fn goal_progress(summary: Option<DailySummary>, goal_minutes: u64) -> Option<GoalProgress> {
+    let summary = summary?;
+    let goal_seconds = goal_minutes
+        .checked_mul(60)
+        .filter(|seconds| *seconds > 0)?;
+    let ratio = (summary.standing_seconds as f64 / goal_seconds as f64).clamp(0.0, 1.0);
+    Some(GoalProgress {
+        standing_seconds: summary.standing_seconds,
+        goal_seconds,
+        ratio,
+        percent: (ratio * 100.0).round() as u8,
+    })
 }
 
 fn render_activity_state(frame: &mut Frame<'_>, area: Rect, status: &ActivityStatus) {
@@ -471,6 +502,15 @@ fn row(area: Rect, y: u16) -> Rect {
     }
 }
 
+fn below_scene_heading(area: Rect) -> Rect {
+    Rect::new(
+        area.x,
+        area.y.saturating_add(2),
+        area.width,
+        area.height.saturating_sub(2),
+    )
+}
+
 pub(super) fn dashboard_status_label(
     state: &MonitorState,
     displayed_status: MotionStatus,
@@ -491,5 +531,37 @@ pub(super) fn motion_status_label(status: MotionStatus) -> String {
             DeskPosition::Standing => "Desk rising".to_owned(),
             DeskPosition::Sitting => "Desk lowering".to_owned(),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DailySummary, goal_progress};
+    use chrono::NaiveDate;
+
+    fn summary(standing_seconds: u64) -> DailySummary {
+        DailySummary {
+            date: NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
+            standing_seconds,
+            ..DailySummary::default()
+        }
+    }
+
+    #[test]
+    fn progress_bar_is_measured_against_the_configured_standing_goal() {
+        let progress = goal_progress(Some(summary(24 * 60)), 60).unwrap();
+        assert_eq!(progress.standing_seconds, 24 * 60);
+        assert_eq!(progress.goal_seconds, 60 * 60);
+        assert_eq!(progress.percent, 40);
+        assert!((progress.ratio - 0.4).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn goal_progress_caps_at_one_hundred_percent_and_handles_unavailable_data() {
+        let progress = goal_progress(Some(summary(90 * 60)), 60).unwrap();
+        assert_eq!(progress.percent, 100);
+        assert_eq!(progress.ratio, 1.0);
+        assert!(goal_progress(Some(summary(0)), 0).is_none());
+        assert!(goal_progress(None, 60).is_none());
     }
 }
