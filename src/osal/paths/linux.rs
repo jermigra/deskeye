@@ -1,23 +1,29 @@
 use std::{env, ffi::OsStr, io, path::PathBuf};
 
-pub fn default_config_path() -> io::Result<PathBuf> {
-    resolve(
-        env::var_os("XDG_CONFIG_HOME").as_deref(),
-        env::var_os("HOME").as_deref(),
-        ".config",
-        "config.toml",
-        "XDG_CONFIG_HOME",
-    )
-}
+use super::PathProvider;
 
-pub fn default_history_path() -> io::Result<PathBuf> {
-    resolve(
-        env::var_os("XDG_DATA_HOME").as_deref(),
-        env::var_os("HOME").as_deref(),
-        ".local/share",
-        "history.sqlite3",
-        "XDG_DATA_HOME",
-    )
+pub(crate) struct LinuxPathProvider;
+
+impl PathProvider for LinuxPathProvider {
+    fn config_path(&self) -> io::Result<PathBuf> {
+        resolve(
+            env::var_os("XDG_CONFIG_HOME").as_deref(),
+            env::var_os("HOME").as_deref(),
+            ".config",
+            "config.toml",
+            "XDG_CONFIG_HOME",
+        )
+    }
+
+    fn history_path(&self) -> io::Result<PathBuf> {
+        resolve(
+            env::var_os("XDG_DATA_HOME").as_deref(),
+            env::var_os("HOME").as_deref(),
+            ".local/share",
+            "history.sqlite3",
+            "XDG_DATA_HOME",
+        )
+    }
 }
 
 fn resolve(

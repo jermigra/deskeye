@@ -5,7 +5,7 @@ use super::SuspendDetector;
 /// Linux CLOCK_MONOTONIC excludes suspend time. A wall-clock jump can also
 /// trigger this heuristic; it is not a native suspend/resume event source.
 #[derive(Default)]
-pub(super) struct LinuxSuspendDetector {
+pub(crate) struct LinuxSuspendDetector {
     previous: Option<(Instant, SystemTime)>,
 }
 

@@ -1,16 +1,9 @@
-//! Platform-specific desktop activity providers.
+//! Compatibility facade for the OSAL activity provider.
 
-mod x11;
-
-use std::{io, time::Duration};
-
-pub use x11::X11ActivitySource;
-
-pub trait ActivitySource: Send {
-    fn idle_duration(&mut self) -> io::Result<Duration>;
-}
+pub use crate::osal::activity::ActivitySource;
+use std::io;
 
 /// Connect to the currently supported desktop activity backend (Linux/X11).
 pub fn default_source() -> io::Result<Box<dyn ActivitySource>> {
-    X11ActivitySource::connect().map(|source| Box::new(source) as Box<dyn ActivitySource>)
+    crate::osal::activity_source()
 }

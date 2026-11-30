@@ -1,32 +1,14 @@
-//! Desktop notification delivery for sitting reminders.
-
-mod linux;
+//! Application adapter for OSAL desktop notifications.
 
 use std::{io, sync::mpsc::Sender};
 
+pub use crate::osal::notifications::{
+    ActionHandler, NotificationAction, Notifier, ReminderNotification,
+};
 use crate::runtime::commands::RuntimeCommand;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReminderNotification {
-    pub reminder_id: u64,
-    pub snooze_minutes: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NotificationAction {
-    Snooze,
-}
-
-pub type ActionHandler = Box<dyn Fn(NotificationAction) + Send + 'static>;
-
-/// Delivery must not block the caller. Actions are optional: a notification
-/// service may display a reminder without supporting interactive buttons.
-pub trait Notifier: Send + Sync {
-    fn show(&self, request: ReminderNotification, on_action: ActionHandler) -> io::Result<()>;
-}
-
 pub fn default_notifier() -> Box<dyn Notifier> {
-    Box::new(linux::LinuxNotifier)
+    crate::osal::notifier()
 }
 
 /// Keep desktop delivery optional and translate generic actions to application

@@ -1,6 +1,4 @@
-//! Camera contracts and shared continuous capture, with a Linux V4L2 backend.
-
-mod v4l2;
+//! Shared camera capture orchestration.
 
 use std::{
     io,
@@ -9,60 +7,13 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
 };
 
-use opencv::core::Mat;
-
-/// Device discovery and stream creation. The capture thread calls `open` so
-/// native camera handles never have to move between threads.
-pub trait CameraBackend: Send + Sync {
-    fn available_devices(&self) -> io::Result<Vec<CameraDevice>>;
-    fn open(&self, device_index: i32, requested_fps: u32) -> io::Result<Box<dyn FrameSource>>;
-}
-
-/// A stream owned exclusively by its capture thread. Reads must return for
-/// cooperative shutdown; the worker cannot interrupt a blocked native read.
-pub trait FrameSource {
-    fn read(&mut self) -> io::Result<CapturedFrame>;
-    fn dimensions(&self) -> (i32, i32);
-}
-
+pub use crate::osal::camera::{
+    CameraBackend, CameraCaptureStatus, CameraDevice, CapturedFrame, FrameSource,
+};
 pub fn default_backend() -> Arc<dyn CameraBackend> {
-    Arc::new(v4l2::V4l2Backend)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CameraDevice {
-    pub index: i32,
-}
-
-impl CameraDevice {
-    pub fn label(self) -> String {
-        format!("Camera {}", self.index)
-    }
-}
-
-#[derive(Debug)]
-pub struct CapturedFrame {
-    pub image: Mat,
-    /// Local monotonic time when `read` completed, not sensor exposure time.
-    pub received_at: Instant,
-    pub sequence: u64,
-    pub read_duration: Duration,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CameraCaptureStatus {
-    pub connected: bool,
-    pub running: bool,
-    pub error: Option<String>,
-    pub dimensions: Option<(i32, i32)>,
-    pub received_frames: u64,
-    pub replaced_frames: u64,
-    pub last_received_at: Option<Instant>,
-    pub measured_interval: Option<Duration>,
-    pub last_read_duration: Option<Duration>,
+    crate::osal::camera_backend()
 }
 
 /// Continuously drains the camera and keeps only its newest frame.
@@ -207,6 +158,8 @@ pub fn available_devices() -> io::Result<Vec<CameraDevice>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opencv::core::Mat;
+    use std::time::{Duration, Instant};
 
     struct FakeBackend {
         parent: thread::ThreadId,

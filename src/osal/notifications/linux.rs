@@ -6,7 +6,7 @@ use notify_rust::{Notification, Timeout};
 
 use super::{ActionHandler, NotificationAction, Notifier, ReminderNotification};
 
-pub(super) struct LinuxNotifier;
+pub(crate) struct LinuxNotifier;
 
 impl Notifier for LinuxNotifier {
     fn show(&self, request: ReminderNotification, on_action: ActionHandler) -> io::Result<()> {

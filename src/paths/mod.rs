@@ -1,5 +1,9 @@
-//! Default application locations. Storage formats and I/O belong to their consumers.
+//! Compatibility facade for application paths provided by the OSAL.
 
-mod linux;
+pub fn default_config_path() -> std::io::Result<std::path::PathBuf> {
+    crate::osal::default_config_path()
+}
 
-pub use linux::{default_config_path, default_history_path};
+pub fn default_history_path() -> std::io::Result<std::path::PathBuf> {
+    crate::osal::default_history_path()
+}

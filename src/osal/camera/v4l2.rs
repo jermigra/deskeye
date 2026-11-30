@@ -10,7 +10,7 @@ use opencv::{
 
 use super::{CameraBackend, CameraDevice, CapturedFrame, FrameSource};
 
-pub(super) struct V4l2Backend;
+pub(crate) struct V4l2Backend;
 
 impl CameraBackend for V4l2Backend {
     fn available_devices(&self) -> io::Result<Vec<CameraDevice>> {
