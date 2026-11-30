@@ -1,7 +1,8 @@
 mod app;
 pub mod dashboard;
+pub mod diagnostics;
 mod history;
-mod theme;
+pub(crate) mod theme;
 mod widgets;
 
 pub use app::run;

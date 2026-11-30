@@ -12,7 +12,8 @@ use crate::history::DailySummary;
 use super::{
     app::{format_duration, format_optional_duration},
     theme::{
-        COLOR_AMBER, COLOR_CYAN, COLOR_GREEN, COLOR_MUTED, COLOR_TEXT, render_footer, render_rule,
+        AMBER as COLOR_AMBER, CYAN as COLOR_CYAN, GREEN as COLOR_GREEN, MUTED as COLOR_MUTED,
+        TEXT as COLOR_TEXT, footer as render_footer, rule as render_rule, text as render_text,
     },
 };
 
@@ -401,12 +402,6 @@ fn render_history_footer(frame: &mut Frame<'_>, area: Rect, clear_confirmation: 
             "↑/↓ select day · x: clear history · Esc: dashboard · q: quit"
         };
         render_footer(frame, area, hint);
-    }
-}
-
-fn render_text(frame: &mut Frame<'_>, area: Rect, text: &str, style: Style) {
-    if !area.is_empty() {
-        frame.render_widget(Paragraph::new(text).style(style), area);
     }
 }
 
