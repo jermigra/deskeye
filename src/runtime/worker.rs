@@ -7,13 +7,12 @@ use std::{
 };
 
 use crate::{
-    activity::{self, ActivitySource},
-    camera::{self, CameraBackend, CameraCaptureWorker},
+    camera::CameraCaptureWorker,
     config::{AppConfig, ConfigStore},
     detection::DetectionSession,
     domain::MotionStatus,
-    history::{HistoryStore, default_history_path},
-    suspend::{self, SuspendDetector},
+    history::HistoryStore,
+    osal::{self, activity::ActivitySource, camera::CameraBackend, suspend::SuspendDetector},
 };
 
 use super::{
@@ -117,8 +116,8 @@ impl Worker {
         commands: Receiver<RuntimeCommand>,
         events: SyncSender<RuntimeEvent>,
     ) -> Self {
-        let activity = activity::default_source();
-        let history = default_history_path().and_then(|path| {
+        let activity = osal::activity_source();
+        let history = osal::default_history_path().and_then(|path| {
             HistoryStore::open(path).map_err(|error| io::Error::other(error.to_string()))
         });
         Self::with_sources(
@@ -129,8 +128,8 @@ impl Worker {
             WorkerSources {
                 activity,
                 history,
-                camera: camera::default_backend(),
-                suspend: suspend::default_detector(),
+                camera: osal::camera_backend(),
+                suspend: osal::suspend_detector(),
             },
         )
     }
@@ -799,8 +798,9 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
-    use crate::notifications::{
-        self, ActionHandler, NotificationAction, Notifier, ReminderNotification,
+    use crate::osal::{
+        camera,
+        notifications::{ActionHandler, NotificationAction, Notifier, ReminderNotification},
     };
 
     fn test_worker(
@@ -1068,7 +1068,9 @@ mod tests {
             fail: true,
             action: Mutex::new(None),
         };
-        assert!(notifications::show_with_notifier(&failed, commands.clone(), request).is_err());
+        assert!(
+            crate::notifications::show_with_notifier(&failed, commands.clone(), request).is_err()
+        );
         assert!(worker.state.sitting_reminder_active);
         assert!(worker.commands.try_recv().is_err());
 
@@ -1076,7 +1078,7 @@ mod tests {
             fail: false,
             action: Mutex::new(None),
         };
-        notifications::show_with_notifier(&notifier, commands, request).unwrap();
+        crate::notifications::show_with_notifier(&notifier, commands, request).unwrap();
         let callback = notifier.action.lock().unwrap().take().unwrap();
         callback(NotificationAction::Snooze);
         let command = worker.commands.try_recv().unwrap();

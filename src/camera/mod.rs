@@ -9,12 +9,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-pub use crate::osal::camera::{
-    CameraBackend, CameraCaptureStatus, CameraDevice, CapturedFrame, FrameSource,
-};
-pub fn default_backend() -> Arc<dyn CameraBackend> {
-    crate::osal::camera_backend()
-}
+use crate::osal::camera::{CameraBackend, CameraCaptureStatus, CapturedFrame};
 
 /// Continuously drains the camera and keeps only its newest frame.
 /// The camera is opened and owned entirely by the capture thread.
@@ -27,7 +22,7 @@ pub struct CameraCaptureWorker {
 
 impl CameraCaptureWorker {
     pub fn start(device_index: i32, requested_fps: u32) -> io::Result<Self> {
-        Self::start_with_backend(device_index, requested_fps, default_backend())
+        Self::start_with_backend(device_index, requested_fps, crate::osal::camera_backend())
     }
 
     pub fn start_with_backend(
@@ -151,13 +146,10 @@ fn replace_latest(latest: &Mutex<Option<CapturedFrame>>, frame: CapturedFrame) -
     lock(latest).replace(frame).is_some()
 }
 
-pub fn available_devices() -> io::Result<Vec<CameraDevice>> {
-    default_backend().available_devices()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osal::camera::{CameraDevice, FrameSource};
     use opencv::core::Mat;
     use std::time::{Duration, Instant};
 

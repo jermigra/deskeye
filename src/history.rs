@@ -208,7 +208,7 @@ impl HistoryStore {
 }
 
 pub fn default_history_path() -> io::Result<PathBuf> {
-    crate::paths::default_history_path()
+    crate::osal::default_history_path()
 }
 
 pub fn unix_now() -> i64 {

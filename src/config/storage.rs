@@ -31,7 +31,7 @@ impl ConfigStore {
 }
 
 pub fn default_config_path() -> io::Result<PathBuf> {
-    crate::paths::default_config_path()
+    crate::osal::default_config_path()
 }
 
 pub fn load(path: &Path) -> io::Result<AppConfig> {

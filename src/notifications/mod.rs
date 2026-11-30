@@ -2,9 +2,7 @@
 
 use std::{io, sync::mpsc::Sender};
 
-pub use crate::osal::notifications::{
-    ActionHandler, NotificationAction, Notifier, ReminderNotification,
-};
+use crate::osal::notifications::{NotificationAction, Notifier, ReminderNotification};
 use crate::runtime::commands::RuntimeCommand;
 
 pub fn default_notifier() -> Box<dyn Notifier> {
@@ -48,6 +46,7 @@ pub(crate) fn show_with_notifier(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osal::notifications::ActionHandler;
     use std::sync::{Mutex, mpsc};
 
     struct FakeNotifier {

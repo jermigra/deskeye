@@ -21,11 +21,11 @@ use ratatui::{
 };
 
 use crate::{
-    camera::CameraDevice,
     config::AppConfig,
     detection::MotionReason,
     domain::{DeskPosition, MotionDirection, MotionObservation, MotionStatus, TransitionReason},
     history::DailySummary,
+    osal::camera::CameraDevice,
     runtime::{
         MonitorRuntime, MonitorState, OBSERVATION_HISTORY_WINDOW, RuntimeEvent,
         commands::RuntimeCommand,
