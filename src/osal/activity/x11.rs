@@ -7,13 +7,13 @@ use x11rb::{
 
 use super::ActivitySource;
 
-pub struct X11ActivitySource {
+pub(crate) struct X11ActivitySource {
     connection: RustConnection,
     root: u32,
 }
 
 impl X11ActivitySource {
-    pub fn connect() -> io::Result<Self> {
+    pub(crate) fn connect() -> io::Result<Self> {
         let (connection, screen_num) = x11rb::connect(None).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::NotConnected,

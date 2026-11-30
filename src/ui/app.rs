@@ -20,10 +20,10 @@ use ratatui::{
 };
 
 use crate::{
-    camera::CameraDevice,
     config::AppConfig,
     domain::{DeskPosition, MotionStatus},
     history::DailySummary,
+    osal::camera::CameraDevice,
     runtime::{MonitorRuntime, MonitorState, RuntimeEvent, commands::RuntimeCommand},
 };
 

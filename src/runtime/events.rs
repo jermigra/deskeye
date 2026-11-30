@@ -1,5 +1,5 @@
-use crate::camera::CameraDevice;
 use crate::history::DailySummary;
+use crate::osal::camera::CameraDevice;
 use chrono::NaiveDate;
 
 use super::MonitorState;
