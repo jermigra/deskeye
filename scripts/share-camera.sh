@@ -85,7 +85,7 @@ if $dry_run; then
 fi
 
 [[ $(uname -s) == Linux ]] || die 'Camera sharing requires Linux.'
-for dependency in ffmpeg v4l2-ctl sudo modprobe lsmod fuser; do
+for dependency in ffmpeg v4l2-ctl sudo modprobe lsmod fuser chown; do
     command -v "$dependency" >/dev/null 2>&1 ||
         die "Missing $dependency. Install it first; see docs/camera-sharing.md."
 done
@@ -205,10 +205,14 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-output_info=$(v4l2-ctl --device="$output" --info) ||
+output_info=$(sudo v4l2-ctl --device="$output" --info) ||
     die "Cannot inspect $output after loading v4l2loopback."
 [[ ${output_info,,} =~ driver[[:space:]]+name[[:space:]]*:[[:space:]]*v4l2[[:space:]]+loopback ]] ||
     die "Output $output is not a v4l2loopback device. Refusing to write to it."
+sudo chown "$UID" "$output" ||
+    die "Could not grant your user access to $output."
+v4l2-ctl --device="$output" --info >/dev/null ||
+    die "Cannot access $output as your user after setting its ownership."
 
 printf 'Sharing %s through %s. Select the virtual camera in both apps.\n' "$input" "$output"
 printf 'Keep this terminal open; press Ctrl+C to stop.\n'

@@ -45,10 +45,10 @@ uses MJPEG (`MJPG`), 1280×720, at 30 FPS by default:
 bash scripts/share-camera.sh --input /dev/video0 --output /dev/video10
 ```
 
-The helper asks for administrator access to reload `v4l2loopback`, then runs
-FFmpeg as your normal user. Keep the terminal open and select **Shared Webcam**
-(index `10`) in DeskEye and your other app. With `exclusive_caps=1`, it may only
-appear after the relay starts.
+The helper asks for administrator access to reload `v4l2loopback` and assign the
+temporary device to your user; FFmpeg still runs unprivileged. Keep the terminal
+open and select **Shared Webcam** (index `10`) in DeskEye and your other app.
+With `exclusive_caps=1`, it may only appear after the relay starts.
 
 The helper refuses to reload the module if it finds another loopback device or
 an app already using the selected camera. Unloading removes every virtual camera

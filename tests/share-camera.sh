@@ -9,6 +9,7 @@ trap 'rm -rf -- "$temp"' EXIT
 mkdir -p "$temp/bin" "$temp/empty-bin"
 export SHARE_CAMERA_TEST_FFMPEG_LOG=$temp/ffmpeg-args
 export SHARE_CAMERA_TEST_MODPROBE_LOG=$temp/modprobe-args
+export SHARE_CAMERA_TEST_CHOWN_LOG=$temp/chown-args
 
 cat > "$temp/bin/uname" <<'EOF'
 #!/bin/sh
@@ -32,6 +33,10 @@ cat > "$temp/bin/modprobe" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$SHARE_CAMERA_TEST_MODPROBE_LOG"
 exit "${SHARE_CAMERA_TEST_MODPROBE_EXIT:-0}"
+EOF
+cat > "$temp/bin/chown" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$SHARE_CAMERA_TEST_CHOWN_LOG"
 EOF
 cat > "$temp/bin/fuser" <<'EOF'
 #!/bin/sh
@@ -128,8 +133,20 @@ expect_modprobe() {
     checks=$((checks + 1))
 }
 
+expect_chown() {
+    local actual expected
+    actual=$(cat "$SHARE_CAMERA_TEST_CHOWN_LOG")
+    printf -v expected '%s\n' "$@"
+    if [[ $actual != "${expected%$'\n'}" ]]; then
+        printf 'Unexpected chown calls:\n%s\n' "$actual" >&2
+        exit 1
+    fi
+    checks=$((checks + 1))
+}
+
 reset_logs() {
-    rm -f "$SHARE_CAMERA_TEST_FFMPEG_LOG" "$SHARE_CAMERA_TEST_MODPROBE_LOG"
+    rm -f "$SHARE_CAMERA_TEST_FFMPEG_LOG" "$SHARE_CAMERA_TEST_MODPROBE_LOG" \
+        "$SHARE_CAMERA_TEST_CHOWN_LOG"
 }
 
 # Help and dry-run need no system tools or privileges.
@@ -212,6 +229,7 @@ expect_args -hide_banner -nostdin -f v4l2 -input_format mjpeg \
     -vf format=yuyv422 -c:v rawvideo -f v4l2 /dev/video10
 expect_modprobe 'v4l2loopback devices=1 video_nr=10 card_label=Shared Webcam exclusive_caps=1' \
     '-r v4l2loopback'
+expect_chown "$UID /dev/video10"
 expect_text 'Unloaded v4l2loopback'
 
 # A stale, already-loaded module is safely reloaded when only our device exists.
@@ -225,6 +243,7 @@ expect_args -hide_banner -nostdin -f v4l2 -input_format yuyv422 \
 expect_modprobe '-r v4l2loopback' \
     'v4l2loopback devices=1 video_nr=10 card_label=Shared Webcam exclusive_caps=1' \
     '-r v4l2loopback'
+expect_chown "$UID /dev/video10"
 unset SHARE_CAMERA_TEST_LOADED SHARE_CAMERA_TEST_DEVICES
 
 # Never remove another loopback device or a module with an open device.
@@ -284,6 +303,7 @@ expect_status 1
 expect_text 'not a v4l2loopback device'
 expect_modprobe 'v4l2loopback devices=1 video_nr=10 card_label=Shared Webcam exclusive_caps=1' \
     '-r v4l2loopback'
+[[ ! -e $SHARE_CAMERA_TEST_CHOWN_LOG ]]
 unset SHARE_CAMERA_TEST_DRIVER
 
 printf 'Camera-sharing tests passed (%s assertions).\n' "$checks"
