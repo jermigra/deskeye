@@ -29,6 +29,24 @@ pub(crate) fn rule(frame: &mut Frame<'_>, area: Rect) {
     }
 }
 
+pub(crate) fn footer(frame: &mut Frame<'_>, area: Rect, value: &str) {
+    if area.is_empty() {
+        return;
+    }
+    rule(frame, Rect::new(area.x, area.y, area.width, 1));
+    text(
+        frame,
+        Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height.saturating_sub(1),
+        ),
+        value,
+        Style::default().fg(MUTED),
+    );
+}
+
 pub(crate) fn heading(frame: &mut Frame<'_>, area: Rect, value: &str) {
     text(
         frame,

@@ -434,20 +434,8 @@ fn render_rule(frame: &mut Frame<'_>, area: Rect) {
 }
 
 fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
-    if area.is_empty() {
-        return;
-    }
-    render_rule(frame, Rect::new(area.x, area.y, area.width, 1));
     let text = footer_hint.unwrap_or("f correct · h history · c settings · d diagnostics · q quit");
-    frame.render_widget(
-        Paragraph::new(text).style(Style::default().fg(COLOR_MUTED)),
-        Rect::new(
-            area.x,
-            area.y.saturating_add(1),
-            area.width,
-            area.height.saturating_sub(1),
-        ),
-    );
+    theme::footer(frame, area, text);
 }
 
 fn live_motion_status_label(state: &MonitorState, displayed_status: MotionStatus) -> String {
