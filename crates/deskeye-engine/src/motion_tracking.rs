@@ -127,6 +127,7 @@ impl SparseMotionTracker {
         if self.previous_points.len() < MIN_TRACKS {
             self.previous_points = detect_grid_features(previous)?;
         }
+        let repeated_frame = self.older.is_some() && core::norm2_def(previous, &current)? == 0.0;
         let mut adjacent_phase = unavailable();
         refine_with_phase_correlation(previous, &current, &mut adjacent_phase)?;
         adjacent_phase.phase_frame_span = 1;
@@ -145,10 +146,14 @@ impl SparseMotionTracker {
         });
         let mut estimate = track_pair(previous, &current, &self.previous_points, coarse_dy)?;
         copy_phase_estimate(&mut estimate, adjacent_phase);
-        if prefer_extended_phase(&estimate, &extended_phase) {
+        if prefer_extended_phase(&estimate, &extended_phase, repeated_frame) {
             copy_phase_estimate(&mut estimate, extended_phase);
         }
-        update_temporal_phase_consensus(&mut self.phase_direction_history, &mut estimate);
+        update_temporal_phase_consensus(
+            &mut self.phase_direction_history,
+            &mut estimate,
+            repeated_frame,
+        );
         select_motion_source(&mut estimate);
         self.older = Some(previous.clone());
         self.previous = Some(current.clone());
@@ -167,7 +172,14 @@ fn copy_phase_estimate(target: &mut MotionEstimate, phase: MotionEstimate) {
     target.phase_moving = phase.phase_moving;
 }
 
-fn prefer_extended_phase(adjacent: &MotionEstimate, extended: &MotionEstimate) -> bool {
+fn prefer_extended_phase(
+    adjacent: &MotionEstimate,
+    extended: &MotionEstimate,
+    repeated_frame: bool,
+) -> bool {
+    if repeated_frame {
+        return false;
+    }
     let confident = |estimate: &MotionEstimate| {
         estimate.phase_regions >= MIN_PHASE_REGIONS
             && estimate.phase_consensus_regions >= MIN_PHASE_REGIONS
@@ -356,7 +368,15 @@ fn phase_shift_class(shift: f64) -> i8 {
     }
 }
 
-fn update_temporal_phase_consensus(history: &mut VecDeque<f64>, estimate: &mut MotionEstimate) {
+fn update_temporal_phase_consensus(
+    history: &mut VecDeque<f64>,
+    estimate: &mut MotionEstimate,
+    repeated_frame: bool,
+) {
+    if repeated_frame {
+        history.clear();
+        return;
+    }
     if estimate.phase_moving.is_some() {
         history.clear();
         return;
@@ -879,6 +899,39 @@ mod tests {
     }
 
     #[test]
+    fn repeated_adjacent_frame_blocks_extended_motion_without_sparse_vote() {
+        let mut adjacent = unavailable();
+        adjacent.phase_regions = 6;
+        adjacent.phase_consensus_regions = 6;
+        adjacent.phase_agreement = Some(1.0);
+        adjacent.phase_moving = Some(false);
+
+        let mut extended = unavailable();
+        extended.phase_regions = 6;
+        extended.phase_consensus_regions = 6;
+        extended.phase_agreement = Some(1.0);
+        extended.phase_moving = Some(true);
+
+        assert!(!prefer_extended_phase(&adjacent, &extended, true));
+        assert!(prefer_extended_phase(&adjacent, &extended, false));
+    }
+
+    #[test]
+    fn repeated_frame_clears_pending_subpixel_motion() {
+        let mut history = VecDeque::from([0.30]);
+        let mut estimate = unavailable();
+        estimate.phase_dy = Some(0.30);
+        estimate.phase_regions = MIN_PHASE_REGIONS;
+        estimate.phase_consensus_regions = MIN_PHASE_REGIONS;
+        estimate.phase_agreement = Some(1.0);
+
+        update_temporal_phase_consensus(&mut history, &mut estimate, true);
+
+        assert!(history.is_empty());
+        assert_eq!(estimate.phase_moving, None);
+    }
+
+    #[test]
     fn phase_consensus_does_not_count_stationary_regions_as_moving() {
         let shifts = [0.0, 0.0, 0.0, 0.6, 0.6, 0.6];
         let (_, consensus_regions, agreement) = phase_consensus(&shifts).unwrap();
@@ -910,6 +963,7 @@ mod tests {
     fn blank_frames_are_unavailable_not_stationary() -> opencv::Result<()> {
         let blank = Mat::new_rows_cols_with_default(240, 320, core::CV_8UC1, Scalar::all(40.0))?;
         let mut tracker = SparseMotionTracker::default();
+        assert_eq!(tracker.update(&blank)?.moving, None);
         assert_eq!(tracker.update(&blank)?.moving, None);
         assert_eq!(tracker.update(&blank)?.moving, None);
         Ok(())
@@ -1015,6 +1069,55 @@ mod tests {
     }
 
     #[test]
+    fn repeated_frame_does_not_reuse_older_phase_motion_without_sparse_tracks() -> opencv::Result<()>
+    {
+        let mut first = Mat::new_rows_cols_with_default(240, 320, core::CV_8UC1, Scalar::all(0.0))?;
+        let mut state = 0x25eed_u32;
+        for y in 0..first.rows() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let value = (state >> 24) as u8;
+            for x in 0..first.cols() {
+                *first.at_2d_mut::<u8>(y, x)? = value;
+            }
+        }
+        let transform = Mat::from_slice_2d(&[[1.0_f64, 0.0, 0.0], [0.0, 1.0, 10.0]])?;
+        let mut moved = Mat::default();
+        imgproc::warp_affine(
+            &first,
+            &mut moved,
+            &transform,
+            first.size()?,
+            imgproc::INTER_LINEAR,
+            core::BORDER_REFLECT_101,
+            Scalar::all(0.0),
+        )?;
+
+        let mut tracker = SparseMotionTracker::default();
+        tracker.update(&first)?;
+        let moving = tracker.update(&moved)?;
+        assert_eq!(moving.valid_tracks, 0, "movement estimate: {moving:?}");
+        assert_eq!(moving.moving, Some(true), "movement estimate: {moving:?}");
+
+        let repeated = tracker.update(&moved)?;
+        assert_eq!(repeated.valid_tracks, 0, "repeated estimate: {repeated:?}");
+        assert_eq!(
+            repeated.moving,
+            Some(false),
+            "repeated estimate: {repeated:?}"
+        );
+        assert_eq!(repeated.source, MotionSource::PhaseCorrelation);
+        let repeated_again = tracker.update(&moved)?;
+        assert_eq!(
+            repeated_again.moving,
+            Some(false),
+            "repeated estimate: {repeated_again:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn consecutive_subthreshold_phase_shifts_confirm_slow_motion() {
         let mut history = VecDeque::new();
         let mut first = unavailable();
@@ -1022,13 +1125,13 @@ mod tests {
         first.phase_regions = 5;
         first.phase_consensus_regions = 5;
         first.phase_agreement = Some(1.0);
-        update_temporal_phase_consensus(&mut history, &mut first);
+        update_temporal_phase_consensus(&mut history, &mut first, false);
         select_motion_source(&mut first);
         assert_eq!(first.moving, None);
 
         let mut second = first;
         second.phase_moving = None;
-        update_temporal_phase_consensus(&mut history, &mut second);
+        update_temporal_phase_consensus(&mut history, &mut second, false);
         select_motion_source(&mut second);
         assert_eq!(second.moving, Some(true));
         assert_eq!(second.source, MotionSource::PhaseCorrelation);
