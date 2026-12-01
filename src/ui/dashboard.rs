@@ -97,7 +97,16 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
         frame,
         Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
     );
-    if state.sitting_reminder_active && area.height >= 3 {
+    if let Some(warning) = state.warning.as_deref().filter(|_| area.height >= 3) {
+        frame.render_widget(
+            Paragraph::new(warning).style(
+                Style::default()
+                    .fg(COLOR_AMBER)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
+        );
+    } else if state.sitting_reminder_active && area.height >= 3 {
         frame.render_widget(
             Paragraph::new("TIME TO STAND · Raise your desk and stretch").style(
                 Style::default()

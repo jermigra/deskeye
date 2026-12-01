@@ -21,6 +21,9 @@ pub struct MonitorState {
     pub camera_connected: bool,
     pub position: Option<DeskPosition>,
     pub position_since: Option<Instant>,
+    /// Position time frozen by a camera outage; activity pauses keep their
+    /// existing reset-to-zero behavior.
+    pub paused_position_elapsed: Option<Duration>,
     pub timer_paused: bool,
     pub sitting_reminder_active: bool,
     pub sitting_reminder_id: u64,
@@ -107,6 +110,7 @@ impl Default for MonitorState {
             camera_connected: false,
             position: None,
             position_since: None,
+            paused_position_elapsed: None,
             timer_paused: false,
             sitting_reminder_active: false,
             sitting_reminder_id: 0,
@@ -124,7 +128,7 @@ impl Default for MonitorState {
 impl MonitorState {
     pub fn position_elapsed(&self, now: Instant) -> Option<Duration> {
         if self.timer_paused {
-            return Some(Duration::ZERO);
+            return Some(self.paused_position_elapsed.unwrap_or_default());
         }
         self.position_since
             .map(|since| now.saturating_duration_since(since))

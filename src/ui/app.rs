@@ -1388,6 +1388,8 @@ mod tests {
         app.state.camera_connected = true;
         app.state.position = Some(DeskPosition::Sitting);
         app.state.position_since = Some(Instant::now());
+        app.state.warning =
+            Some("Camera recovered; desk movement may have been missed. Confirm position.".into());
         app.today_summary = Some(DailySummary {
             date: chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
             sitting_seconds: 3_600,
@@ -1411,6 +1413,7 @@ mod tests {
             "TODAY",
             "SESSION AVERAGES",
             "SITTING",
+            "movement may have been missed",
             "f correct",
         ] {
             assert!(
