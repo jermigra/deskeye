@@ -526,9 +526,9 @@ mod tests {
         let desk_row = 9;
 
         assert_eq!(empty_chair.cells[desk_row][center - 6].symbol, '━');
-        for row in desk_row - 1..desk_row + 3 {
-            for column in center - 4..=center + 4 {
-                assert_eq!(empty_chair.cells[row][column].symbol, ' ');
+        for row in &empty_chair.cells[desk_row - 1..desk_row + 3] {
+            for cell in &row[center - 4..=center + 4] {
+                assert_eq!(cell.symbol, ' ');
             }
         }
         assert_eq!(empty_chair.cells[desk_row][center - 5].symbol, '│');
@@ -537,8 +537,8 @@ mod tests {
         let mut standing = Sprite::new(ART_WIDTH, FULL_HEIGHT);
         paint_workstation(&mut standing, Some(DeskPosition::Standing), true, false);
         let desk_front = 6;
-        for column in center - 4..=center + 4 {
-            assert_eq!(standing.cells[desk_front][column].symbol, ' ');
+        for cell in &standing.cells[desk_front][center - 4..=center + 4] {
+            assert_eq!(cell.symbol, ' ');
         }
         assert_eq!(standing.cells[desk_front][center - 5].symbol, '│');
         assert_eq!(standing.cells[desk_front][center + 5].symbol, '│');
