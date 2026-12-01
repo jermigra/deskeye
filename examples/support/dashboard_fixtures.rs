@@ -104,7 +104,7 @@ pub fn all() -> Vec<DashboardFixture> {
 }
 
 fn state(position: Option<DeskPosition>, activity: ActivityStatus) -> MonitorState {
-    let timer_paused = activity == ActivityStatus::Inactive;
+    let timer_paused = activity != ActivityStatus::Active;
     MonitorState {
         camera_index: Some(0),
         camera_connected: true,

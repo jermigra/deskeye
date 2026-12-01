@@ -27,6 +27,18 @@ const CAMERA_STALE_WARNING: &str =
     "Camera capture has stopped delivering frames; desk position may be out of date.";
 const CAMERA_RECOVERED_WARNING: &str =
     "Camera recovered; movement may have been missed. Press f if position is wrong.";
+const ACTIVITY_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const ACTIVITY_RETRY_MAX: Duration = Duration::from_secs(60);
+const ACTIVITY_PENDING: &str = "waiting for a successful activity check";
+const ACTIVITY_WARNING_PREFIX: &str = "activity detection unavailable:";
+
+type ActivitySourceFactory = Box<dyn FnMut() -> io::Result<Box<dyn ActivitySource>> + Send>;
+
+#[derive(Clone, Copy)]
+struct ActivitySampleTime {
+    monotonic: Instant,
+    wall_unix: i64,
+}
 
 pub struct MonitorRuntime {
     commands: Sender<RuntimeCommand>,
@@ -91,6 +103,10 @@ struct Worker {
     camera_backend: Arc<dyn CameraBackend>,
     detection: DetectionSession,
     activity: Option<Box<dyn ActivitySource>>,
+    activity_factory: ActivitySourceFactory,
+    activity_retry_delay: Duration,
+    activity_failure_reported: bool,
+    last_activity_sample: Option<ActivitySampleTime>,
     next_frame_at: Instant,
     next_activity_at: Instant,
     next_reconnect_at: Instant,
@@ -115,7 +131,7 @@ struct Worker {
 /// Selected backends and storage are supplied once, keeping desktop services
 /// out of runtime tests and concrete backend choices out of runtime behavior.
 struct WorkerSources {
-    activity: io::Result<Box<dyn ActivitySource>>,
+    activity_factory: ActivitySourceFactory,
     history: io::Result<HistoryStore>,
     camera: Arc<dyn CameraBackend>,
     suspend: Box<dyn SuspendDetector>,
@@ -128,7 +144,6 @@ impl Worker {
         commands: Receiver<RuntimeCommand>,
         events: RuntimeEventSender,
     ) -> Self {
-        let activity = osal::activity_source();
         let history = osal::default_history_path().and_then(|path| {
             HistoryStore::open(path).map_err(|error| io::Error::other(error.to_string()))
         });
@@ -138,7 +153,7 @@ impl Worker {
             commands,
             events,
             WorkerSources {
-                activity,
+                activity_factory: Box::new(osal::activity_source),
                 history,
                 camera: osal::camera_backend(),
                 suspend: osal::suspend_detector(),
@@ -158,21 +173,14 @@ impl Worker {
             Duration::from_secs(config.detection.minimum_motion_duration),
             Duration::from_secs(config.detection.stability_duration),
         );
-        let activity = match sources.activity {
-            Ok(source) => Some(source),
-            Err(error) => {
-                let _ = events.send(RuntimeEvent::Warning(format!(
-                    "activity detection unavailable: {error}"
-                )));
-                None
-            }
+        let mut activity_factory = sources.activity_factory;
+        let activity_result = activity_factory();
+        let (activity, activity_error) = match activity_result {
+            Ok(source) => (Some(source), None),
+            Err(error) => (None, Some(error)),
         };
         let mut state = MonitorState {
-            activity: if activity.is_some() {
-                super::ActivityStatus::Active
-            } else {
-                super::ActivityStatus::Unavailable("activity detection unavailable".into())
-            },
+            activity: super::ActivityStatus::Unavailable(ACTIVITY_PENDING.into()),
             ..MonitorState::default()
         };
         let history = match sources.history {
@@ -185,7 +193,7 @@ impl Worker {
             }
         };
         state.capture.configured_fps = config.camera.processing_fps;
-        Self {
+        let mut worker = Self {
             config,
             store,
             commands,
@@ -195,6 +203,10 @@ impl Worker {
             camera_backend: sources.camera,
             detection,
             activity,
+            activity_factory,
+            activity_retry_delay: ACTIVITY_RETRY_INITIAL,
+            activity_failure_reported: false,
+            last_activity_sample: None,
             next_frame_at: now,
             next_activity_at: now,
             next_reconnect_at: now,
@@ -214,7 +226,13 @@ impl Worker {
             sitting_reminder_notified: false,
             sitting_reminder_snoozed_until: None,
             sitting_reminder_since: None,
+        };
+        if let Some(error) = activity_error {
+            worker.handle_activity_failure(error, now, unix_now());
+        } else {
+            worker.update_timer_pause(now);
         }
+        worker
     }
 
     fn run(mut self) {
@@ -226,7 +244,7 @@ impl Worker {
             self.wait_for_command();
         }
         if let Some(last_input) = self.last_history_input_at
-            && self.state.activity == super::ActivityStatus::Active
+            && self.activity_is_eligible()
         {
             if let Some(history) = &mut self.history {
                 let _ = history.trim_after(last_input);
@@ -612,49 +630,92 @@ impl Worker {
         if now < self.next_activity_at {
             return;
         }
-        self.next_activity_at = now + Duration::from_secs(self.config.activity.poll_interval);
-        let Some(activity) = self.activity.as_mut() else {
+        if self.activity.is_none() {
+            match (self.activity_factory)() {
+                Ok(activity) => {
+                    self.activity = Some(activity);
+                    self.next_activity_at = Instant::now();
+                }
+                Err(_) => self.schedule_activity_retry(Instant::now()),
+            }
             return;
-        };
-        match activity.idle_duration() {
+        }
+        let result = self
+            .activity
+            .as_mut()
+            .expect("activity source checked")
+            .idle_duration();
+        let sample_at = Instant::now();
+        match result {
             Ok(idle) => {
-                let active = idle < Duration::from_secs(self.config.activity.inactivity_timeout);
-                self.set_activity_active(active);
-                self.sync_history_activity(active, idle, now);
+                self.next_activity_at =
+                    sample_at + Duration::from_secs(self.config.activity.poll_interval);
+                self.apply_activity_sample(idle, sample_at, unix_now());
             }
-            Err(error) => {
-                self.end_history_session(unix_now());
-                self.activity = None;
-                self.state.activity = super::ActivityStatus::Unavailable(error.to_string());
-                self.set_warning(Some(format!("activity detection unavailable: {error}")));
-                self.publish_state();
-                let _ = self.events.send(RuntimeEvent::Warning(error.to_string()));
-            }
+            Err(error) => self.handle_activity_failure(error, sample_at, unix_now()),
         }
     }
 
-    fn set_activity_active(&mut self, active: bool) {
-        let was_active = self.state.activity == super::ActivityStatus::Active;
-        if active == was_active {
-            return;
-        }
-        if active {
-            self.state.activity = super::ActivityStatus::Active;
+    fn apply_activity_sample(&mut self, idle: Duration, at: Instant, wall_unix: i64) {
+        self.activity_retry_delay = ACTIVITY_RETRY_INITIAL;
+        self.activity_failure_reported = false;
+        let active = idle < Duration::from_secs(self.config.activity.inactivity_timeout);
+        self.last_activity_sample = Some(ActivitySampleTime {
+            monotonic: at,
+            wall_unix,
+        });
+        let status = if active {
+            super::ActivityStatus::Active
         } else {
-            self.clear_sitting_reminder();
-            self.state.activity = super::ActivityStatus::Inactive;
+            super::ActivityStatus::Inactive
+        };
+        let changed = self.transition_activity_status(status, at);
+        let warning_cleared = self.clear_activity_warning();
+        self.sync_history_activity(idle, at, wall_unix);
+        if changed || warning_cleared {
+            self.publish_state();
         }
-        self.update_timer_pause(Instant::now());
-        self.publish_state();
+    }
+
+    fn transition_activity_status(&mut self, status: super::ActivityStatus, at: Instant) -> bool {
+        if self.state.activity == status {
+            return false;
+        }
+        let was_active = self.activity_is_eligible();
+        let was_unavailable = matches!(self.state.activity, super::ActivityStatus::Unavailable(_));
+        let is_unavailable = matches!(status, super::ActivityStatus::Unavailable(_));
+        let is_inactive = status == super::ActivityStatus::Inactive;
+        let is_active = status == super::ActivityStatus::Active;
+        self.state.activity = status;
+        if is_inactive || is_unavailable || was_unavailable && is_active {
+            self.clear_sitting_reminder();
+        }
+        if was_unavailable && is_active {
+            // Activity outages freeze the visible timer, but recovery starts
+            // a fresh position interval rather than restoring old elapsed time.
+            self.state.paused_position_elapsed = None;
+        }
+        self.update_timer_pause(at);
+        if is_active && !was_active {
+            self.start_sitting_reminder_countdown(at);
+        }
+        true
+    }
+
+    fn activity_is_eligible(&self) -> bool {
+        self.state.activity == super::ActivityStatus::Active
     }
 
     fn update_timer_pause(&mut self, now: Instant) -> bool {
-        let activity_paused = self.state.activity == super::ActivityStatus::Inactive;
+        let activity_paused = !self.activity_is_eligible();
+        let inactive = self.state.activity == super::ActivityStatus::Inactive;
         let capture_paused = self.capture_unavailable_since.is_some();
         let paused = capture_paused || activity_paused;
         if paused == self.state.timer_paused {
-            if paused && activity_paused && self.state.paused_position_elapsed.take().is_some() {
-                return true;
+            if paused && inactive {
+                let reset = self.state.paused_position_elapsed.take().is_some()
+                    || self.state.position_since.take().is_some();
+                return reset;
             }
             return false;
         }
@@ -665,10 +726,14 @@ impl Worker {
             } else {
                 now
             };
-            self.state.paused_position_elapsed = if capture_paused && !activity_paused {
+            let preserve_elapsed = !inactive
+                && (matches!(self.state.activity, super::ActivityStatus::Unavailable(_))
+                    || (capture_paused && !activity_paused));
+            self.state.paused_position_elapsed = if preserve_elapsed {
                 self.state
                     .position_since
                     .map(|since| paused_at.saturating_duration_since(since))
+                    .or(self.state.paused_position_elapsed)
             } else {
                 None
             };
@@ -682,6 +747,63 @@ impl Worker {
             });
         }
         true
+    }
+
+    fn handle_activity_failure(&mut self, error: io::Error, failed_at: Instant, failed_wall: i64) {
+        self.activity = None;
+        let cutoff = self.last_activity_sample.unwrap_or(ActivitySampleTime {
+            monotonic: failed_at,
+            wall_unix: failed_wall,
+        });
+        let changed = self.transition_activity_status(
+            super::ActivityStatus::Unavailable(error.to_string()),
+            cutoff.monotonic,
+        );
+        if self.open_history_session.is_some() {
+            self.end_history_session(cutoff.wall_unix);
+            self.last_history_checkpoint = cutoff.wall_unix;
+        }
+        let report = !self.activity_failure_reported;
+        if report {
+            let message = format!("{ACTIVITY_WARNING_PREFIX} {error}");
+            self.set_warning(Some(message));
+            let _ = self.events.send(RuntimeEvent::Warning(error.to_string()));
+            self.activity_failure_reported = true;
+        }
+        if changed || report {
+            self.publish_state();
+        }
+        self.schedule_activity_retry(failed_at);
+    }
+
+    fn schedule_activity_retry(&mut self, now: Instant) {
+        let delay = self.activity_retry_delay;
+        self.next_activity_at = now + delay;
+        self.activity_retry_delay = delay.saturating_mul(2).min(ACTIVITY_RETRY_MAX);
+    }
+
+    fn clear_activity_warning(&mut self) -> bool {
+        let Some(warning) = self.state.warning.as_deref() else {
+            return false;
+        };
+        let activity_warning = warning.starts_with(ACTIVITY_WARNING_PREFIX)
+            || warning
+                .strip_prefix(CAMERA_RECOVERED_WARNING)
+                .and_then(|detail| detail.strip_prefix(" · "))
+                .is_some_and(|detail| detail.starts_with(ACTIVITY_WARNING_PREFIX));
+        if activity_warning {
+            self.set_warning(None);
+        }
+        activity_warning
+    }
+
+    fn start_sitting_reminder_countdown(&mut self, at: Instant) {
+        if self.state.camera_connected
+            && self.state.position == Some(crate::domain::DeskPosition::Sitting)
+            && self.config.user.sitting_reminder_minutes > 0
+        {
+            self.sitting_reminder_since = Some(at);
+        }
     }
 
     fn set_capture_available(&mut self, available: bool, now: Instant, history_end: i64) {
@@ -757,18 +879,13 @@ impl Worker {
         });
     }
 
-    fn sync_history_activity(&mut self, active: bool, idle: Duration, now: Instant) {
+    fn sync_history_activity(&mut self, idle: Duration, now: Instant, wall_now: i64) {
         let system_now = SystemTime::now();
         if self.suspend_detector.observe(now, system_now) {
             // Stop at the last durable checkpoint rather than counting the gap.
             self.end_history_session(self.last_history_checkpoint);
         }
-        let wall_now = system_now
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-
-        if !active {
+        if !self.activity_is_eligible() {
             let last_input = wall_now.saturating_sub(idle.as_secs() as i64);
             self.last_history_input_at = Some(last_input);
             if let Some(history) = &mut self.history
@@ -805,7 +922,7 @@ impl Worker {
     }
 
     fn start_history_session(&mut self, position: crate::domain::DeskPosition, at: i64) {
-        if !self.state.camera_connected || self.state.timer_paused {
+        if !self.state.camera_connected || !self.activity_is_eligible() {
             return;
         }
         if let Some(history) = &mut self.history {
@@ -906,11 +1023,17 @@ impl Worker {
     }
 
     fn update_sitting_reminder(&mut self, now: Instant) {
+        if matches!(self.state.activity, super::ActivityStatus::Unavailable(_)) {
+            if self.clear_sitting_reminder() {
+                self.publish_state();
+            }
+            return;
+        }
         if self.capture_unavailable_since.is_some() && self.state.position.is_some() {
             return;
         }
         let eligible = self.state.camera_connected
-            && !self.state.timer_paused
+            && self.activity_is_eligible()
             && self.state.position == Some(crate::domain::DeskPosition::Sitting)
             && self.config.user.sitting_reminder_minutes > 0;
         if !eligible {
@@ -1010,13 +1133,38 @@ mod tests {
         commands: Receiver<RuntimeCommand>,
         events: RuntimeEventSender,
     ) -> Worker {
+        let mut worker = Worker::with_sources(
+            config,
+            store,
+            commands,
+            events,
+            WorkerSources {
+                activity_factory: Box::new(|| {
+                    Ok(Box::new(FakeActivity(Ok(Duration::ZERO))) as Box<dyn ActivitySource>)
+                }),
+                history: Err(io::Error::other("test history disabled")),
+                camera: Arc::new(NoCamera),
+                suspend: Box::new(NoSuspend),
+            },
+        );
+        worker.apply_activity_sample(Duration::ZERO, Instant::now(), unix_now());
+        worker
+    }
+
+    fn worker_with_activity_factory(
+        config: AppConfig,
+        store: ConfigStore,
+        commands: Receiver<RuntimeCommand>,
+        events: RuntimeEventSender,
+        activity_factory: ActivitySourceFactory,
+    ) -> Worker {
         Worker::with_sources(
             config,
             store,
             commands,
             events,
             WorkerSources {
-                activity: Err(io::Error::other("test activity unavailable")),
+                activity_factory,
                 history: Err(io::Error::other("test history disabled")),
                 camera: Arc::new(NoCamera),
                 suspend: Box::new(NoSuspend),
@@ -1484,7 +1632,7 @@ mod tests {
             .unwrap();
         worker.last_history_checkpoint = start + 20;
 
-        worker.sync_history_activity(true, Duration::ZERO, Instant::now());
+        worker.sync_history_activity(Duration::ZERO, Instant::now(), unix_now());
         assert_ne!(worker.open_history_session.unwrap(), previous_session);
         let history = worker.history.as_ref().unwrap();
         let total: u64 = history
@@ -1612,6 +1760,276 @@ mod tests {
             worker.state.activity,
             super::super::ActivityStatus::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn startup_activity_unavailability_retries_and_restarts_eligibility_without_backfill() {
+        let (_tx, commands) = mpsc::channel();
+        let (events, received) = event_channel();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let factory_attempts = Arc::clone(&attempts);
+        let mut worker = worker_with_activity_factory(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            commands,
+            events,
+            Box::new(
+                move || match factory_attempts.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(io::Error::other("activity source missing at startup")),
+                    1 => Err(io::Error::other("activity source still missing")),
+                    _ => Ok(Box::new(FakeActivity(Ok(Duration::ZERO))) as Box<dyn ActivitySource>),
+                },
+            ),
+        );
+        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker.config.user.sitting_reminder_minutes = 1;
+        worker.state.camera_connected = true;
+        worker.handle_command(RuntimeCommand::SetInitialPosition(
+            crate::domain::DeskPosition::Sitting,
+        ));
+
+        assert!(matches!(
+            worker.state.activity,
+            super::super::ActivityStatus::Unavailable(_)
+        ));
+        assert!(worker.state.timer_paused);
+        assert_eq!(worker.state.position_since, None);
+        assert_eq!(worker.open_history_session, None);
+        assert_eq!(worker.sitting_reminder_since, None);
+        worker.update_sitting_reminder(Instant::now() + Duration::from_secs(3_600));
+        assert!(!worker.state.sitting_reminder_active);
+        assert_eq!(worker.sitting_reminder_since, None);
+
+        worker.next_activity_at = Instant::now();
+        worker.process_due_activity();
+        assert!(worker.activity.is_none());
+        assert!(worker.next_activity_at > Instant::now());
+        assert_eq!(worker.activity_retry_delay, Duration::from_secs(4));
+
+        worker.next_activity_at = Instant::now();
+        worker.process_due_activity();
+        assert!(worker.activity.is_some());
+        assert!(
+            worker.state.timer_paused,
+            "a source handle alone is not an active sample"
+        );
+
+        let recovered_at = Instant::now() + Duration::from_secs(30);
+        let recovered_wall = unix_now() + 30;
+        worker.apply_activity_sample(Duration::ZERO, recovered_at, recovered_wall);
+        assert_eq!(worker.state.activity, super::super::ActivityStatus::Active);
+        assert!(!worker.state.timer_paused);
+        assert_eq!(worker.state.position_since, Some(recovered_at));
+        assert_eq!(
+            worker
+                .state
+                .position_elapsed(recovered_at + Duration::from_secs(20)),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(worker.sitting_reminder_since, Some(recovered_at));
+        assert!(!worker.state.sitting_reminder_active);
+        assert!(worker.open_history_session.is_some());
+
+        worker.update_sitting_reminder(recovered_at + Duration::from_secs(59));
+        assert!(!worker.state.sitting_reminder_active);
+        worker.update_sitting_reminder(recovered_at + Duration::from_secs(60));
+        assert!(worker.state.sitting_reminder_active);
+
+        let emitted_events = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+        let warnings = emitted_events
+            .iter()
+            .filter(|event| {
+                matches!(event, RuntimeEvent::Warning(message)
+                    if message.contains("activity source missing"))
+            })
+            .count();
+        assert_eq!(warnings, 1, "retry failures must not flood warning events");
+        assert!(worker.activity_retry_delay <= ACTIVITY_RETRY_MAX);
+    }
+
+    #[test]
+    fn activity_failure_freezes_display_and_history_then_restarts_timer_and_reminder() {
+        let (_tx, commands) = mpsc::channel();
+        let (events, received) = event_channel();
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            commands,
+            events,
+        );
+        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker.config.user.sitting_reminder_minutes = 1;
+        worker.state.camera_connected = true;
+        worker.state.position = Some(crate::domain::DeskPosition::Sitting);
+        let position_started = Instant::now() - Duration::from_secs(60);
+        worker.state.position_since = Some(position_started);
+        let history_started = unix_now() - 100;
+        worker.start_history_session(crate::domain::DeskPosition::Sitting, history_started);
+        worker.sitting_reminder_since = Some(position_started);
+        worker.sitting_reminder_snoozed_until = Some(position_started + Duration::from_secs(120));
+        worker.state.sitting_reminder_active = true;
+        worker.state.sitting_reminder_id = 42;
+        worker.sitting_reminder_id = 42;
+        worker.sitting_reminder_notified = true;
+
+        let last_good_at = position_started + Duration::from_secs(40);
+        let last_good_wall = history_started + 20;
+        worker.apply_activity_sample(Duration::ZERO, last_good_at, last_good_wall);
+        let failed_at = last_good_at + Duration::from_secs(25);
+        worker.handle_activity_failure(
+            io::Error::other("activity provider disconnected"),
+            failed_at,
+            last_good_wall + 25,
+        );
+
+        assert!(matches!(
+            worker.state.activity,
+            super::super::ActivityStatus::Unavailable(_)
+        ));
+        assert!(worker.state.timer_paused);
+        assert_eq!(worker.state.position_since, None);
+        assert_eq!(
+            worker
+                .state
+                .position_elapsed(failed_at + Duration::from_secs(600)),
+            Some(Duration::from_secs(40)),
+            "activity detection and retry gaps must not accrue position time"
+        );
+        assert_eq!(worker.open_history_session, None);
+        assert_eq!(worker.last_history_checkpoint, last_good_wall);
+        let history = worker.history.as_ref().unwrap();
+        let total: u64 = history
+            .dates(365)
+            .unwrap()
+            .into_iter()
+            .map(|date| history.summary(date).unwrap().sitting_seconds)
+            .sum();
+        assert_eq!(total, 20, "history must end at the last successful check");
+        assert!(!worker.state.sitting_reminder_active);
+        assert_ne!(worker.state.sitting_reminder_id, 42);
+        assert_eq!(worker.sitting_reminder_since, None);
+        assert_eq!(worker.sitting_reminder_snoozed_until, None);
+        assert!(!worker.sitting_reminder_notified);
+        worker.handle_command(RuntimeCommand::SnoozeReminder { reminder_id: 42 });
+        assert_eq!(worker.sitting_reminder_snoozed_until, None);
+        worker.update_sitting_reminder(failed_at + Duration::from_secs(600));
+        assert!(!worker.state.sitting_reminder_active);
+        assert_eq!(worker.sitting_reminder_since, None);
+        assert!(
+            std::iter::from_fn(|| received.try_recv().ok())
+                .all(|event| !matches!(event, RuntimeEvent::ReminderNotificationRequested { .. })),
+            "no reminder notification should remain eligible during an outage"
+        );
+
+        let recovered_at = failed_at + Duration::from_secs(30);
+        worker.apply_activity_sample(Duration::ZERO, recovered_at, last_good_wall + 55);
+        assert_eq!(worker.state.position_since, Some(recovered_at));
+        assert_eq!(
+            worker.state.position_elapsed(recovered_at),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(worker.sitting_reminder_since, Some(recovered_at));
+        assert_eq!(worker.sitting_reminder_snoozed_until, None);
+        assert!(!worker.state.sitting_reminder_active);
+        assert_eq!(
+            worker
+                .state
+                .position_elapsed(recovered_at + Duration::from_secs(10)),
+            Some(Duration::from_secs(10))
+        );
+        worker.update_sitting_reminder(recovered_at + Duration::from_secs(59));
+        assert!(!worker.state.sitting_reminder_active);
+        worker.update_sitting_reminder(recovered_at + Duration::from_secs(60));
+        assert!(worker.state.sitting_reminder_active);
+        assert!(worker.next_activity_at > Instant::now());
+    }
+
+    #[test]
+    fn inactive_activity_failure_recovers_only_after_a_successful_sample() {
+        let (_tx, commands) = mpsc::channel();
+        let (events, _received) = event_channel();
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            commands,
+            events,
+        );
+        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker.state.camera_connected = true;
+        worker.state.position = Some(crate::domain::DeskPosition::Sitting);
+        worker.state.position_since = Some(Instant::now() - Duration::from_secs(90));
+        let inactive_at = Instant::now();
+        let inactive_wall = unix_now();
+        let idle = Duration::from_secs(worker.config.activity.inactivity_timeout);
+        worker.apply_activity_sample(idle, inactive_at, inactive_wall);
+        assert_eq!(
+            worker.state.activity,
+            super::super::ActivityStatus::Inactive
+        );
+        assert!(worker.state.timer_paused);
+        assert_eq!(worker.state.paused_position_elapsed, None);
+        assert_eq!(worker.open_history_session, None);
+        assert!(!worker.state.sitting_reminder_active);
+
+        worker.handle_activity_failure(
+            io::Error::other("activity provider disconnected while inactive"),
+            inactive_at + Duration::from_secs(5),
+            inactive_wall + 5,
+        );
+        assert!(matches!(
+            worker.state.activity,
+            super::super::ActivityStatus::Unavailable(_)
+        ));
+        assert!(worker.state.timer_paused);
+        assert_eq!(worker.state.paused_position_elapsed, None);
+        assert_eq!(worker.open_history_session, None);
+
+        let inactive_recovery_at = inactive_at + Duration::from_secs(20);
+        worker.apply_activity_sample(idle, inactive_recovery_at, inactive_wall + 20);
+        assert_eq!(
+            worker.state.activity,
+            super::super::ActivityStatus::Inactive
+        );
+        assert!(worker.state.timer_paused);
+        assert_eq!(
+            worker.state.position_elapsed(inactive_recovery_at),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(worker.open_history_session, None);
+        assert!(!worker.state.sitting_reminder_active);
+
+        let active_at = inactive_recovery_at + Duration::from_secs(10);
+        worker.apply_activity_sample(Duration::ZERO, active_at, inactive_wall + 30);
+        assert_eq!(worker.state.activity, super::super::ActivityStatus::Active);
+        assert!(!worker.state.timer_paused);
+        assert_eq!(worker.state.position_since, Some(active_at));
+        assert!(worker.open_history_session.is_some());
+        assert_eq!(worker.sitting_reminder_since, Some(active_at));
+    }
+
+    #[test]
+    fn activity_provider_retry_backoff_is_capped() {
+        let (_tx, commands) = mpsc::channel();
+        let (events, _received) = event_channel();
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            commands,
+            events,
+        );
+        worker.activity_retry_delay = Duration::from_secs(32);
+        let first_retry = Instant::now();
+        worker.schedule_activity_retry(first_retry);
+        assert_eq!(
+            worker.next_activity_at,
+            first_retry + Duration::from_secs(32)
+        );
+        assert_eq!(worker.activity_retry_delay, ACTIVITY_RETRY_MAX);
+
+        let second_retry = worker.next_activity_at;
+        worker.schedule_activity_retry(second_retry);
+        assert_eq!(worker.next_activity_at, second_retry + ACTIVITY_RETRY_MAX);
+        assert_eq!(worker.activity_retry_delay, ACTIVITY_RETRY_MAX);
     }
 
     #[test]

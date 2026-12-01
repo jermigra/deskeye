@@ -21,8 +21,8 @@ pub struct MonitorState {
     pub camera_connected: bool,
     pub position: Option<DeskPosition>,
     pub position_since: Option<Instant>,
-    /// Position time frozen by a camera outage; activity pauses keep their
-    /// existing reset-to-zero behavior.
+    /// Position time frozen by an activity-provider or camera outage;
+    /// confirmed inactivity keeps its reset-to-zero behavior.
     pub paused_position_elapsed: Option<Duration>,
     pub timer_paused: bool,
     pub sitting_reminder_active: bool,
