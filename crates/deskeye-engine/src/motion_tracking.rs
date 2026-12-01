@@ -289,17 +289,10 @@ fn refine_with_phase_correlation(
     if vertical_shifts.len() >= MIN_PHASE_REGIONS {
         estimate.phase_regions = vertical_shifts.len();
         estimate.phase_response = Some(responses.iter().sum::<f64>() / responses.len() as f64);
-        let center = median(&mut vertical_shifts).unwrap_or(0.0);
-        let tolerance = 0.75_f64.max(center.abs() * 0.20);
-        let mut consensus = vertical_shifts
-            .iter()
-            .copied()
-            .filter(|shift| (shift - center).abs() <= tolerance)
-            .collect::<Vec<_>>();
-        let consensus_regions = consensus.len();
+        let (dy, consensus_regions, agreement) =
+            phase_consensus(&vertical_shifts).expect("phase regions meet minimum count");
         estimate.phase_consensus_regions = consensus_regions;
-        estimate.phase_agreement = Some(consensus_regions as f64 / vertical_shifts.len() as f64);
-        let dy = median(&mut consensus).unwrap_or(center);
+        estimate.phase_agreement = Some(agreement);
         estimate.phase_dy = Some(dy);
         if estimate
             .phase_agreement
@@ -322,6 +315,45 @@ fn refine_with_phase_correlation(
     }
 
     Ok(())
+}
+
+fn phase_consensus(shifts: &[f64]) -> Option<(f64, usize, f64)> {
+    if shifts.is_empty() {
+        return None;
+    }
+    let mut best_consensus = Vec::new();
+    for shift_class in [-1_i8, 0, 1] {
+        let mut class_shifts = shifts
+            .iter()
+            .copied()
+            .filter(|shift| phase_shift_class(*shift) == shift_class)
+            .collect::<Vec<_>>();
+        let Some(center) = median(&mut class_shifts) else {
+            continue;
+        };
+        let tolerance = 0.20_f64.max(center.abs() * 0.20);
+        let consensus = class_shifts
+            .into_iter()
+            .filter(|shift| (shift - center).abs() <= tolerance)
+            .collect::<Vec<_>>();
+        if consensus.len() > best_consensus.len() {
+            best_consensus = consensus;
+        }
+    }
+    let consensus_regions = best_consensus.len();
+    let agreement = consensus_regions as f64 / shifts.len() as f64;
+    let dy = median(&mut best_consensus)?;
+    Some((dy, consensus_regions, agreement))
+}
+
+fn phase_shift_class(shift: f64) -> i8 {
+    if shift > PHASE_STATIONARY_THRESHOLD_PX {
+        1
+    } else if shift < -PHASE_STATIONARY_THRESHOLD_PX {
+        -1
+    } else {
+        0
+    }
 }
 
 fn update_temporal_phase_consensus(history: &mut VecDeque<f64>, estimate: &mut MotionEstimate) {
@@ -742,6 +774,34 @@ fn median(values: &mut [f64]) -> Option<f64> {
 mod tests {
     use super::*;
     use opencv::{imgproc, prelude::MatTrait};
+
+    #[test]
+    fn phase_consensus_does_not_count_stationary_regions_as_moving() {
+        let shifts = [0.0, 0.0, 0.0, 0.6, 0.6, 0.6];
+        let (_, consensus_regions, agreement) = phase_consensus(&shifts).unwrap();
+
+        assert_eq!(consensus_regions, 3);
+        assert_eq!(agreement, 0.5);
+    }
+
+    #[test]
+    fn phase_consensus_does_not_merge_opposing_directions() {
+        let shifts = [-0.3, -0.3, -0.3, 0.3, 0.3, 0.3];
+        let (_, consensus_regions, agreement) = phase_consensus(&shifts).unwrap();
+
+        assert_eq!(consensus_regions, 3);
+        assert_eq!(agreement, 0.5);
+    }
+
+    #[test]
+    fn phase_consensus_retains_consistent_subpixel_motion() {
+        let shifts = [0.28, 0.30, 0.31, 0.32, 0.29, 0.30];
+        let (dy, consensus_regions, agreement) = phase_consensus(&shifts).unwrap();
+
+        assert_eq!(consensus_regions, shifts.len());
+        assert_eq!(agreement, 1.0);
+        assert!(dy > MIN_TEMPORAL_PHASE_SHIFT_PX);
+    }
 
     #[test]
     fn blank_frames_are_unavailable_not_stationary() -> opencv::Result<()> {
