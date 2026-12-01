@@ -1,0 +1,39 @@
+# DeskEye repository improvement roadmap
+
+This is a persistent checklist of improvement opportunities from a repository-wide review. Work through it incrementally; it is a roadmap, not a commitment to a broad rewrite.
+
+## Big picture
+
+DeskEye already has useful boundaries between camera capture, motion estimation, transition policy, runtime coordination, OS integration, history, and the TUI. Configuration validation and atomic writes, privacy-conscious local processing, injected hardware interfaces, replay tooling, UI previews, and the pinned Nix environment are solid foundations.
+
+The main opportunity is **reliability and reproducible validation**, followed by reducing the responsibilities concentrated in the runtime and UI. Preserve the product's focused Linux/X11 scope unless there is a concrete reason to expand it. Prefer cohesive extractions over creating a crate or framework for every subsystem.
+
+## Priority 1 — Reliability and correctness
+
+- [ ] **1. Make runtime and camera lifecycle operations bounded.** Prevent shutdown deadlocks when the event queue is full; ensure blocking camera reads cannot make quit or camera changes hang; detect stale capture and recover; report unexpected runtime termination. Add regression coverage for these cases. (`src/runtime/worker.rs`, `src/runtime/events.rs`, `src/camera/mod.rs`, `src/osal/camera/v4l2.rs`)
+- [ ] **2. Make motion evidence gap-aware.** The transition detector can count elapsed time between matching observations without an explicit maximum-gap check. Define behavior for long gaps, reset/invalidate the optical-flow baseline and transition timers consistently, and add deterministic tests. (`src/domain/transition.rs`, `crates/deskeye-engine/src/motion_tracking.rs`)
+- [ ] **3. Unify activity eligibility and recovery.** Define one rule for whether activity tracking permits timers, history, and reminders. Ensure unavailable activity does not continue to accrue tracked time; decide how transient provider errors recover; test startup unavailability, mid-session failure, inactivity, and recovery. (`src/runtime/worker.rs`)
+- [ ] **4. Make settings application and degraded UI states reliable.** Tie acknowledgements to the submitted configuration so edits during a pending save cannot be mistaken for applied settings. Show persistent, distinct unavailable/error states (not empty data), and replace string-prefix warning classification with typed warning/state categories. (`src/ui/app.rs`, `src/ui/dashboard.rs`, `src/ui/history.rs`, `src/runtime/state.rs`, `src/runtime/events.rs`)
+
+## Priority 2 — Regression coverage and automated checks
+
+- [ ] **5. Build a reproducible detection regression suite.** Add checked-in, redistributable replay scenarios or deterministic generated sequences that run from a fresh checkout. Cover stationary scenes, raise/lower cycles, foreground motion, weak texture, lighting changes, dropped frames, and reversals; check supported processing rates and track false transitions, missed transitions, and confirmation delay. Document fixture provenance. (`tests/fixtures/`, `crates/deskeye-engine/`, `src/detection/`, `tools/deskeye-replay/`)
+- [ ] **6. Add hardware-independent runtime lifecycle tests.** Cover full event queues, stalled cameras, activity and database failures, configuration changes while monitoring, recovery, and clean shutdown, using the existing injected backends. (`src/runtime/worker.rs`, `src/camera/`)
+- [ ] **7. Enforce a canonical project check in CI.** Run the workspace build, formatting, Clippy and Rust tests across targets, shell tests, ShellCheck, and checked-in replay scenarios. Keep local instructions and CI aligned; use Nix where practical, document the minimum Rust version, and consider dependency/security checks if they fit the maintenance workflow. (`flake.nix`, `docs/reference.md`)
+
+## Priority 3 — Data integrity and maintainability
+
+- [ ] **8. Make history storage robust.** Use transactions for multi-step mutations such as `trim_after()`; prevent multiple instances from closing or altering one another's sessions; validate schema versions before modifying a database; and define/test behavior for ambiguous or nonexistent local midnights. (`src/history.rs`)
+- [ ] **9. Keep history queries off the monitoring hot path.** Batch daily summaries or otherwise avoid up to 365 individual queries on the runtime worker, so history browsing cannot delay camera or activity processing. (`src/runtime/worker.rs`, `src/history.rs`)
+- [ ] **10. Simplify subsystem ownership without a broad rewrite.** Extract cohesive history and reminder policy from the runtime worker; separate screen-specific state (especially settings draft/pending-save state) from the UI coordinator; and move shared detection/policy types behind an application-independent boundary so the live app and replay tool use the same pipeline. (`src/runtime/worker.rs`, `src/ui/app.rs`, `Cargo.toml`, `crates/deskeye-engine/`, `src/detection/`, `tools/deskeye-replay/`)
+
+## Priority 4 — Usability and project guidance
+
+- [ ] **11. Improve camera selection and installation.** Investigate friendly camera names and stable device identifiers instead of relying only on numeric indices; consider migration behavior for existing configuration. Evaluate a tested Linux installation path so users do not need a development checkout and native build dependencies to try DeskEye. (`src/osal/camera/`, `src/config/`, `src/ui/app.rs`)
+- [ ] **12. Make contributor and user guidance accurate, concise, and reproducible.** Add brief architecture/dependency-direction guidance; provide replay examples that work from a fresh checkout; correct the transition-confirmation description (continued same-direction motion can confirm, as can stability); add a privacy-safe bug-report checklist; and document public fixture provenance/licensing. Keep README concise and update it only when claims are obsolete or inaccurate. (`README.md`, `docs/`, `tests/fixtures/README.md`, `src/domain/transition.rs`)
+
+## Guardrails
+
+- Preserve DeskEye's focused Linux/X11 scope unless there is a concrete user need to expand it.
+- Prefer incremental, testable changes over a broad architectural rewrite or a crate/framework for every subsystem.
+- Do not commit personal camera recordings, generated replay reports, or fixtures that disclose personal information.
