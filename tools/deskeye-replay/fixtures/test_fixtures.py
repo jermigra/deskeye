@@ -9,6 +9,40 @@ import generate
 
 
 class FixtureTests(unittest.TestCase):
+    def test_sparse_counterparts_preserve_motion_and_have_nearby_people(self):
+        self.assertEqual(len(generate.SCENARIOS), 10)
+        self.assertEqual(len({scenario.name for scenario in generate.SCENARIOS}), 10)
+        for original, sparse in zip(generate.DETAILED_SCENARIOS, generate.SCENARIOS[5:]):
+            self.assertEqual(sparse.name, f"sparse-{original.name}")
+            self.assertTrue(sparse.sparse)
+            self.assertNotEqual(sparse.activity, "none")
+            self.assertEqual(sparse.initial, original.initial)
+            self.assertEqual(sparse.movements, original.movements)
+
+    def test_sparse_room_is_mostly_blank_and_has_only_three_landmarks(self):
+        background = generate.sparse_room(101)
+        blank = Image.new("RGB", background.size, background.getpixel((0, 0)))
+        changed = ImageChops.difference(background, blank).convert("L")
+        occupied = sum(changed.histogram()[1:]) / (background.width * background.height)
+        self.assertLess(occupied, 0.04)
+        self.assertGreater(occupied, 0.02)
+        self.assertIsNone(ImageChops.difference(background.crop((110, 0, 530, 480)),
+                                               blank.crop((110, 0, 530, 480))).getbbox())
+        self.assertEqual(background.tobytes(), generate.sparse_room(101).tobytes())
+
+    def test_nearby_person_covers_a_large_fraction_of_the_visible_scene(self):
+        for scenario in generate.SCENARIOS[5:]:
+            for frame_index in range(generate.FPS * generate.SECONDS):
+                seconds = frame_index / generate.FPS
+                person = generate.near_person(seconds, scenario.activity,
+                                              generate.desk_height(scenario, seconds))
+                # The desk is drawn over the bottom 26 rows of the figure.
+                alpha = person.getchannel("A").crop((0, 0, 640, 334))
+                covered = sum(alpha.histogram()[128:]) / (640 * 360)
+                with self.subTest(scenario=scenario.name, frame=frame_index):
+                    self.assertGreater(covered, 0.30)
+                    self.assertLess(covered, 0.40)
+
     def test_motion_direction_endpoints_and_round_trip(self):
         for scenario in generate.SCENARIOS:
             previous = 80 if scenario.initial == "standing" else 0

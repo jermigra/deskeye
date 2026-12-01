@@ -2,7 +2,7 @@
 """Render small, original synthetic recordings for deskeye-replay."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 import random
@@ -33,9 +33,10 @@ class Scenario:
     activity: str
     description: str
     movements: tuple[Movement, ...] = ()
+    sparse: bool = False
 
 
-SCENARIOS = (
+DETAILED_SCENARIOS = (
     Scenario("quiet-sitting", "sitting", 101, "none",
              "Stationary sitting desk; mild sensor noise and exposure drift."),
     Scenario("foreground-activity", "sitting", 202, "busy",
@@ -49,6 +50,14 @@ SCENARIOS = (
     Scenario("round-trip", "sitting", 505, "busy",
              "Desk rises at 10-20s and lowers at 35-45s; foreground activity.",
              (Movement(10, 20, "standing"), Movement(35, 45, "sitting"))),
+)
+
+SCENARIOS = DETAILED_SCENARIOS + tuple(
+    replace(scenario, name=f"sparse-{scenario.name}", seed=scenario.seed + 1000,
+            activity="still" if scenario.activity == "none" else scenario.activity,
+            description=(f"{scenario.description} Mostly blank wall with three landmarks; "
+                         "large nearby foreground person."), sparse=True)
+    for scenario in DETAILED_SCENARIOS
 )
 
 
@@ -120,10 +129,27 @@ def room(seed: int) -> Image.Image:
     return canvas
 
 
+def sparse_room(seed: int) -> Image.Image:
+    """Only three small wall objects; no plaster texture, shelves, or brickwork."""
+    rng = random.Random(seed)
+    shade = rng.randrange(198, 213)
+    canvas = Image.new("RGB", (WIDTH, HEIGHT + TRAVEL + 40), (shade, shade - 7, shade - 18))
+    draw = ImageDraw.Draw(canvas)
+    # A small framed print, a plain clock, and a light switch. Everything else
+    # is featureless wall, including the parts revealed by camera travel.
+    draw.rectangle((32, 145, 100, 207), fill=(94, 82, 69))
+    draw.rectangle((37, 150, 95, 202), fill=(176, 188, 174))
+    draw.polygon(((44, 192), (64, 165), (88, 192)), fill=(100, 128, 116))
+    draw.ellipse((539, 95, 593, 149), fill=(234, 229, 212), outline=(104, 99, 86), width=3)
+    draw.line((566, 105, 566, 122, 580, 129), fill=(86, 82, 73), width=3)
+    draw.rectangle((553, 290, 577, 320), fill=(229, 223, 206), outline=(164, 157, 141), width=2)
+    draw.rectangle((562, 298, 569, 312), fill=(181, 176, 160))
+    return canvas
+
+
 def draw_person(frame: Image.Image, seconds: float, activity: str, height: float) -> None:
     if activity == "none":
         return
-    draw = ImageDraw.Draw(frame)
     # A near-desk person moves independently, rather than translating with the
     # background. Their modest apparent y shift also models camera elevation.
     x = 476 + 17 * math.sin(seconds * 0.65)
@@ -136,6 +162,11 @@ def draw_person(frame: Image.Image, seconds: float, activity: str, height: float
                 y -= 24
                 break
         y += 13 * math.sin(seconds * 1.9)
+    draw_person_shape(frame, x, y, seconds)
+
+
+def draw_person_shape(frame: Image.Image, x: float, y: float, seconds: float) -> None:
+    draw = ImageDraw.Draw(frame)
     skin, shirt = (187, 132, 98), (54, 84, 119)
     draw.polygon(((x - 34, y + 32), (x + 34, y + 32),
                   (x + 48, y + 126), (x - 48, y + 126)), fill=shirt)
@@ -149,6 +180,28 @@ def draw_person(frame: Image.Image, seconds: float, activity: str, height: float
     draw.ellipse((x - 85, y + 55 + wave, x - 71, y + 69 + wave), fill=skin)
 
 
+def near_person(seconds: float, activity: str, height: float) -> Image.Image:
+    """A four-times larger bust, cropped naturally by the camera's field of view."""
+    if activity == "still":
+        seconds = 0
+    x = 340 + 24 * math.sin(seconds * 0.65)
+    y = 45 + 6 * math.sin(seconds * 1.1) + height * 0.25
+    if activity == "busy":
+        # Lean to one side and back, continuously (no teleporting/cuts). The
+        # larger body intermittently hides the few wall landmarks.
+        for start in (5, 19, 39, 51):
+            if start <= seconds < start + 4:
+                x += 90 * math.sin(math.pi * (seconds - start) / 4)
+                break
+        y += 8 * math.sin(seconds * 1.9)
+    person = Image.new("RGBA", (200, 180))
+    draw_person_shape(person, 100, 30, seconds)
+    person = person.resize((800, 720), Image.Resampling.BILINEAR)
+    foreground = Image.new("RGBA", (WIDTH, HEIGHT))
+    foreground.paste(person, (round(x - 400), round(y - 120)))
+    return foreground
+
+
 def render(scenario: Scenario, background: Image.Image, frame_index: int) -> Image.Image:
     seconds = frame_index / FPS
     height = desk_height(scenario, seconds)
@@ -156,7 +209,11 @@ def render(scenario: Scenario, background: Image.Image, frame_index: int) -> Ima
     top = 100 - height
     frame = background.transform((WIDTH, HEIGHT), Image.Transform.AFFINE,
                                  (1, 0, 0, 0, 1, top), Image.Resampling.BILINEAR)
-    draw_person(frame, seconds, scenario.activity, height)
+    if scenario.sparse:
+        person = near_person(seconds, scenario.activity, height)
+        frame.paste(person, (0, 0), person)
+    else:
+        draw_person(frame, seconds, scenario.activity, height)
     draw = ImageDraw.Draw(frame)
     # The desk edge and mug move WITH the camera: they must not pan with the room.
     draw.rectangle((0, 334, WIDTH, HEIGHT), fill=(138, 102, 67))
@@ -198,7 +255,7 @@ def sidecar(scenario: Scenario) -> str:
 
 
 def generate(scenario: Scenario, output: Path) -> None:
-    background = room(scenario.seed)
+    background = sparse_room(scenario.seed) if scenario.sparse else room(scenario.seed)
     # Publish only complete encodings; do not leave a truncated committed MP4
     # behind if ffmpeg fails or generation is interrupted.
     with tempfile.TemporaryDirectory(prefix=".render-", dir=output) as temporary:

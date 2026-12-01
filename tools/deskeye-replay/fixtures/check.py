@@ -51,8 +51,8 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=ROOT / "tests/fixtures/local/reports")
     args = parser.parse_args()
     scenarios = sorted(args.fixtures_dir.glob("*.toml"))
-    if len(scenarios) != 5:
-        parser.error(f"expected five scenarios in {args.fixtures_dir}, found {len(scenarios)}")
+    if len(scenarios) != 10:
+        parser.error(f"expected ten scenarios in {args.fixtures_dir}, found {len(scenarios)}")
     if not args.replay_bin.is_file():
         parser.error("build deskeye-replay first, or provide --replay-bin")
     failures = []

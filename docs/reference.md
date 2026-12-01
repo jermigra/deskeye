@@ -126,8 +126,9 @@ cargo run --locked -p deskeye-replay -- \
 
 For repeatable checks, pass a TOML scenario with `--scenario`, for example
 `--scenario tests/fixtures/public/synthetic/raise-desk.toml --processing-fps 2`
-instead of `--video` and `--initial-position`. Five committed synthetic videos
-support replay at 1–4 FPS; see [the fixture guide](../tests/fixtures/README.md)
+instead of `--video` and `--initial-position`. Ten committed synthetic videos,
+including sparse-background scenes with a large nearby person, support replay
+at 1–4 FPS; see [the fixture guide](../tests/fixtures/README.md)
 for generation and batch-check commands. Keep personal recordings and reports
 in ignored `tests/fixtures/local/`. Real-camera behavior still needs testing on
 a Linux host with a camera.
