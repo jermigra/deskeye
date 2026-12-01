@@ -15,7 +15,21 @@ You'll need **Linux, an X11 session, and a camera that moves with your desk**.
 Aim it at a stationary, detailed background—plants, pictures, or shelves give
 the camera something to track, and make an excellent excuse for more decorations.
 
-With [Nix](https://nixos.org/download/) installed, run from a clone of this repo:
+For **Ubuntu 24.04 on x86-64 (amd64)**, check
+[GitHub Releases](https://github.com/jermigra/deskeye/releases) for a `.deb`
+package. Download it, then run from the download directory:
+
+```sh
+sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
+deskeye
+```
+
+APT installs the required runtime libraries; Rust and Nix are not needed.
+Packages are specific to Ubuntu 24.04, not every Debian/Ubuntu version. If no
+package is available yet, build from source instead.
+
+To build from source with [Nix](https://nixos.org/download/), run from a clone
+of this repo:
 
 ```sh
 nix develop
