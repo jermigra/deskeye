@@ -5,14 +5,20 @@
 
 use std::collections::VecDeque;
 
+mod estimate;
+mod frame;
+
+use estimate::unavailable;
+pub use estimate::{MotionEstimate, MotionSource, TrackRejections};
+use frame::prepare_frame;
+
 use opencv::{
-    core::{self, AlgorithmHint, Mat, Point2f, Scalar, Size, TermCriteria, Vector},
+    core::{self, Mat, Point2f, Scalar, Size, TermCriteria, Vector},
     imgproc,
     prelude::MatTraitConst,
     video,
 };
 
-const TRACK_WIDTH: i32 = 320;
 const GRID_COLUMNS: usize = 4;
 const GRID_ROWS: usize = 3;
 const FEATURES_PER_CELL: i32 = 20;
@@ -33,63 +39,6 @@ const PHASE_MOTION_THRESHOLD_PX: f64 = MOTION_THRESHOLD_PX;
 const MIN_TEMPORAL_PHASE_SHIFT_PX: f64 = 0.20;
 const MIN_TEMPORAL_PHASE_SUM_PX: f64 = 0.55;
 const TEMPORAL_PHASE_WINDOW: usize = 2;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MotionSource {
-    SparseFlow,
-    PhaseCorrelation,
-    Combined,
-    #[default]
-    Unavailable,
-}
-
-/// Sparse-flow motion summary for one adjacent frame pair.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MotionEstimate {
-    /// Median vertical displacement at the reduced analysis resolution.
-    pub dy: Option<f64>,
-    /// Sparse-flow estimate before coarse phase-correlation refinement.
-    pub sparse_dy: Option<f64>,
-    /// Median displacement across supported coarse image regions.
-    pub phase_dy: Option<f64>,
-    pub phase_response: Option<f64>,
-    /// Frame intervals covered by the selected phase measurement.
-    pub phase_frame_span: usize,
-    /// Signed displacement accumulated across consecutive subthreshold phase
-    /// measurements that jointly confirmed motion.
-    pub phase_accumulated_dy: Option<f64>,
-    /// Number of regions with a usable local phase-correlation measurement.
-    pub phase_regions: usize,
-    /// Number of regions agreeing with the robust phase displacement.
-    pub phase_consensus_regions: usize,
-    pub phase_agreement: Option<f64>,
-    pub phase_moving: Option<bool>,
-    pub sparse_moving: Option<bool>,
-    pub sparse_moving_fraction: Option<f64>,
-    pub sparse_stationary_fraction: Option<f64>,
-    pub sparse_direction_agreement: Option<f64>,
-    /// Estimator selected for `dy` and `moving`.
-    pub source: MotionSource,
-    pub valid_tracks: usize,
-    /// Number of grid cells contributing at least one valid track.
-    pub supporting_regions: usize,
-    /// Fraction of the grid with valid tracks.
-    pub spatial_coverage: f64,
-    /// Whether measurable vertical motion is present; unavailable when tracking
-    /// texture or spatial coverage is insufficient.
-    pub moving: Option<bool>,
-    /// Number of candidate tracks discarded at each validation stage.
-    pub rejected: TrackRejections,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TrackRejections {
-    pub forward_backward: usize,
-    pub track_error: usize,
-    pub round_trip: usize,
-    pub horizontal_displacement: usize,
-    pub vertical_displacement: usize,
-}
 
 /// Stateful sparse Lucas-Kanade tracker. Feed every selected low-resolution
 /// camera frame; reset it after capture gaps or camera changes.
@@ -206,31 +155,6 @@ fn prefer_extended_phase(
         && extended
             .phase_agreement
             .is_some_and(|agreement| agreement >= 0.75)
-}
-
-fn unavailable() -> MotionEstimate {
-    MotionEstimate {
-        dy: None,
-        sparse_dy: None,
-        phase_dy: None,
-        phase_response: None,
-        phase_frame_span: 0,
-        phase_accumulated_dy: None,
-        phase_regions: 0,
-        phase_consensus_regions: 0,
-        phase_agreement: None,
-        phase_moving: None,
-        sparse_moving: None,
-        sparse_moving_fraction: None,
-        sparse_stationary_fraction: None,
-        sparse_direction_agreement: None,
-        source: MotionSource::Unavailable,
-        valid_tracks: 0,
-        supporting_regions: 0,
-        spatial_coverage: 0.0,
-        moving: None,
-        rejected: TrackRejections::default(),
-    }
 }
 
 fn refine_with_phase_correlation(
@@ -500,53 +424,6 @@ fn select_motion_source(estimate: &mut MotionEstimate) {
         estimate.dy = None;
         estimate.moving = None;
     }
-}
-
-fn prepare_frame(frame: &Mat) -> opencv::Result<Mat> {
-    if frame.empty() {
-        return Err(opencv::Error::new(core::StsBadArg, "motion frame is empty"));
-    }
-    let mut gray = Mat::default();
-    match frame.channels() {
-        1 => frame.copy_to(&mut gray)?,
-        3 => imgproc::cvt_color(
-            frame,
-            &mut gray,
-            imgproc::COLOR_BGR2GRAY,
-            0,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?,
-        4 => imgproc::cvt_color(
-            frame,
-            &mut gray,
-            imgproc::COLOR_BGRA2GRAY,
-            0,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?,
-        channels => {
-            return Err(opencv::Error::new(
-                core::StsBadArg,
-                format!("unsupported motion frame with {channels} channels"),
-            ));
-        }
-    }
-    let width = TRACK_WIDTH.min(gray.cols());
-    let height = ((f64::from(gray.rows()) * f64::from(width) / f64::from(gray.cols())).round()
-        as i32)
-        .max(2);
-    if width == gray.cols() && height == gray.rows() {
-        return Ok(gray);
-    }
-    let mut resized = Mat::default();
-    imgproc::resize(
-        &gray,
-        &mut resized,
-        Size::new(width, height),
-        0.0,
-        0.0,
-        imgproc::INTER_AREA,
-    )?;
-    Ok(resized)
 }
 
 fn detect_grid_features(image: &Mat) -> opencv::Result<Vector<Point2f>> {
