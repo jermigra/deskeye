@@ -7,6 +7,21 @@ license = "MIT"
 repository = "https://github.com/jermigra/deskeye"
 readme = "README.md"
 
+[package.metadata.deb]
+maintainer = "jermigra <71725268+jermigra@users.noreply.github.com>"
+copyright = "2026 jermigra"
+license-file = ["LICENSE", "0"]
+extended-description = "A terminal companion that uses a desk-mounted camera to track sit/stand desk position locally. Requires a Linux X11 session and a camera that moves with the desk."
+depends = "$auto"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/deskeye", "usr/bin/deskeye", "755"],
+    ["README.md", "usr/share/doc/deskeye/README.md", "644"],
+    ["docs/reference.md", "usr/share/doc/deskeye/docs/reference.md", "644"],
+    ["docs/camera-sharing.md", "usr/share/doc/deskeye/docs/camera-sharing.md", "644"],
+]
+
 [workspace]
 members = [".", "deskeye-engine", "tools/deskeye-replay"]
 resolver = "2"
