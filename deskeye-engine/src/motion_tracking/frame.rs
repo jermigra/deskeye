@@ -1,7 +1,7 @@
 //! Input frame normalization for motion tracking.
 
 use opencv::{
-    core::{self, AlgorithmHint, Mat, Size},
+    core::{self, Mat, Size},
     imgproc,
     prelude::MatTraitConst,
 };
@@ -15,20 +15,9 @@ pub(super) fn prepare_frame(frame: &Mat) -> opencv::Result<Mat> {
     let mut gray = Mat::default();
     match frame.channels() {
         1 => frame.copy_to(&mut gray)?,
-        3 => imgproc::cvt_color(
-            frame,
-            &mut gray,
-            imgproc::COLOR_BGR2GRAY,
-            0,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?,
-        4 => imgproc::cvt_color(
-            frame,
-            &mut gray,
-            imgproc::COLOR_BGRA2GRAY,
-            0,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
-        )?,
+        // Default arguments work with both OpenCV 4.6 and newer AlgorithmHint APIs.
+        3 => imgproc::cvt_color_def(frame, &mut gray, imgproc::COLOR_BGR2GRAY)?,
+        4 => imgproc::cvt_color_def(frame, &mut gray, imgproc::COLOR_BGRA2GRAY)?,
         channels => {
             return Err(opencv::Error::new(
                 core::StsBadArg,
@@ -53,4 +42,27 @@ pub(super) fn prepare_frame(frame: &Mat) -> opencv::Result<Mat> {
         imgproc::INTER_AREA,
     )?;
     Ok(resized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opencv::core::Scalar;
+
+    #[test]
+    fn prepare_frame_converts_bgr_and_bgra_to_gray() -> opencv::Result<()> {
+        for image_type in [core::CV_8UC3, core::CV_8UC4] {
+            let frame = Mat::new_rows_cols_with_default(
+                2,
+                3,
+                image_type,
+                Scalar::new(0.0, 0.0, 255.0, 127.0),
+            )?;
+            let gray = prepare_frame(&frame)?;
+            assert_eq!(gray.typ(), core::CV_8UC1);
+            assert_eq!(gray.size()?, frame.size()?);
+            assert_eq!(*gray.at_2d::<u8>(0, 0)?, 76);
+        }
+        Ok(())
+    }
 }
