@@ -1,7 +1,7 @@
 use std::{
     io,
     sync::Arc,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -18,12 +18,13 @@ use crate::{
 use super::{
     RuntimeEvent,
     commands::RuntimeCommand,
+    events::{RuntimeEventReceiver, RuntimeEventSender, event_channel},
     state::{MonitorState, ObservationSample, append_observation},
 };
 
 pub struct MonitorRuntime {
     commands: Sender<RuntimeCommand>,
-    events: Receiver<RuntimeEvent>,
+    events: RuntimeEventReceiver,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -33,7 +34,7 @@ impl MonitorRuntime {
             .validate()
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
         let (command_tx, command_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::sync_channel(32);
+        let (event_tx, event_rx) = event_channel();
         let worker = thread::Builder::new()
             .name("deskeye-runtime".into())
             .spawn(move || Worker::new(config, store, command_rx, event_tx).run())?;
@@ -78,7 +79,7 @@ struct Worker {
     config: AppConfig,
     store: ConfigStore,
     commands: Receiver<RuntimeCommand>,
-    events: SyncSender<RuntimeEvent>,
+    events: RuntimeEventSender,
     state: MonitorState,
     camera: Option<CameraCaptureWorker>,
     camera_backend: Arc<dyn CameraBackend>,
@@ -114,7 +115,7 @@ impl Worker {
         config: AppConfig,
         store: ConfigStore,
         commands: Receiver<RuntimeCommand>,
-        events: SyncSender<RuntimeEvent>,
+        events: RuntimeEventSender,
     ) -> Self {
         let activity = osal::activity_source();
         let history = osal::default_history_path().and_then(|path| {
@@ -138,7 +139,7 @@ impl Worker {
         config: AppConfig,
         store: ConfigStore,
         commands: Receiver<RuntimeCommand>,
-        events: SyncSender<RuntimeEvent>,
+        events: RuntimeEventSender,
         sources: WorkerSources,
     ) -> Self {
         let now = Instant::now();
@@ -757,16 +758,12 @@ impl Worker {
     fn publish_state(&mut self) {
         // State snapshots are replaceable: avoid blocking capture or allowing
         // stale UI state to build up if a frontend temporarily stops reading.
-        match self
+        if self
             .events
-            .try_send(RuntimeEvent::StateChanged(Box::new(self.state.clone())))
+            .send(RuntimeEvent::StateChanged(Box::new(self.state.clone())))
         {
-            Ok(()) => {}
-            Err(mpsc::TrySendError::Full(_)) => {
-                self.state.capture.dropped_state_snapshots =
-                    self.state.capture.dropped_state_snapshots.saturating_add(1);
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => {}
+            self.state.capture.dropped_state_snapshots =
+                self.state.capture.dropped_state_snapshots.saturating_add(1);
         }
     }
 }
@@ -807,7 +804,7 @@ mod tests {
         config: AppConfig,
         store: ConfigStore,
         commands: Receiver<RuntimeCommand>,
-        events: SyncSender<RuntimeEvent>,
+        events: RuntimeEventSender,
     ) -> Worker {
         Worker::with_sources(
             config,
@@ -899,7 +896,7 @@ mod tests {
     fn camera_discovery_uses_injected_backend_and_reports_errors() {
         for fails in [false, true] {
             let (_tx, commands) = mpsc::channel();
-            let (events, received) = mpsc::sync_channel(32);
+            let (events, received) = event_channel();
             let mut worker = test_worker(
                 AppConfig::default(),
                 ConfigStore::new("unused.toml".into()),
@@ -911,8 +908,7 @@ mod tests {
                 discovery_fails: fails,
             });
             worker.handle_command(RuntimeCommand::DiscoverCameras);
-            let discovery = received
-                .try_iter()
+            let discovery = std::iter::from_fn(|| received.try_recv().ok())
                 .find_map(|event| match event {
                     RuntimeEvent::CamerasDiscovered(discovery) => Some(discovery),
                     _ => None,
@@ -929,9 +925,37 @@ mod tests {
     }
 
     #[test]
+    fn runtime_shutdown_completes_with_an_unread_event_backlog() {
+        let (commands, command_rx) = mpsc::channel();
+        let (events, event_rx) = event_channel();
+        for index in 0..32 {
+            events.send(RuntimeEvent::Warning(format!("queued warning {index}")));
+        }
+        let worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new("unused.toml".into()),
+            command_rx,
+            events,
+        );
+        let worker = thread::spawn(move || worker.run());
+        let mut runtime = MonitorRuntime {
+            commands,
+            events: event_rx,
+            worker: Some(worker),
+        };
+
+        runtime.stop();
+
+        assert!(
+            std::iter::from_fn(|| runtime.try_recv().ok())
+                .any(|event| matches!(event, RuntimeEvent::Stopped))
+        );
+    }
+
+    #[test]
     fn runtime_reconnects_camera_after_backend_open_failure() {
         let (_tx, commands) = mpsc::channel();
-        let (events, _received) = mpsc::sync_channel(32);
+        let (events, _received) = event_channel();
         let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new("unused.toml".into()),
@@ -984,7 +1008,7 @@ mod tests {
     #[test]
     fn detected_suspend_closes_history_at_checkpoint_and_starts_a_new_interval() {
         let (_tx, commands) = mpsc::channel();
-        let (events, _received) = mpsc::sync_channel(32);
+        let (events, _received) = event_channel();
         let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new("unused.toml".into()),
@@ -1038,7 +1062,7 @@ mod tests {
     #[test]
     fn notification_failure_preserves_banner_and_late_snooze_is_validated() {
         let (commands, command_rx) = mpsc::channel();
-        let (events, received) = mpsc::sync_channel(32);
+        let (events, received) = event_channel();
         let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new("unused.toml".into()),
@@ -1050,8 +1074,7 @@ mod tests {
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         worker.sitting_reminder_since = Some(now);
         worker.update_sitting_reminder(now + Duration::from_secs(45 * 60));
-        let request = received
-            .try_iter()
+        let request = std::iter::from_fn(|| received.try_recv().ok())
             .find_map(|event| match event {
                 RuntimeEvent::ReminderNotificationRequested {
                     reminder_id,
@@ -1105,7 +1128,7 @@ mod tests {
     #[test]
     fn activity_polling_handles_idle_active_and_provider_failure() {
         let (_tx, rx) = mpsc::channel();
-        let (events, _rx) = mpsc::sync_channel(32);
+        let (events, _rx) = event_channel();
         let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new(std::env::temp_dir().join("unused-activity-test.toml")),
@@ -1142,7 +1165,7 @@ mod tests {
         let temp =
             std::env::temp_dir().join(format!("deskeye-runtime-{}.toml", std::process::id()));
         let (command_tx, command_rx) = mpsc::channel();
-        let (event_tx, _event_rx) = mpsc::sync_channel(32);
+        let (event_tx, _event_rx) = event_channel();
         let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new(temp.clone()),
@@ -1179,7 +1202,7 @@ mod tests {
             std::process::id()
         ));
         let (_command_tx, command_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::sync_channel(32);
+        let (event_tx, event_rx) = event_channel();
         let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new(temp),
@@ -1195,16 +1218,17 @@ mod tests {
         worker.update_sitting_reminder(now + Duration::from_secs(45 * 60));
         let reminder_id = worker.state.sitting_reminder_id;
         assert!(worker.state.sitting_reminder_active);
-        assert!(event_rx.try_iter().any(|event| matches!(
-            event,
-            RuntimeEvent::ReminderNotificationRequested { reminder_id: id, .. }
-                if id == reminder_id
-        )));
+        assert!(
+            std::iter::from_fn(|| event_rx.try_recv().ok()).any(|event| matches!(
+                event,
+                RuntimeEvent::ReminderNotificationRequested { reminder_id: id, .. }
+                    if id == reminder_id
+            ))
+        );
 
         worker.update_sitting_reminder(now + Duration::from_secs(45 * 60 + 10));
         assert!(
-            !event_rx
-                .try_iter()
+            !std::iter::from_fn(|| event_rx.try_recv().ok())
                 .any(|event| matches!(event, RuntimeEvent::ReminderNotificationRequested { .. }))
         );
 
@@ -1222,7 +1246,7 @@ mod tests {
             std::process::id()
         ));
         let (command_tx, command_rx) = mpsc::channel();
-        let (event_tx, _event_rx) = mpsc::sync_channel(32);
+        let (event_tx, _event_rx) = event_channel();
         let mut worker = test_worker(
             AppConfig::default(),
             ConfigStore::new(temp),

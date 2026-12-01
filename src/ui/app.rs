@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io,
+    sync::mpsc::TryRecvError,
     time::{Duration, Instant},
 };
 
@@ -32,12 +33,18 @@ pub fn run(mut runtime: MonitorRuntime, config: AppConfig) -> io::Result<()> {
     let mut app = App::new(config);
     runtime
         .send(RuntimeCommand::DiscoverCameras)
-        .map_err(|_| io::Error::other("monitor runtime stopped"))?;
+        .map_err(|_| io::Error::other("monitor runtime terminated unexpectedly"))?;
     app.request_history(&runtime);
 
     while !app.quit {
-        while let Ok(event) = runtime.try_recv() {
+        while let Some(event) = next_runtime_event(runtime.try_recv())? {
             app.handle_runtime_event(event, &runtime);
+            if app.quit {
+                break;
+            }
+        }
+        if app.quit {
+            break;
         }
         if app.last_history_request.elapsed() >= Duration::from_secs(15) {
             if app.screen == Screen::History {
@@ -56,6 +63,18 @@ pub fn run(mut runtime: MonitorRuntime, config: AppConfig) -> io::Result<()> {
     }
     runtime.stop();
     Ok(())
+}
+
+fn next_runtime_event(
+    received: Result<RuntimeEvent, TryRecvError>,
+) -> io::Result<Option<RuntimeEvent>> {
+    match received {
+        Ok(event) => Ok(Some(event)),
+        Err(TryRecvError::Empty) => Ok(None),
+        Err(TryRecvError::Disconnected) => {
+            Err(io::Error::other("monitor runtime terminated unexpectedly"))
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1078,6 +1097,13 @@ mod tests {
         assert_eq!(bounded_optional_step(1_440, true, 5, 1_440), 1_440);
         assert_eq!(format_optional_minutes(0), "Off");
         assert_eq!(format_optional_minutes(45), "45 minutes");
+    }
+
+    #[test]
+    fn unexpected_runtime_termination_is_reported_as_an_io_failure() {
+        let error = next_runtime_event(Err(TryRecvError::Disconnected)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "monitor runtime terminated unexpectedly");
     }
 
     #[test]
