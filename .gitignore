@@ -4,3 +4,4 @@ target/
 tests/fixtures/local/
 /deskeye-replay-report/
 /tools/deskeye-replay/fixtures/__pycache__/
+__pycache__/
