@@ -120,13 +120,17 @@ Replay a local video without a camera or X11:
 
 ```sh
 cargo run --locked -p deskeye-replay -- \
-  --video tests/fixtures/local/raise-desk.mp4 \
+  --video tests/fixtures/public/synthetic/raise-desk.mp4 \
   --initial-position sitting
 ```
 
-For repeatable checks, pass a TOML scenario with `--scenario`; see
-`tests/fixtures/local/` for an example. Real-camera behavior still needs testing
-on a Linux host with a camera.
+For repeatable checks, pass a TOML scenario with `--scenario`, for example
+`--scenario tests/fixtures/public/synthetic/raise-desk.toml --processing-fps 2`
+instead of `--video` and `--initial-position`. Five committed synthetic videos
+support replay at 1–4 FPS; see [the fixture guide](../tests/fixtures/README.md)
+for generation and batch-check commands. Keep personal recordings and reports
+in ignored `tests/fixtures/local/`. Real-camera behavior still needs testing on
+a Linux host with a camera.
 
 ## License
 
