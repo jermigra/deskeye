@@ -8,6 +8,7 @@ use ratatui::{
 };
 
 use crate::history::DailySummary;
+use crate::runtime::SubsystemWarnings;
 
 use super::{
     app::{format_duration, format_optional_duration},
@@ -19,20 +20,76 @@ use super::{
 
 const SELECTED_ROW_BACKGROUND: Color = Color::Rgb(38, 52, 58);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HistoryStatus {
+    Loading,
+    Empty,
+    Available,
+    Unavailable(String),
+    Failed(String),
+    Stale(String),
+}
+
+pub(super) struct HistoryRenderOptions<'a> {
+    pub selected: usize,
+    pub selected_summary: Option<DailySummary>,
+    pub clear_confirmation: bool,
+    pub status: &'a HistoryStatus,
+    pub warnings: &'a SubsystemWarnings,
+}
+
+impl HistoryStatus {
+    pub(super) fn label(&self) -> String {
+        match self {
+            Self::Loading => "Loading history…".into(),
+            Self::Empty => "History available · no recorded days yet".into(),
+            Self::Available => "History available".into(),
+            Self::Unavailable(error) => format!("History unavailable: {error}"),
+            Self::Failed(error) => format!("History load failed: {error}"),
+            Self::Stale(error) => format!("History is stale · refresh failed: {error}"),
+        }
+    }
+
+    pub(super) fn dashboard_label(&self) -> String {
+        match self {
+            Self::Loading => "History loading".into(),
+            Self::Empty => "History empty".into(),
+            Self::Available => "History available".into(),
+            Self::Unavailable(_) => "History unavailable".into(),
+            Self::Failed(_) => "History load failed".into(),
+            Self::Stale(_) => "History stale · refresh failed".into(),
+        }
+    }
+
+    pub(super) fn is_degraded(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable(_) | Self::Failed(_) | Self::Stale(_)
+        )
+    }
+}
+
 pub(super) fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     dates: &[NaiveDate],
     summaries: &[DailySummary],
-    selected: usize,
-    selected_summary: Option<DailySummary>,
-    clear_confirmation: bool,
+    options: HistoryRenderOptions<'_>,
 ) {
+    let HistoryRenderOptions {
+        selected,
+        selected_summary,
+        clear_confirmation,
+        status,
+        warnings,
+    } = options;
     if area.is_empty() {
         return;
     }
 
-    let header_height = area.height.min(2);
+    let header_height = area
+        .height
+        .min(3u16.saturating_add(warnings.entries().len() as u16));
     let footer_height = area.height.saturating_sub(header_height).min(2);
     let content_height = area.height.saturating_sub(header_height + footer_height);
     let desired_detail_height = if area.height >= 18 {
@@ -52,8 +109,8 @@ pub(super) fn render(
     ])
     .split(area);
 
-    render_header(frame, chunks[0], dates.len());
-    render_day_list(frame, chunks[1], dates, summaries, selected);
+    render_header(frame, chunks[0], dates.len(), status, warnings);
+    render_day_list(frame, chunks[1], dates, summaries, selected, status);
     render_selected_day(
         frame,
         chunks[2],
@@ -63,35 +120,69 @@ pub(super) fn render(
     render_history_footer(frame, chunks[3], clear_confirmation);
 }
 
-fn render_header(frame: &mut Frame<'_>, area: Rect, day_count: usize) {
+fn render_header(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    day_count: usize,
+    status: &HistoryStatus,
+    warnings: &SubsystemWarnings,
+) {
     if area.is_empty() {
         return;
     }
+    let top = Rect::new(area.x, area.y, area.width, 1);
+    let columns = Layout::horizontal([Constraint::Min(1), Constraint::Length(22)]).split(top);
+    frame.render_widget(
+        Paragraph::new("DeskEye · History")
+            .style(Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD)),
+        columns[0],
+    );
+    let count = format!(
+        "{day_count} recorded day{}",
+        if day_count == 1 { "" } else { "s" }
+    );
+    frame.render_widget(
+        Paragraph::new(count)
+            .alignment(Alignment::Right)
+            .style(Style::default().fg(COLOR_MUTED)),
+        columns[1],
+    );
+    if area.height >= 3 {
+        let status_row = Rect::new(area.x, area.y + 1, area.width, 1);
+        let error = matches!(
+            status,
+            HistoryStatus::Unavailable(_) | HistoryStatus::Failed(_) | HistoryStatus::Stale(_)
+        );
+        frame.render_widget(
+            Paragraph::new(status.label()).style(Style::default().fg(if error {
+                COLOR_AMBER
+            } else {
+                COLOR_MUTED
+            })),
+            status_row,
+        );
+    }
+    let mut warning_y = area.y.saturating_add(2);
+    for (category, message) in warnings.entries() {
+        if warning_y >= area.bottom().saturating_sub(1) {
+            break;
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("{category} warning · "),
+                    Style::default()
+                        .fg(COLOR_AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(message, Style::default().fg(COLOR_AMBER)),
+            ])),
+            Rect::new(area.x, warning_y, area.width, 1),
+        );
+        warning_y = warning_y.saturating_add(1);
+    }
     if area.height > 1 {
-        let top = Rect::new(area.x, area.y, area.width, 1);
-        let columns = Layout::horizontal([Constraint::Min(1), Constraint::Length(22)]).split(top);
-        frame.render_widget(
-            Paragraph::new("DeskEye · History")
-                .style(Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD)),
-            columns[0],
-        );
-        let count = format!(
-            "{day_count} recorded day{}",
-            if day_count == 1 { "" } else { "s" }
-        );
-        frame.render_widget(
-            Paragraph::new(count)
-                .alignment(Alignment::Right)
-                .style(Style::default().fg(COLOR_MUTED)),
-            columns[1],
-        );
-        render_rule(frame, Rect::new(area.x, area.y + 1, area.width, 1));
-    } else {
-        frame.render_widget(
-            Paragraph::new("DeskEye · History")
-                .style(Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD)),
-            area,
-        );
+        render_rule(frame, Rect::new(area.x, area.bottom() - 1, area.width, 1));
     }
 }
 
@@ -101,6 +192,7 @@ fn render_day_list(
     dates: &[NaiveDate],
     summaries: &[DailySummary],
     selected: usize,
+    status: &HistoryStatus,
 ) {
     if area.is_empty() {
         return;
@@ -116,8 +208,15 @@ fn render_day_list(
         return;
     }
     if dates.is_empty() {
+        let empty_message = match status {
+            HistoryStatus::Empty | HistoryStatus::Stale(_) => "No recorded days yet.",
+            HistoryStatus::Loading => "Loading history…",
+            HistoryStatus::Unavailable(_) => "History is unavailable.",
+            HistoryStatus::Failed(_) => "History could not be loaded.",
+            HistoryStatus::Available => "No recorded days yet.",
+        };
         frame.render_widget(
-            Paragraph::new("No recorded days yet.").style(Style::default().fg(COLOR_MUTED)),
+            Paragraph::new(empty_message).style(Style::default().fg(COLOR_MUTED)),
             table_area,
         );
         return;

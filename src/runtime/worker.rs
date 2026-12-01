@@ -25,12 +25,9 @@ use super::{
 const CAMERA_NO_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CAMERA_STALE_WARNING: &str =
     "Camera capture has stopped delivering frames; desk position may be out of date.";
-const CAMERA_RECOVERED_WARNING: &str =
-    "Camera recovered; movement may have been missed. Press f if position is wrong.";
 const ACTIVITY_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const ACTIVITY_RETRY_MAX: Duration = Duration::from_secs(60);
 const ACTIVITY_PENDING: &str = "waiting for a successful activity check";
-const ACTIVITY_WARNING_PREFIX: &str = "activity detection unavailable:";
 
 type ActivitySourceFactory = Box<dyn FnMut() -> io::Result<Box<dyn ActivitySource>> + Send>;
 
@@ -186,9 +183,14 @@ impl Worker {
         let history = match sources.history {
             Ok(history) => Some(history),
             Err(error) => {
-                let _ = events.send(RuntimeEvent::Warning(format!(
-                    "statistics history unavailable: {error}"
-                )));
+                let message = format!("statistics history unavailable: {error}");
+                state
+                    .warnings
+                    .set(super::WarningCategory::History, Some(message.clone()));
+                let _ = events.send(RuntimeEvent::WarningChanged {
+                    category: super::WarningCategory::History,
+                    message: Some(message),
+                });
                 None
             }
         };
@@ -299,7 +301,6 @@ impl Worker {
                         error,
                     }));
             }
-            RuntimeCommand::SelectCamera(index) => self.select_camera(index),
             RuntimeCommand::SetInitialPosition(position) => {
                 self.end_history_session(unix_now());
                 self.last_history_input_at = Some(unix_now());
@@ -335,10 +336,16 @@ impl Worker {
                     }
                     self.publish_history(None);
                 }
-                Some(Err(error)) => self.publish_history_error(error.to_string()),
-                None => self.publish_history_error("statistics history is unavailable".into()),
+                Some(Err(error)) => {
+                    self.publish_history_error(super::HistoryLoadError::Failed(error.to_string()))
+                }
+                None => self.publish_history_error(super::HistoryLoadError::Unavailable(
+                    "statistics history is unavailable".into(),
+                )),
             },
-            RuntimeCommand::ApplyConfig(config) => self.apply_config(config),
+            RuntimeCommand::ApplyConfig { request_id, config } => {
+                self.apply_config(request_id, config)
+            }
             RuntimeCommand::SnoozeReminder { reminder_id } => {
                 if reminder_id == self.sitting_reminder_id
                     && self.state.sitting_reminder_active
@@ -357,25 +364,20 @@ impl Worker {
         }
     }
 
-    fn select_camera(&mut self, index: i32) {
-        if index < 0 {
-            self.reject_config("camera device index must be zero or greater".into());
-            return;
-        }
-        let mut config = self.config.clone();
-        config.camera.device_index = Some(index);
-        self.apply_config(config);
-    }
-
-    fn apply_config(&mut self, config: AppConfig) {
+    fn apply_config(&mut self, request_id: u64, config: AppConfig) {
         if let Err(message) = config.validate() {
-            self.reject_config(message);
+            self.reject_config(request_id, config, message);
             return;
         }
         if let Err(error) = self.store.save(&config) {
-            self.reject_config(format!("could not save configuration: {error}"));
+            self.reject_config(
+                request_id,
+                config,
+                format!("could not save configuration: {error}"),
+            );
             return;
         }
+        let submitted_config = config.clone();
         let camera_changed = config.camera.device_index != self.config.camera.device_index;
         let processing_rate_changed =
             config.camera.processing_fps != self.config.camera.processing_fps;
@@ -396,9 +398,10 @@ impl Worker {
                 self.state.position = None;
                 self.state.position_since = None;
                 self.state.paused_position_elapsed = None;
-                self.state.warning = None;
-                self.capture_recovery_warning_pending = false;
+                self.set_warning(super::WarningCategory::Camera, None);
+                self.set_camera_missed_movement(false);
                 self.capture_recovery_warning_active = false;
+                self.capture_recovery_warning_pending = false;
                 self.capture_unavailable_since = None;
                 self.capture_stale_reported = false;
             } else if was_available {
@@ -421,21 +424,26 @@ impl Worker {
             self.next_reconnect_at = now;
         }
         self.next_frame_at = Instant::now();
-        let _ = self.events.send(RuntimeEvent::ConfigurationApplied);
+        let _ = self.events.send(RuntimeEvent::ConfigurationApplied {
+            request_id,
+            config: submitted_config,
+        });
         self.publish_state();
     }
 
-    fn reject_config(&mut self, message: String) {
-        let _ = self
-            .events
-            .send(RuntimeEvent::ConfigurationRejected(message));
+    fn reject_config(&mut self, request_id: u64, config: AppConfig, message: String) {
+        let _ = self.events.send(RuntimeEvent::ConfigurationRejected {
+            request_id,
+            config,
+            message,
+        });
     }
 
     fn start_camera_worker(&mut self) {
         let Some(index) = self.config.camera.device_index else {
             return;
         };
-        if self.state.warning.is_some() {
+        if self.state.warnings.camera.is_some() {
             self.state.capture.reconnects = self.state.capture.reconnects.saturating_add(1);
         }
         let started_at = Instant::now();
@@ -459,7 +467,10 @@ impl Worker {
                 self.capture_recovery_warning_pending = true;
                 self.state.camera_index = Some(index);
                 self.state.camera_connected = false;
-                self.set_warning(Some(format!("could not start camera {index}: {error}")));
+                self.set_warning(
+                    super::WarningCategory::Camera,
+                    Some(format!("could not start camera {index}: {error}")),
+                );
                 self.next_reconnect_at = Instant::now() + Duration::from_secs(5);
                 self.publish_state();
             }
@@ -506,7 +517,10 @@ impl Worker {
             );
             self.camera.take();
             self.state.camera_connected = false;
-            self.set_warning(Some(format!("camera capture failed: {error}")));
+            self.set_warning(
+                super::WarningCategory::Camera,
+                Some(format!("camera capture failed: {error}")),
+            );
             self.next_reconnect_at = now + Duration::from_secs(5);
             self.reset_motion();
             self.publish_state();
@@ -520,7 +534,10 @@ impl Worker {
             self.capture_recovery_warning_pending = true;
             if stale_warning_new {
                 self.capture_stale_reported = true;
-                self.set_warning(Some(CAMERA_STALE_WARNING.into()));
+                self.set_warning(
+                    super::WarningCategory::Camera,
+                    Some(CAMERA_STALE_WARNING.into()),
+                );
             }
         } else if capture_status.last_received_at.is_some() {
             self.capture_stale_reported = false;
@@ -580,7 +597,10 @@ impl Worker {
             Err(error) => {
                 self.state.capture.last_analysis_duration = Some(analysis_started.elapsed());
                 self.reset_motion();
-                self.set_warning(Some(format!("motion analysis failed: {error}")));
+                self.set_warning(
+                    super::WarningCategory::Motion,
+                    Some(format!("motion analysis failed: {error}")),
+                );
                 self.publish_state();
             }
         }
@@ -596,6 +616,7 @@ impl Worker {
             return;
         }
         let evidence = observation.evidence;
+        self.set_warning(super::WarningCategory::Motion, None);
         self.state.latest_motion = Some(evidence);
         if let Some(transition) = observation.transition {
             self.end_history_session(unix_now());
@@ -670,7 +691,7 @@ impl Worker {
             super::ActivityStatus::Inactive
         };
         let changed = self.transition_activity_status(status, at);
-        let warning_cleared = self.clear_activity_warning();
+        let warning_cleared = self.clear_warning(super::WarningCategory::Activity);
         self.sync_history_activity(idle, at, wall_unix);
         if changed || warning_cleared {
             self.publish_state();
@@ -765,9 +786,8 @@ impl Worker {
         }
         let report = !self.activity_failure_reported;
         if report {
-            let message = format!("{ACTIVITY_WARNING_PREFIX} {error}");
-            self.set_warning(Some(message));
-            let _ = self.events.send(RuntimeEvent::Warning(error.to_string()));
+            let message = format!("activity detection unavailable: {error}");
+            self.set_warning(super::WarningCategory::Activity, Some(message));
             self.activity_failure_reported = true;
         }
         if changed || report {
@@ -780,21 +800,6 @@ impl Worker {
         let delay = self.activity_retry_delay;
         self.next_activity_at = now + delay;
         self.activity_retry_delay = delay.saturating_mul(2).min(ACTIVITY_RETRY_MAX);
-    }
-
-    fn clear_activity_warning(&mut self) -> bool {
-        let Some(warning) = self.state.warning.as_deref() else {
-            return false;
-        };
-        let activity_warning = warning.starts_with(ACTIVITY_WARNING_PREFIX)
-            || warning
-                .strip_prefix(CAMERA_RECOVERED_WARNING)
-                .and_then(|detail| detail.strip_prefix(" · "))
-                .is_some_and(|detail| detail.starts_with(ACTIVITY_WARNING_PREFIX));
-        if activity_warning {
-            self.set_warning(None);
-        }
-        activity_warning
     }
 
     fn start_sitting_reminder_countdown(&mut self, at: Instant) {
@@ -830,9 +835,10 @@ impl Worker {
             self.state.camera_connected = true;
             if self.capture_recovery_warning_pending {
                 self.capture_recovery_warning_active = true;
-                self.set_warning(Some(CAMERA_RECOVERED_WARNING.into()));
+                self.set_camera_missed_movement(true);
                 self.capture_recovery_warning_pending = false;
             }
+            self.set_warning(super::WarningCategory::Camera, None);
             self.update_timer_pause(now);
             if let Some(position) = self.state.position {
                 self.start_history_session(position, unix_now());
@@ -849,34 +855,46 @@ impl Worker {
         self.publish_state();
     }
 
-    fn set_warning(&mut self, warning: Option<String>) {
-        self.state.warning = if self.capture_recovery_warning_active {
-            let detail = warning.filter(|message| !message.starts_with(CAMERA_RECOVERED_WARNING));
-            Some(detail.map_or_else(
-                || CAMERA_RECOVERED_WARNING.to_owned(),
-                |message| format!("{CAMERA_RECOVERED_WARNING} · {message}"),
-            ))
-        } else {
-            warning
-        };
-    }
-
     fn acknowledge_capture_recovery_warning(&mut self) {
         if !self.capture_recovery_warning_active {
             return;
         }
         self.capture_recovery_warning_active = false;
-        self.state.warning = self.state.warning.take().and_then(|warning| {
-            if warning == CAMERA_RECOVERED_WARNING {
-                None
-            } else {
-                warning
-                    .strip_prefix(CAMERA_RECOVERED_WARNING)
-                    .and_then(|detail| detail.strip_prefix(" · "))
-                    .map(str::to_owned)
-                    .or(Some(warning))
-            }
-        });
+        self.set_camera_missed_movement(false);
+    }
+
+    fn set_warning(&mut self, category: super::WarningCategory, message: Option<String>) {
+        if category == super::WarningCategory::CameraMissedMovement {
+            self.set_camera_missed_movement(message.is_some());
+            return;
+        }
+        if self.state.warnings.get(category) == message.as_deref() {
+            return;
+        }
+        self.state.warnings.set(category, message.clone());
+        let _ = self
+            .events
+            .send(RuntimeEvent::WarningChanged { category, message });
+    }
+
+    fn set_camera_missed_movement(&mut self, missed: bool) {
+        if self.state.warnings.camera_missed_movement == missed {
+            return;
+        }
+        let category = super::WarningCategory::CameraMissedMovement;
+        let message = missed.then(|| super::state::CAMERA_MISSED_MOVEMENT_MESSAGE.to_owned());
+        self.state.warnings.set(category, message.clone());
+        let _ = self
+            .events
+            .send(RuntimeEvent::WarningChanged { category, message });
+    }
+
+    fn clear_warning(&mut self, category: super::WarningCategory) -> bool {
+        let had_warning = self.state.warnings.get(category).is_some();
+        if had_warning {
+            self.set_warning(category, None);
+        }
+        had_warning
     }
 
     fn sync_history_activity(&mut self, idle: Duration, now: Instant, wall_now: i64) {
@@ -891,9 +909,10 @@ impl Worker {
             if let Some(history) = &mut self.history
                 && let Err(error) = history.trim_after(last_input)
             {
-                let _ = self.events.send(RuntimeEvent::Warning(format!(
-                    "could not update statistics history: {error}"
-                )));
+                self.set_warning(
+                    super::WarningCategory::History,
+                    Some(format!("could not update statistics history: {error}")),
+                );
             }
             self.open_history_session = None;
             self.last_history_checkpoint = last_input;
@@ -913,9 +932,10 @@ impl Worker {
             if let Some(history) = &mut self.history
                 && let Err(error) = history.checkpoint_session(id, wall_now)
             {
-                let _ = self.events.send(RuntimeEvent::Warning(format!(
-                    "could not save statistics checkpoint: {error}"
-                )));
+                self.set_warning(
+                    super::WarningCategory::History,
+                    Some(format!("could not save statistics checkpoint: {error}")),
+                );
             }
             self.last_history_checkpoint = wall_now;
         }
@@ -933,9 +953,10 @@ impl Worker {
                 }
                 Err(error) => {
                     self.open_history_session = None;
-                    let _ = self.events.send(RuntimeEvent::Warning(format!(
-                        "could not record statistics: {error}"
-                    )));
+                    self.set_warning(
+                        super::WarningCategory::History,
+                        Some(format!("could not record statistics: {error}")),
+                    );
                 }
             }
         }
@@ -946,16 +967,19 @@ impl Worker {
             && let Some(history) = &mut self.history
             && let Err(error) = history.finish_session(id, at)
         {
-            let _ = self.events.send(RuntimeEvent::Warning(format!(
-                "could not finish statistics interval: {error}"
-            )));
+            self.set_warning(
+                super::WarningCategory::History,
+                Some(format!("could not finish statistics interval: {error}")),
+            );
         }
     }
 
-    fn publish_history(&self, selected_date: Option<chrono::NaiveDate>) {
+    fn publish_history(&mut self, selected_date: Option<chrono::NaiveDate>) {
         let today = chrono::Local::now().date_naive();
         let Some(history) = &self.history else {
-            self.publish_history_error("statistics history is unavailable".into());
+            self.publish_history_error(super::HistoryLoadError::Unavailable(
+                "statistics history is unavailable".into(),
+            ));
             return;
         };
         let loaded = (|| -> rusqlite::Result<_> {
@@ -975,29 +999,29 @@ impl Worker {
         })();
         match loaded {
             Ok((today, dates, summaries, selected)) => {
-                let _ = self.events.send(RuntimeEvent::HistoryLoaded {
-                    today,
-                    dates,
-                    summaries,
-                    selected,
-                    error: None,
-                });
+                self.clear_warning(super::WarningCategory::History);
+                let _ = self
+                    .events
+                    .send(RuntimeEvent::HistoryLoaded(Ok(super::HistorySnapshot {
+                        today,
+                        dates,
+                        summaries,
+                        selected,
+                    })));
             }
-            Err(error) => self.publish_history_error(error.to_string()),
+            Err(error) => {
+                self.publish_history_error(super::HistoryLoadError::Failed(error.to_string()))
+            }
         }
     }
 
-    fn publish_history_error(&self, error: String) {
-        let _ = self.events.send(RuntimeEvent::HistoryLoaded {
-            today: crate::history::DailySummary {
-                date: chrono::Local::now().date_naive(),
-                ..crate::history::DailySummary::default()
-            },
-            dates: Vec::new(),
-            summaries: Vec::new(),
-            selected: None,
-            error: Some(error),
-        });
+    fn publish_history_error(&mut self, error: super::HistoryLoadError) {
+        let message = match &error {
+            super::HistoryLoadError::Unavailable(message)
+            | super::HistoryLoadError::Failed(message) => message.clone(),
+        };
+        self.set_warning(super::WarningCategory::History, Some(message));
+        let _ = self.events.send(RuntimeEvent::HistoryLoaded(Err(error)));
     }
 
     fn reset_motion(&mut self) {
@@ -1271,20 +1295,14 @@ mod tests {
             worker.sitting_reminder_snoozed_until,
             Some(base + Duration::from_secs(60))
         );
-        assert_eq!(
-            worker.state.warning.as_deref(),
-            Some(CAMERA_RECOVERED_WARNING)
-        );
+        assert!(worker.state.warnings.camera_missed_movement);
 
         worker.set_capture_available(
             true,
             recovered_at + Duration::from_secs(10),
             history_start + 40,
         );
-        assert_eq!(
-            worker.state.warning.as_deref(),
-            Some(CAMERA_RECOVERED_WARNING)
-        );
+        assert!(worker.state.warnings.camera_missed_movement);
 
         let history = worker.history.as_ref().unwrap();
         let total: u64 = history
@@ -1323,7 +1341,10 @@ mod tests {
             worker.state.position,
             Some(crate::domain::DeskPosition::Sitting)
         );
-        assert_eq!(worker.state.warning.as_deref(), Some(CAMERA_STALE_WARNING));
+        assert_eq!(
+            worker.state.warnings.camera.as_deref(),
+            Some(CAMERA_STALE_WARNING)
+        );
 
         release_read(&gates, 0);
         wait_for_capture(&worker, |status| {
@@ -1337,14 +1358,7 @@ mod tests {
             worker.state.position,
             Some(crate::domain::DeskPosition::Sitting)
         );
-        assert!(
-            worker
-                .state
-                .warning
-                .as_deref()
-                .unwrap()
-                .starts_with(CAMERA_RECOVERED_WARNING)
-        );
+        assert!(worker.state.warnings.camera_missed_movement);
 
         release_read(&gates, 1);
         wait_for_capture(&worker, |status| !status.running);
@@ -1522,7 +1536,10 @@ mod tests {
         let (commands, command_rx) = mpsc::channel();
         let (events, event_rx) = event_channel();
         for index in 0..32 {
-            events.send(RuntimeEvent::Warning(format!("queued warning {index}")));
+            events.send(RuntimeEvent::WarningChanged {
+                category: super::super::WarningCategory::History,
+                message: Some(format!("queued warning {index}")),
+            });
         }
         let worker = test_worker(
             AppConfig::default(),
@@ -1570,7 +1587,8 @@ mod tests {
         assert!(
             worker
                 .state
-                .warning
+                .warnings
+                .camera
                 .as_deref()
                 .unwrap()
                 .contains("fake camera disconnected")
@@ -1585,18 +1603,12 @@ mod tests {
         worker.next_frame_at = Instant::now();
         worker.process_due_camera();
         assert!(worker.state.camera_connected);
-        assert_eq!(
-            worker.state.warning.as_deref(),
-            Some(CAMERA_RECOVERED_WARNING)
-        );
+        assert!(worker.state.warnings.camera_missed_movement);
         assert_eq!(worker.state.capture.reconnects, 1);
         assert_eq!(opens.load(Ordering::SeqCst), 2);
         worker.next_frame_at = Instant::now();
         worker.process_due_camera();
-        assert_eq!(
-            worker.state.warning.as_deref(),
-            Some(CAMERA_RECOVERED_WARNING)
-        );
+        assert!(worker.state.warnings.camera_missed_movement);
     }
 
     struct ReportSuspend;
@@ -1839,8 +1851,10 @@ mod tests {
         let warnings = emitted_events
             .iter()
             .filter(|event| {
-                matches!(event, RuntimeEvent::Warning(message)
-                    if message.contains("activity source missing"))
+                matches!(event, RuntimeEvent::WarningChanged {
+                    category: super::super::WarningCategory::Activity,
+                    message: Some(message),
+                } if message.contains("activity source missing"))
             })
             .count();
         assert_eq!(warnings, 1, "retry failures must not flood warning events");
@@ -2046,14 +2060,101 @@ mod tests {
         );
         let mut invalid = AppConfig::default();
         invalid.camera.processing_fps = 0;
-        worker.apply_config(invalid);
+        worker.apply_config(17, invalid.clone());
         assert_eq!(worker.config.camera.processing_fps, 2);
         assert!(!temp.exists());
+        assert!(
+            std::iter::from_fn(|| _event_rx.try_recv().ok()).any(|event| matches!(
+                event,
+                RuntimeEvent::ConfigurationRejected { request_id: 17, config, .. }
+                    if config == invalid
+            ))
+        );
         drop(command_tx);
     }
 
     #[test]
-    fn camera_recovery_replaces_error_with_persistent_missed_movement_warning() {
+    fn camera_selection_config_acknowledges_request_and_exact_submitted_config() {
+        let temp = std::env::temp_dir().join(format!(
+            "deskeye-camera-selection-{}-{}.toml",
+            std::process::id(),
+            unix_now()
+        ));
+        let (_command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = event_channel();
+        let mut worker = test_worker(
+            AppConfig::default(),
+            ConfigStore::new(temp.clone()),
+            command_rx,
+            event_tx,
+        );
+        let mut submitted = AppConfig::default();
+        submitted.camera.device_index = Some(7);
+        worker.apply_config(42, submitted.clone());
+
+        assert!(
+            std::iter::from_fn(|| event_rx.try_recv().ok()).any(|event| matches!(
+                event,
+                RuntimeEvent::ConfigurationApplied { request_id: 42, config }
+                    if config == submitted
+            ))
+        );
+        assert_eq!(worker.config, submitted);
+        assert_eq!(worker.state.camera_index, Some(7));
+        let _ = std::fs::remove_file(temp);
+    }
+
+    #[test]
+    fn changing_camera_clears_only_the_previous_camera_recovery_warnings() {
+        let temp = std::env::temp_dir().join(format!(
+            "deskeye-camera-warning-reset-{}-{}.toml",
+            std::process::id(),
+            unix_now()
+        ));
+        let (_command_tx, command_rx) = mpsc::channel();
+        let (event_tx, _event_rx) = event_channel();
+        let mut current = AppConfig::default();
+        current.camera.device_index = Some(3);
+        let mut worker = test_worker(
+            current.clone(),
+            ConfigStore::new(temp.clone()),
+            command_rx,
+            event_tx,
+        );
+        worker.state.camera_index = Some(3);
+        worker.state.position = Some(crate::domain::DeskPosition::Sitting);
+        worker.state.warnings.camera = Some("old camera failed".into());
+        worker.state.warnings.camera_missed_movement = true;
+        worker.capture_recovery_warning_active = true;
+        worker.state.warnings.activity = Some("activity unavailable".into());
+        worker.state.warnings.history = Some("history unavailable".into());
+        worker.state.warnings.motion = Some("motion analysis failed".into());
+
+        let mut submitted = current;
+        submitted.camera.device_index = Some(4);
+        worker.apply_config(43, submitted);
+
+        assert!(worker.state.position.is_none());
+        assert!(worker.state.warnings.camera.is_none());
+        assert!(!worker.state.warnings.camera_missed_movement);
+        assert!(!worker.capture_recovery_warning_active);
+        assert_eq!(
+            worker.state.warnings.activity.as_deref(),
+            Some("activity unavailable")
+        );
+        assert_eq!(
+            worker.state.warnings.history.as_deref(),
+            Some("history unavailable")
+        );
+        assert_eq!(
+            worker.state.warnings.motion.as_deref(),
+            Some("motion analysis failed")
+        );
+        let _ = std::fs::remove_file(temp);
+    }
+
+    #[test]
+    fn camera_recovery_preserves_independent_typed_warnings() {
         let (_tx, commands) = mpsc::channel();
         let (events, _received) = event_channel();
         let mut worker = test_worker(
@@ -2065,36 +2166,41 @@ mod tests {
         let unavailable_since = Instant::now();
         worker.capture_unavailable_since = Some(unavailable_since);
         worker.capture_recovery_warning_pending = true;
-        worker.state.warning = Some("camera capture failed: device read error".into());
+        worker.set_warning(
+            super::super::WarningCategory::Camera,
+            Some("camera capture failed: device read error".into()),
+        );
 
         worker.set_capture_available(true, unavailable_since + Duration::from_secs(2), unix_now());
-        assert_eq!(
-            worker.state.warning.as_deref(),
-            Some(CAMERA_RECOVERED_WARNING)
-        );
+        assert!(worker.state.warnings.camera_missed_movement);
+        assert!(worker.state.warnings.camera.is_none());
 
-        worker.set_warning(Some("motion analysis failed: temporary test error".into()));
-        assert!(
-            worker
-                .state
-                .warning
-                .as_deref()
-                .unwrap()
-                .starts_with(CAMERA_RECOVERED_WARNING)
+        worker.set_warning(
+            super::super::WarningCategory::Motion,
+            Some("motion analysis failed: temporary test error".into()),
         );
+        worker.set_warning(
+            super::super::WarningCategory::Activity,
+            Some("activity detection unavailable: test".into()),
+        );
+        worker.set_warning(
+            super::super::WarningCategory::History,
+            Some("history write failed: test".into()),
+        );
+        worker.apply_activity_sample(Duration::ZERO, Instant::now(), unix_now());
+        assert!(worker.state.warnings.camera_missed_movement);
+        assert!(worker.state.warnings.activity.is_none());
+        assert!(worker.state.warnings.history.is_some());
+        assert!(worker.state.warnings.motion.is_some());
+
         worker.set_capture_available(
             true,
             unavailable_since + Duration::from_secs(10),
             unix_now(),
         );
-        assert!(
-            worker
-                .state
-                .warning
-                .as_deref()
-                .unwrap()
-                .starts_with(CAMERA_RECOVERED_WARNING)
-        );
+        assert!(worker.state.warnings.camera_missed_movement);
+        assert!(worker.state.warnings.history.is_some());
+        assert!(worker.state.warnings.motion.is_some());
     }
 
     #[test]
@@ -2112,18 +2218,28 @@ mod tests {
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         worker.state.position_since = Some(Instant::now());
         worker.capture_recovery_warning_active = true;
-        worker.state.warning = Some(format!("{CAMERA_RECOVERED_WARNING} · another warning"));
+        worker.state.warnings.camera_missed_movement = true;
+        worker.state.warnings.activity = Some("activity detection unavailable".into());
+        worker.state.warnings.motion = Some("motion analysis failed".into());
 
         worker.handle_command(RuntimeCommand::FlipPosition);
         assert_eq!(
             worker.state.position,
             Some(crate::domain::DeskPosition::Standing)
         );
-        assert_eq!(worker.state.warning.as_deref(), Some("another warning"));
+        assert!(!worker.state.warnings.camera_missed_movement);
+        assert_eq!(
+            worker.state.warnings.activity.as_deref(),
+            Some("activity detection unavailable")
+        );
+        assert_eq!(
+            worker.state.warnings.motion.as_deref(),
+            Some("motion analysis failed")
+        );
         assert!(!worker.capture_recovery_warning_active);
 
         worker.capture_recovery_warning_active = true;
-        worker.state.warning = Some(CAMERA_RECOVERED_WARNING.into());
+        worker.state.warnings.camera_missed_movement = true;
         worker.handle_command(RuntimeCommand::SetInitialPosition(
             crate::domain::DeskPosition::Sitting,
         ));
@@ -2131,13 +2247,13 @@ mod tests {
             worker.state.position,
             Some(crate::domain::DeskPosition::Sitting)
         );
-        assert!(worker.state.warning.is_none());
+        assert!(!worker.state.warnings.camera_missed_movement);
         assert!(!worker.capture_recovery_warning_active);
 
-        worker.state.warning = Some("activity detection unavailable".into());
+        worker.state.warnings.activity = Some("activity detection unavailable".into());
         worker.handle_command(RuntimeCommand::FlipPosition);
         assert_eq!(
-            worker.state.warning.as_deref(),
+            worker.state.warnings.activity.as_deref(),
             Some("activity detection unavailable")
         );
     }

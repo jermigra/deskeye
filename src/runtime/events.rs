@@ -1,5 +1,5 @@
-use crate::history::DailySummary;
 use crate::osal::camera::CameraDevice;
+use crate::{config::AppConfig, history::DailySummary};
 use chrono::NaiveDate;
 use std::{
     collections::VecDeque,
@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use super::MonitorState;
+use super::{MonitorState, WarningCategory};
 
 #[derive(Clone, Debug)]
 pub struct CameraDiscovery {
@@ -19,23 +19,41 @@ pub struct CameraDiscovery {
 }
 
 #[derive(Clone, Debug)]
+pub struct HistorySnapshot {
+    pub today: DailySummary,
+    pub dates: Vec<NaiveDate>,
+    pub summaries: Vec<DailySummary>,
+    pub selected: Option<DailySummary>,
+}
+
+#[derive(Clone, Debug)]
+pub enum HistoryLoadError {
+    Unavailable(String),
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
 pub enum RuntimeEvent {
     CamerasDiscovered(CameraDiscovery),
     StateChanged(Box<MonitorState>),
-    ConfigurationApplied,
-    ConfigurationRejected(String),
+    ConfigurationApplied {
+        request_id: u64,
+        config: AppConfig,
+    },
+    ConfigurationRejected {
+        request_id: u64,
+        config: AppConfig,
+        message: String,
+    },
+    WarningChanged {
+        category: WarningCategory,
+        message: Option<String>,
+    },
     ReminderNotificationRequested {
         reminder_id: u64,
         snooze_minutes: u64,
     },
-    HistoryLoaded {
-        today: DailySummary,
-        dates: Vec<NaiveDate>,
-        summaries: Vec<DailySummary>,
-        selected: Option<DailySummary>,
-        error: Option<String>,
-    },
-    Warning(String),
+    HistoryLoaded(Result<HistorySnapshot, HistoryLoadError>),
     Stopped,
 }
 
@@ -182,12 +200,18 @@ mod tests {
         latest_state.capture.frames_received = 2;
 
         assert!(!sender.send(RuntimeEvent::StateChanged(Box::new(first_state))));
-        sender.send(RuntimeEvent::Warning("important warning".into()));
+        sender.send(RuntimeEvent::WarningChanged {
+            category: WarningCategory::Camera,
+            message: Some("important warning".into()),
+        });
         assert!(sender.send(RuntimeEvent::StateChanged(Box::new(latest_state))));
 
         assert!(matches!(
             receiver.try_recv(),
-            Ok(RuntimeEvent::Warning(message)) if message == "important warning"
+            Ok(RuntimeEvent::WarningChanged {
+                category: WarningCategory::Camera,
+                message: Some(message),
+            }) if message == "important warning"
         ));
         let Ok(RuntimeEvent::StateChanged(state)) = receiver.try_recv() else {
             panic!("latest state snapshot was not queued after the warning");
@@ -200,7 +224,10 @@ mod tests {
     fn sender_never_waits_for_the_ui_to_drain_the_event_queue() {
         let (sender, receiver) = event_channel();
         for index in 0..1_024 {
-            sender.send(RuntimeEvent::Warning(index.to_string()));
+            sender.send(RuntimeEvent::WarningChanged {
+                category: WarningCategory::History,
+                message: Some(index.to_string()),
+            });
         }
         for frames_received in 0..1_024 {
             let mut state = MonitorState::default();

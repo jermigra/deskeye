@@ -15,8 +15,15 @@ use crate::{
     runtime::{ActivityStatus, MonitorState},
 };
 
+use super::history::HistoryStatus;
+
 use theme::{AMBER as COLOR_AMBER, CYAN as COLOR_CYAN, GREEN as COLOR_GREEN};
 use theme::{MUTED as COLOR_MUTED, RULE as COLOR_RULE, TEXT as COLOR_TEXT};
+
+pub(super) struct RenderOptions<'a> {
+    pub footer_hint: Option<&'a str>,
+    pub history_status: Option<&'a HistoryStatus>,
+}
 
 pub fn render(
     frame: &mut Frame<'_>,
@@ -27,12 +34,42 @@ pub fn render(
     standing_goal_minutes: u64,
     footer_hint: Option<&str>,
 ) {
+    render_with_history_status(
+        frame,
+        area,
+        state,
+        today_summary,
+        displayed_motion_status,
+        standing_goal_minutes,
+        RenderOptions {
+            footer_hint,
+            history_status: None,
+        },
+    );
+}
+
+pub(super) fn render_with_history_status(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &MonitorState,
+    today_summary: Option<DailySummary>,
+    displayed_motion_status: MotionStatus,
+    standing_goal_minutes: u64,
+    options: RenderOptions<'_>,
+) {
+    let RenderOptions {
+        footer_hint,
+        history_status,
+    } = options;
     if area.is_empty() {
         return;
     }
 
+    let header_height = 3u16
+        .saturating_add(state.warnings.entries().len() as u16)
+        .min(area.height);
     let chunks = Layout::vertical([
-        Constraint::Length(3),
+        Constraint::Length(header_height),
         Constraint::Min(1),
         Constraint::Length(2),
     ])
@@ -51,6 +88,7 @@ pub fn render(
             today_summary,
             displayed_motion_status,
             standing_goal_minutes,
+            history_status,
         );
     } else {
         let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
@@ -63,6 +101,7 @@ pub fn render(
             today_summary,
             displayed_motion_status,
             standing_goal_minutes,
+            history_status,
         );
     }
     render_footer(frame, chunks[2], footer_hint);
@@ -97,24 +136,36 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
         frame,
         Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
     );
-    if let Some(warning) = state.warning.as_deref().filter(|_| area.height >= 3) {
-        frame.render_widget(
-            Paragraph::new(warning).style(
-                Style::default()
-                    .fg(COLOR_AMBER)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
-        );
-    } else if state.sitting_reminder_active && area.height >= 3 {
+    let mut y = area.y.saturating_add(2);
+    let entries = state.warnings.entries();
+    if entries.is_empty() && state.sitting_reminder_active && area.height >= 3 {
         frame.render_widget(
             Paragraph::new("TIME TO STAND · Raise your desk and stretch").style(
                 Style::default()
                     .fg(COLOR_AMBER)
                     .add_modifier(Modifier::BOLD),
             ),
-            Rect::new(area.x, area.y.saturating_add(2), area.width, 1),
+            Rect::new(area.x, y, area.width, 1),
         );
+    } else {
+        for (category, message) in entries {
+            if y >= area.bottom() {
+                break;
+            }
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!("{category} · "),
+                        Style::default()
+                            .fg(COLOR_AMBER)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(message, Style::default().fg(COLOR_AMBER)),
+                ])),
+                Rect::new(area.x, y, area.width, 1),
+            );
+            y = y.saturating_add(1);
+        }
     }
 }
 
@@ -172,6 +223,7 @@ fn render_activity(
     summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
     standing_goal_minutes: u64,
+    history_status: Option<&HistoryStatus>,
 ) {
     if area.is_empty() {
         return;
@@ -210,6 +262,18 @@ fn render_activity(
     );
     render_gauge(frame, rows[3], summary, standing_goal_minutes);
     render_goal_progress(frame, rows[4], summary, standing_goal_minutes);
+    if let Some(history_status) = history_status {
+        render_text(
+            frame,
+            rows[5],
+            &history_status.dashboard_label(),
+            Style::default().fg(if history_status.is_degraded() {
+                COLOR_AMBER
+            } else {
+                COLOR_MUTED
+            }),
+        );
+    }
     section_heading(frame, rows[6], "SESSION AVERAGES");
     render_optional_metric(
         frame,
@@ -243,6 +307,7 @@ fn render_compact_activity(
     summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
     standing_goal_minutes: u64,
+    history_status: Option<&HistoryStatus>,
 ) {
     if area.is_empty() {
         return;
@@ -250,21 +315,29 @@ fn render_compact_activity(
     let mut y = area.y;
     section_heading(frame, row(area, y), "TODAY");
     y = y.saturating_add(1);
-    let totals = summary.map_or_else(
-        || "No tracked data yet".to_owned(),
-        |item| {
-            format!(
-                "SIT {}   STAND {}",
-                super::app::format_duration(item.sitting_seconds),
-                super::app::format_duration(item.standing_seconds),
-            )
-        },
-    );
+    let totals = match (summary, history_status) {
+        (None, Some(HistoryStatus::Loading)) => "Loading today’s totals".to_owned(),
+        (None, Some(status)) if status.is_degraded() => "Today’s totals unavailable".to_owned(),
+        (None, _) => "No tracked data yet".to_owned(),
+        (Some(item), _) => format!(
+            "SIT {}   STAND {}",
+            super::app::format_duration(item.sitting_seconds),
+            super::app::format_duration(item.standing_seconds),
+        ),
+    };
+    let totals = match history_status {
+        Some(status) => format!("{totals} · {}", status.dashboard_label()),
+        None => totals,
+    };
     render_text(
         frame,
         row(area, y),
         &totals,
-        Style::default().fg(COLOR_TEXT),
+        Style::default().fg(if history_status.is_some_and(HistoryStatus::is_degraded) {
+            COLOR_AMBER
+        } else {
+            COLOR_TEXT
+        }),
     );
     y = y.saturating_add(1);
     render_gauge(frame, row(area, y), summary, standing_goal_minutes);

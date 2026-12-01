@@ -25,8 +25,13 @@ use crate::{
     domain::{DeskPosition, MotionStatus},
     history::DailySummary,
     osal::camera::CameraDevice,
-    runtime::{MonitorRuntime, MonitorState, RuntimeEvent, commands::RuntimeCommand},
+    runtime::{
+        HistoryLoadError, HistorySnapshot, MonitorRuntime, MonitorState, RuntimeEvent,
+        WarningCategory, commands::RuntimeCommand,
+    },
 };
+
+use super::history::HistoryStatus;
 
 pub fn run(mut runtime: MonitorRuntime, config: AppConfig) -> io::Result<()> {
     let mut terminal = TerminalSession::enter()?;
@@ -95,6 +100,19 @@ enum SettingsTab {
     User,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfigRequestPurpose {
+    Settings,
+    CameraSelection,
+}
+
+#[derive(Clone, Debug)]
+struct PendingConfigRequest {
+    request_id: u64,
+    submitted: AppConfig,
+    purpose: ConfigRequestPurpose,
+}
+
 impl SettingsTab {
     const ALL: [Self; 4] = [Self::Camera, Self::Detection, Self::Activity, Self::User];
 
@@ -131,7 +149,8 @@ struct App {
     settings_row: usize,
     settings_draft: Option<AppConfig>,
     config_camera_before_edit: Option<i32>,
-    awaiting_config: bool,
+    pending_config: Option<PendingConfigRequest>,
+    next_config_request_id: u64,
     numeric_input: Option<String>,
     discard_confirmation: bool,
     diagnostic_scroll: usize,
@@ -144,6 +163,8 @@ struct App {
     selected_summary: Option<DailySummary>,
     clear_history_confirmation: bool,
     last_history_request: Instant,
+    history_status: HistoryStatus,
+    has_successful_history: bool,
 }
 
 impl App {
@@ -170,7 +191,8 @@ impl App {
             settings_row: 0,
             settings_draft: None,
             config_camera_before_edit: None,
-            awaiting_config: false,
+            pending_config: None,
+            next_config_request_id: 1,
             numeric_input: None,
             discard_confirmation: false,
             diagnostic_scroll: 0,
@@ -183,6 +205,8 @@ impl App {
             selected_summary: None,
             clear_history_confirmation: false,
             last_history_request: Instant::now(),
+            history_status: HistoryStatus::Loading,
+            has_successful_history: false,
         }
     }
 
@@ -229,37 +253,23 @@ impl App {
                 if self.screen == Screen::Position
                     && state.camera_index.is_some()
                     && !state.camera_connected
-                    && let Some(warning) = state.warning.as_deref()
+                    && state.warnings.camera.is_some()
                 {
                     self.screen = Screen::Camera;
-                    self.error = Some(warning.to_owned());
+                    self.error = state.warnings.camera.clone();
                 }
                 self.state = *state;
             }
-            RuntimeEvent::ConfigurationApplied => {
-                self.error = None;
-                self.message = None;
-                if self.awaiting_config {
-                    self.awaiting_config = false;
-                    if let Some(draft) = self.settings_draft.take() {
-                        self.config = draft;
-                    }
-                    let camera_changed =
-                        self.config_camera_before_edit != self.config.camera.device_index;
-                    self.config_camera_before_edit = None;
-                    self.screen = if camera_changed {
-                        Screen::Position
-                    } else {
-                        Screen::Dashboard
-                    };
-                } else if self.screen == Screen::Camera {
-                    self.screen = Screen::Position;
-                }
+            RuntimeEvent::ConfigurationApplied { request_id, config } => {
+                self.handle_configuration_applied(request_id, config);
             }
-            RuntimeEvent::ConfigurationRejected(message) => {
-                self.awaiting_config = false;
-                self.message = None;
-                self.error = Some(message);
+            RuntimeEvent::ConfigurationRejected {
+                request_id,
+                config,
+                message,
+            } => self.handle_configuration_rejected(request_id, config, message),
+            RuntimeEvent::WarningChanged { category, message } => {
+                self.state.warnings.set(category, message);
             }
             RuntimeEvent::ReminderNotificationRequested {
                 reminder_id,
@@ -271,28 +281,89 @@ impl App {
                     snooze_minutes,
                 );
             }
-            RuntimeEvent::HistoryLoaded {
-                today,
-                dates,
-                summaries,
-                selected,
-                error,
-            } => {
-                self.today_summary = Some(today);
-                self.history_dates = dates;
-                self.history_summaries = summaries;
+            RuntimeEvent::HistoryLoaded(result) => self.handle_history_loaded(result),
+            RuntimeEvent::Stopped => self.quit = true,
+        }
+    }
+
+    fn handle_configuration_applied(&mut self, request_id: u64, config: AppConfig) {
+        let Some(pending) = self.pending_config.as_ref() else {
+            return;
+        };
+        if pending.request_id != request_id || pending.submitted != config {
+            return;
+        }
+        let pending = self.pending_config.take().expect("pending request checked");
+        self.error = None;
+        self.message = None;
+        self.config = config;
+        match pending.purpose {
+            ConfigRequestPurpose::CameraSelection => self.screen = Screen::Position,
+            ConfigRequestPurpose::Settings => {
+                self.settings_draft = None;
+                let camera_changed =
+                    self.config_camera_before_edit != self.config.camera.device_index;
+                self.config_camera_before_edit = None;
+                self.screen = if camera_changed {
+                    Screen::Position
+                } else {
+                    Screen::Dashboard
+                };
+            }
+        }
+    }
+
+    fn handle_configuration_rejected(
+        &mut self,
+        request_id: u64,
+        config: AppConfig,
+        message: String,
+    ) {
+        let Some(pending) = self.pending_config.as_ref() else {
+            return;
+        };
+        if pending.request_id != request_id || pending.submitted != config {
+            return;
+        }
+        self.pending_config = None;
+        self.message = None;
+        self.error = Some(message);
+    }
+
+    fn handle_history_loaded(&mut self, result: Result<HistorySnapshot, HistoryLoadError>) {
+        match result {
+            Ok(snapshot) => {
+                self.today_summary = Some(snapshot.today);
+                self.history_dates = snapshot.dates;
+                self.history_summaries = snapshot.summaries;
                 if self.history_selected >= self.history_dates.len() {
                     self.history_selected = 0;
                 }
-                self.selected_summary = selected;
-                if let Some(error) = error {
-                    self.message = Some(error);
-                } else if self.screen == Screen::History {
-                    self.message = None;
-                }
+                self.selected_summary = snapshot.selected;
+                self.history_status = if self.history_dates.is_empty() {
+                    HistoryStatus::Empty
+                } else {
+                    HistoryStatus::Available
+                };
+                self.has_successful_history = true;
+                self.state.warnings.set(WarningCategory::History, None);
             }
-            RuntimeEvent::Warning(message) => self.message = Some(message),
-            RuntimeEvent::Stopped => self.quit = true,
+            Err(error) => {
+                let (unavailable, message) = match error {
+                    HistoryLoadError::Unavailable(message) => (true, message),
+                    HistoryLoadError::Failed(message) => (false, message),
+                };
+                self.history_status = if self.has_successful_history {
+                    HistoryStatus::Stale(message.clone())
+                } else if unavailable {
+                    HistoryStatus::Unavailable(message.clone())
+                } else {
+                    HistoryStatus::Failed(message.clone())
+                };
+                self.state
+                    .warnings
+                    .set(WarningCategory::History, Some(message));
+            }
         }
     }
 
@@ -466,6 +537,9 @@ impl App {
     }
 
     fn open_config(&mut self) {
+        if self.pending_config.is_some() {
+            return;
+        }
         self.settings_draft = Some(self.config.clone());
         self.config_camera_before_edit = self.config.camera.device_index;
         self.settings_tab = SettingsTab::Camera;
@@ -476,6 +550,9 @@ impl App {
     }
 
     fn handle_config_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
+        if self.pending_config.is_some() {
+            return;
+        }
         if let Some(input) = self.numeric_input.as_mut() {
             match key.code {
                 KeyCode::Char(value) if value.is_ascii_digit() => input.push(value),
@@ -667,21 +744,52 @@ impl App {
     }
 
     fn save_config(&mut self, runtime: &MonitorRuntime) {
+        if self.pending_config.is_some() {
+            return;
+        }
         let Some(draft) = self.settings_draft.as_ref() else {
             return;
         };
-        if runtime
-            .send(RuntimeCommand::ApplyConfig(draft.clone()))
-            .is_ok()
-        {
-            self.awaiting_config = true;
+        let submitted = draft.clone();
+        if self.send_config_request(runtime, submitted, ConfigRequestPurpose::Settings) {
             self.message = Some("Saving and applying settings…".into());
         } else {
             self.error = Some("Monitor runtime stopped".into());
         }
     }
 
+    fn send_config_request(
+        &mut self,
+        runtime: &MonitorRuntime,
+        submitted: AppConfig,
+        purpose: ConfigRequestPurpose,
+    ) -> bool {
+        if self.pending_config.is_some() {
+            return false;
+        }
+        let request_id = self.next_config_request_id;
+        if runtime
+            .send(RuntimeCommand::ApplyConfig {
+                request_id,
+                config: submitted.clone(),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.next_config_request_id = request_id.wrapping_add(1).max(1);
+        self.pending_config = Some(PendingConfigRequest {
+            request_id,
+            submitted,
+            purpose,
+        });
+        true
+    }
+
     fn cancel_config(&mut self) {
+        if self.pending_config.is_some() {
+            return;
+        }
         if self.settings_draft.as_ref() == Some(&self.config) || self.discard_confirmation {
             self.close_config();
         } else {
@@ -698,8 +806,12 @@ impl App {
     }
 
     fn select_camera(&mut self, index: i32, runtime: &MonitorRuntime) {
-        if runtime.send(RuntimeCommand::SelectCamera(index)).is_ok() {
-            self.config.camera.device_index = Some(index);
+        if self.pending_config.is_some() {
+            return;
+        }
+        let mut submitted = self.config.clone();
+        submitted.camera.device_index = Some(index);
+        if self.send_config_request(runtime, submitted, ConfigRequestPurpose::CameraSelection) {
             self.error = None;
         } else {
             self.error = Some("Monitor runtime stopped".into());
@@ -710,14 +822,17 @@ impl App {
         match self.screen {
             Screen::Camera => self.render_camera(frame),
             Screen::Position => self.render_position(frame),
-            Screen::Dashboard => super::dashboard::render(
+            Screen::Dashboard => super::dashboard::render_with_history_status(
                 frame,
                 frame.area(),
                 &self.state,
                 self.today_summary,
                 self.displayed_motion_status,
                 self.config.user.daily_standing_goal_minutes,
-                None,
+                super::dashboard::RenderOptions {
+                    footer_hint: None,
+                    history_status: Some(&self.history_status),
+                },
             ),
             Screen::Diagnostics => self.render_diagnostics(frame),
             Screen::Config => self.render_config(frame),
@@ -726,9 +841,13 @@ impl App {
                 frame.area(),
                 &self.history_dates,
                 &self.history_summaries,
-                self.history_selected,
-                self.selected_summary,
-                self.clear_history_confirmation,
+                super::history::HistoryRenderOptions {
+                    selected: self.history_selected,
+                    selected_summary: self.selected_summary,
+                    clear_confirmation: self.clear_history_confirmation,
+                    status: &self.history_status,
+                    warnings: &self.state.warnings,
+                },
             ),
         }
     }
@@ -930,7 +1049,7 @@ impl App {
             )));
         }
         lines.push(Line::from(""));
-        let help = if self.awaiting_config {
+        let help = if self.pending_config.is_some() {
             "Saving and applying settings…"
         } else if self.discard_confirmation {
             "Unsaved changes · press Esc again to discard or s to save"
@@ -1100,6 +1219,272 @@ mod tests {
     }
 
     #[test]
+    fn settings_edits_cancellation_and_repeat_saves_are_locked_while_pending() {
+        let path =
+            std::env::temp_dir().join(format!("deskeye-settings-lock-{}.toml", std::process::id()));
+        let mut runtime = MonitorRuntime::start(
+            AppConfig::default(),
+            crate::config::ConfigStore::new(path.clone()),
+        )
+        .unwrap();
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::Config;
+        let submitted = app.config.clone();
+        app.settings_draft = Some(submitted.clone());
+        app.pending_config = Some(PendingConfigRequest {
+            request_id: 8,
+            submitted,
+            purpose: ConfigRequestPurpose::Settings,
+        });
+        app.next_config_request_id = 9;
+        app.settings_tab = SettingsTab::Detection;
+        app.settings_row = 0;
+
+        app.handle_config_key(
+            KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE),
+            &runtime,
+        );
+        app.handle_config_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &runtime,
+        );
+        app.save_config(&runtime);
+        app.cancel_config();
+
+        assert_eq!(app.settings_draft.as_ref(), Some(&app.config));
+        assert_eq!(app.pending_config.as_ref().unwrap().request_id, 8);
+        assert_eq!(app.next_config_request_id, 9);
+        assert_eq!(app.screen, Screen::Config);
+        runtime.stop();
+        assert!(!path.exists(), "locked repeated save reached the runtime");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn configuration_replies_require_matching_request_and_submitted_configuration() {
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::Config;
+        let mut submitted = app.config.clone();
+        submitted.detection.stability_duration += 1;
+        app.settings_draft = Some(submitted.clone());
+        app.pending_config = Some(PendingConfigRequest {
+            request_id: 12,
+            submitted: submitted.clone(),
+            purpose: ConfigRequestPurpose::Settings,
+        });
+
+        app.handle_configuration_applied(11, submitted.clone());
+        let mut mismatched = submitted.clone();
+        mismatched.detection.stability_duration += 1;
+        app.handle_configuration_applied(12, mismatched);
+        assert_eq!(app.pending_config.as_ref().unwrap().request_id, 12);
+        assert_ne!(app.config, submitted);
+
+        app.handle_configuration_applied(12, submitted.clone());
+        assert!(app.pending_config.is_none());
+        assert_eq!(app.config, submitted);
+        assert_eq!(app.screen, Screen::Dashboard);
+    }
+
+    #[test]
+    fn rejected_configuration_replies_keep_draft_and_ignore_stale_requests() {
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::Config;
+        let mut submitted = app.config.clone();
+        submitted.activity.poll_interval = 2;
+        app.settings_draft = Some(submitted.clone());
+        app.pending_config = Some(PendingConfigRequest {
+            request_id: 3,
+            submitted: submitted.clone(),
+            purpose: ConfigRequestPurpose::Settings,
+        });
+
+        app.handle_configuration_rejected(2, submitted.clone(), "old rejection".into());
+        assert!(app.pending_config.is_some());
+        assert!(app.error.is_none());
+
+        let mut mismatched = submitted.clone();
+        mismatched.activity.poll_interval += 1;
+        app.handle_configuration_rejected(3, mismatched, "mismatched rejection".into());
+        assert!(app.pending_config.is_some());
+        assert!(app.error.is_none());
+
+        app.handle_configuration_rejected(3, submitted.clone(), "invalid setting".into());
+        assert!(app.pending_config.is_none());
+        assert_eq!(app.settings_draft, Some(submitted));
+        assert_eq!(app.error.as_deref(), Some("invalid setting"));
+        assert_eq!(app.screen, Screen::Config);
+    }
+
+    #[test]
+    fn camera_selection_replies_are_correlated_before_navigation_or_config_update() {
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::Camera;
+        let mut submitted = app.config.clone();
+        submitted.camera.device_index = Some(4);
+        app.pending_config = Some(PendingConfigRequest {
+            request_id: 21,
+            submitted: submitted.clone(),
+            purpose: ConfigRequestPurpose::CameraSelection,
+        });
+
+        app.handle_configuration_applied(20, submitted.clone());
+        assert_eq!(app.screen, Screen::Camera);
+        assert_eq!(app.config.camera.device_index, None);
+        app.handle_configuration_applied(21, submitted.clone());
+        assert_eq!(app.config, submitted);
+        assert_eq!(app.screen, Screen::Position);
+
+        app.screen = Screen::Camera;
+        let mut rejected_config = app.config.clone();
+        rejected_config.camera.device_index = Some(5);
+        app.pending_config = Some(PendingConfigRequest {
+            request_id: 22,
+            submitted: rejected_config.clone(),
+            purpose: ConfigRequestPurpose::CameraSelection,
+        });
+        app.handle_configuration_rejected(22, rejected_config, "camera rejected".into());
+        assert_eq!(app.screen, Screen::Camera);
+        assert_eq!(app.config.camera.device_index, Some(4));
+        assert_eq!(app.error.as_deref(), Some("camera rejected"));
+    }
+
+    #[test]
+    fn history_empty_and_initial_errors_are_distinct() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let mut empty = App::new(AppConfig::default());
+        empty.handle_history_loaded(Ok(HistorySnapshot {
+            today: DailySummary {
+                date,
+                ..DailySummary::default()
+            },
+            dates: Vec::new(),
+            summaries: Vec::new(),
+            selected: None,
+        }));
+        assert_eq!(empty.history_status, HistoryStatus::Empty);
+        assert!(empty.today_summary.is_some());
+
+        let mut failed = App::new(AppConfig::default());
+        failed.handle_history_loaded(Err(HistoryLoadError::Failed("read failed".into())));
+        assert_eq!(
+            failed.history_status,
+            HistoryStatus::Failed("read failed".into())
+        );
+        assert!(failed.today_summary.is_none());
+
+        let mut unavailable = App::new(AppConfig::default());
+        unavailable.handle_history_loaded(Err(HistoryLoadError::Unavailable(
+            "database unavailable".into(),
+        )));
+        assert_eq!(
+            unavailable.history_status,
+            HistoryStatus::Unavailable("database unavailable".into())
+        );
+        assert!(unavailable.today_summary.is_none());
+
+        for (screen, expected) in [
+            (Screen::Dashboard, "History unavailable"),
+            (Screen::History, "History unavailable: database unavailable"),
+        ] {
+            let backend = ratatui::backend::TestBackend::new(120, 30);
+            let mut terminal = Terminal::new(backend).unwrap();
+            unavailable.screen = screen;
+            terminal.draw(|frame| unavailable.render(frame)).unwrap();
+            let area = terminal.backend().buffer().area;
+            let rendered = (area.top()..area.bottom())
+                .map(|y| {
+                    (area.left()..area.right())
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<String>();
+            assert!(rendered.contains(expected), "missing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn failed_history_refresh_retains_last_successful_cache_as_stale() {
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let summary = DailySummary {
+            date,
+            sitting_seconds: 120,
+            ..DailySummary::default()
+        };
+        let mut app = App::new(AppConfig::default());
+        app.handle_history_loaded(Ok(HistorySnapshot {
+            today: summary,
+            dates: vec![date],
+            summaries: vec![summary],
+            selected: Some(summary),
+        }));
+        app.history_selected = 0;
+        app.handle_history_loaded(Err(HistoryLoadError::Failed("database busy".into())));
+
+        assert_eq!(
+            app.history_status,
+            HistoryStatus::Stale("database busy".into())
+        );
+        assert_eq!(app.today_summary, Some(summary));
+        assert_eq!(app.history_dates, vec![date]);
+        assert_eq!(app.history_summaries, vec![summary]);
+        assert_eq!(app.selected_summary, Some(summary));
+        assert_eq!(app.state.warnings.history.as_deref(), Some("database busy"));
+    }
+
+    #[test]
+    fn subsystem_warnings_and_history_degradation_are_visible_across_screens() {
+        let mut app = App::new(AppConfig::default());
+        app.state.warnings.camera = Some("camera reconnecting".into());
+        app.state.warnings.camera_missed_movement = true;
+        app.state.warnings.activity = Some("activity provider failed".into());
+        app.state.warnings.history = Some("history write failed".into());
+        app.state.warnings.motion = Some("motion analysis failed".into());
+        app.history_status = HistoryStatus::Stale("database busy".into());
+
+        for (width, height) in [(140, 40), (80, 24)] {
+            for screen in [Screen::Dashboard, Screen::History, Screen::Diagnostics] {
+                let backend = ratatui::backend::TestBackend::new(width, height);
+                let mut terminal = Terminal::new(backend).unwrap();
+                app.screen = screen;
+                terminal.draw(|frame| app.render(frame)).unwrap();
+                let area = terminal.backend().buffer().area;
+                let rendered = (area.top()..area.bottom())
+                    .map(|y| {
+                        (area.left()..area.right())
+                            .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for expected in [
+                    "camera reconnecting",
+                    "movement may have been missed",
+                    "activity provider failed",
+                    "history write failed",
+                    "motion analysis failed",
+                ] {
+                    assert!(
+                        rendered.contains(expected),
+                        "missing {expected:?} on {screen:?} at {width}×{height}:\n{rendered}"
+                    );
+                }
+                if screen != Screen::Diagnostics {
+                    let status_label = if screen == Screen::Dashboard {
+                        "History stale"
+                    } else {
+                        "History is stale"
+                    };
+                    assert!(
+                        rendered.contains(status_label),
+                        "missing {status_label:?} on {screen:?}:\n{rendered}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unexpected_runtime_termination_is_reported_as_an_io_failure() {
         let error = next_runtime_event(Err(TryRecvError::Disconnected)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
@@ -1265,6 +1650,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(AppConfig::default());
         app.screen = Screen::History;
+        app.history_status = HistoryStatus::Available;
         let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
         let summary = DailySummary {
             date,
@@ -1313,6 +1699,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).unwrap();
         let mut app = App::new(AppConfig::default());
         app.screen = Screen::History;
+        app.history_status = HistoryStatus::Empty;
 
         terminal.draw(|frame| app.render(frame)).unwrap();
 
@@ -1388,8 +1775,7 @@ mod tests {
         app.state.camera_connected = true;
         app.state.position = Some(DeskPosition::Sitting);
         app.state.position_since = Some(Instant::now());
-        app.state.warning =
-            Some("Camera recovered; desk movement may have been missed. Confirm position.".into());
+        app.state.warnings.camera_missed_movement = true;
         app.today_summary = Some(DailySummary {
             date: chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap(),
             sitting_seconds: 3_600,
