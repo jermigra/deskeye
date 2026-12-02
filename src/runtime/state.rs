@@ -15,12 +15,82 @@ pub enum ActivityStatus {
     Unavailable(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarningCategory {
+    Camera,
+    CameraMissedMovement,
+    Activity,
+    History,
+    Motion,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubsystemWarnings {
+    pub camera: Option<String>,
+    pub camera_missed_movement: bool,
+    pub activity: Option<String>,
+    pub history: Option<String>,
+    pub motion: Option<String>,
+}
+
+impl SubsystemWarnings {
+    pub fn get(&self, category: WarningCategory) -> Option<&str> {
+        match category {
+            WarningCategory::Camera => self.camera.as_deref(),
+            WarningCategory::CameraMissedMovement => self
+                .camera_missed_movement
+                .then_some(CAMERA_MISSED_MOVEMENT_MESSAGE),
+            WarningCategory::Activity => self.activity.as_deref(),
+            WarningCategory::History => self.history.as_deref(),
+            WarningCategory::Motion => self.motion.as_deref(),
+        }
+    }
+
+    pub fn set(&mut self, category: WarningCategory, message: Option<String>) {
+        match category {
+            WarningCategory::Camera => self.camera = message,
+            WarningCategory::CameraMissedMovement => {
+                self.camera_missed_movement = message.is_some();
+            }
+            WarningCategory::Activity => self.activity = message,
+            WarningCategory::History => self.history = message,
+            WarningCategory::Motion => self.motion = message,
+        }
+    }
+
+    pub fn entries(&self) -> Vec<(&'static str, String)> {
+        let mut entries = Vec::new();
+        if let Some(message) = &self.camera {
+            entries.push(("Camera", message.clone()));
+        }
+        if self.camera_missed_movement {
+            entries.push(("Camera", CAMERA_MISSED_MOVEMENT_MESSAGE.into()));
+        }
+        if let Some(message) = &self.activity {
+            entries.push(("Activity", message.clone()));
+        }
+        if let Some(message) = &self.history {
+            entries.push(("History", message.clone()));
+        }
+        if let Some(message) = &self.motion {
+            entries.push(("Motion", message.clone()));
+        }
+        entries
+    }
+}
+
+pub(super) const CAMERA_MISSED_MOVEMENT_MESSAGE: &str =
+    "Camera recovered; movement may have been missed. Press f if position is wrong.";
+
 #[derive(Clone, Debug)]
 pub struct MonitorState {
     pub camera_index: Option<i32>,
     pub camera_connected: bool,
     pub position: Option<DeskPosition>,
     pub position_since: Option<Instant>,
+    /// Position time frozen by an activity-provider or camera outage;
+    /// confirmed inactivity keeps its reset-to-zero behavior.
+    pub paused_position_elapsed: Option<Duration>,
     pub timer_paused: bool,
     pub sitting_reminder_active: bool,
     pub sitting_reminder_id: u64,
@@ -30,7 +100,7 @@ pub struct MonitorState {
     pub capture: CaptureDiagnostics,
     pub transition_progress: TransitionProgress,
     pub recent_observations: VecDeque<ObservationSample>,
-    pub warning: Option<String>,
+    pub warnings: SubsystemWarnings,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +177,7 @@ impl Default for MonitorState {
             camera_connected: false,
             position: None,
             position_since: None,
+            paused_position_elapsed: None,
             timer_paused: false,
             sitting_reminder_active: false,
             sitting_reminder_id: 0,
@@ -116,7 +187,7 @@ impl Default for MonitorState {
             capture: CaptureDiagnostics::default(),
             transition_progress: TransitionProgress::default(),
             recent_observations: VecDeque::with_capacity(OBSERVATION_HISTORY_LIMIT),
-            warning: None,
+            warnings: SubsystemWarnings::default(),
         }
     }
 }
@@ -124,7 +195,7 @@ impl Default for MonitorState {
 impl MonitorState {
     pub fn position_elapsed(&self, now: Instant) -> Option<Duration> {
         if self.timer_paused {
-            return Some(Duration::ZERO);
+            return Some(self.paused_position_elapsed.unwrap_or_default());
         }
         self.position_since
             .map(|since| now.saturating_duration_since(since))

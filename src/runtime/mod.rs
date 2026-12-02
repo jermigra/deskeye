@@ -6,9 +6,9 @@ mod worker;
 
 pub mod commands;
 
-pub use events::{CameraDiscovery, RuntimeEvent};
+pub use events::{CameraDiscovery, HistoryLoadError, HistorySnapshot, RuntimeEvent};
 pub use state::{
     ActivityStatus, CaptureDiagnostics, MonitorState, OBSERVATION_HISTORY_LIMIT,
-    OBSERVATION_HISTORY_WINDOW, ObservationSample,
+    OBSERVATION_HISTORY_WINDOW, ObservationSample, SubsystemWarnings, WarningCategory,
 };
 pub use worker::MonitorRuntime;

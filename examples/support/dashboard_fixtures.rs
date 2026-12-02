@@ -36,7 +36,7 @@ pub fn all() -> Vec<DashboardFixture> {
     away.position_since = None;
     let mut disconnected = state(Some(DeskPosition::Standing), ActivityStatus::Active);
     disconnected.camera_connected = false;
-    disconnected.warning = Some("Reconnecting to desk camera".into());
+    disconnected.warnings.camera = Some("Reconnecting to desk camera".into());
     let mut reminder = state(Some(DeskPosition::Sitting), ActivityStatus::Active);
     reminder.sitting_reminder_active = true;
 
@@ -104,7 +104,7 @@ pub fn all() -> Vec<DashboardFixture> {
 }
 
 fn state(position: Option<DeskPosition>, activity: ActivityStatus) -> MonitorState {
-    let timer_paused = activity == ActivityStatus::Inactive;
+    let timer_paused = activity != ActivityStatus::Active;
     MonitorState {
         camera_index: Some(0),
         camera_connected: true,

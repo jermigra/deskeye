@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use super::DeskPosition;
 
 const UNCERTAIN_GRACE_PERIOD: Duration = Duration::from_secs(2);
+pub(crate) const MAX_INTER_FRAME_GAP: Duration = Duration::from_secs(2);
 
 /// Direction of scene motion in image coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +156,11 @@ impl TransitionDetector {
         at: Instant,
         current: DeskPosition,
     ) -> Option<Transition> {
+        if self.last_observation_at.is_some_and(|previous| {
+            at < previous || at.saturating_duration_since(previous) > MAX_INTER_FRAME_GAP
+        }) {
+            self.reset();
+        }
         let previous_at = self.last_observation_at;
         let mut previous_evidence = self.last_evidence;
         let elapsed = previous_at
@@ -344,6 +350,10 @@ mod tests {
         *BASE.get_or_init(Instant::now) + Duration::from_secs(seconds)
     }
 
+    fn at_duration(elapsed: Duration) -> Instant {
+        at(0) + elapsed
+    }
+
     fn detector() -> TransitionDetector {
         TransitionDetector::new(Duration::from_secs(4), Duration::from_secs(3))
     }
@@ -376,6 +386,7 @@ mod tests {
             detector.observe(MotionObservation::Stable, at(5), current),
             None
         );
+        detector.observe(MotionObservation::Stable, at(6), current);
         assert_eq!(
             detector.observe(MotionObservation::Stable, at(8), current),
             Some(Transition {
@@ -457,6 +468,7 @@ mod tests {
             detector.observe(MotionObservation::Stable, at(8), DeskPosition::Sitting),
             None
         );
+        detector.observe(MotionObservation::Stable, at(9), DeskPosition::Sitting);
         assert_eq!(
             detector.observe(MotionObservation::Stable, at(11), DeskPosition::Sitting),
             Some(Transition {
@@ -542,6 +554,11 @@ mod tests {
         );
         detector.observe(
             MotionObservation::Direction(MotionDirection::Down),
+            at(2),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
             at(4),
             current,
         );
@@ -581,7 +598,97 @@ mod tests {
             DeskPosition::Sitting,
         );
         assert_eq!(detector.progress(at(3)).motion_elapsed, Duration::ZERO);
-        assert_eq!(detector.progress(at(3)).last_reason, None);
+        assert_eq!(
+            detector.progress(at(3)).last_reason,
+            Some(TransitionReason::DirectionStarted)
+        );
+    }
+
+    #[test]
+    fn only_gaps_strictly_over_two_seconds_reset_motion_evidence() {
+        for (gap, expected_motion) in [
+            (Duration::from_millis(1999), Duration::from_millis(1999)),
+            (Duration::from_secs(2), Duration::from_secs(2)),
+            (Duration::from_millis(2001), Duration::ZERO),
+        ] {
+            let mut detector = detector();
+            detector.observe(
+                MotionObservation::Direction(MotionDirection::Down),
+                at_duration(Duration::ZERO),
+                DeskPosition::Sitting,
+            );
+            detector.observe(
+                MotionObservation::Direction(MotionDirection::Down),
+                at_duration(gap),
+                DeskPosition::Sitting,
+            );
+            assert_eq!(
+                detector.progress(at_duration(gap)).motion_elapsed,
+                expected_motion,
+                "gap {gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_gap_cannot_confirm_a_candidate_near_completion() {
+        let mut detector = TransitionDetector::new(Duration::from_secs(2), Duration::from_secs(1));
+        let current = DeskPosition::Sitting;
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at_duration(Duration::ZERO),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at_duration(Duration::from_secs(2)),
+            current,
+        );
+        assert_eq!(
+            detector
+                .progress(at_duration(Duration::from_secs(2)))
+                .motion_elapsed,
+            Duration::from_secs(2)
+        );
+
+        assert_eq!(
+            detector.observe(
+                MotionObservation::Direction(MotionDirection::Down),
+                at_duration(Duration::from_millis(4001)),
+                current,
+            ),
+            None
+        );
+        assert_eq!(
+            detector.progress(at_duration(Duration::from_millis(4001))),
+            TransitionProgress {
+                candidate_direction: Some(MotionDirection::Down),
+                motion_elapsed: Duration::ZERO,
+                stability_elapsed: Duration::ZERO,
+                uncertain_elapsed: Duration::ZERO,
+                last_reason: Some(TransitionReason::DirectionStarted),
+            }
+        );
+    }
+
+    #[test]
+    fn out_of_order_observation_resets_pending_motion() {
+        let mut detector = detector();
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(2),
+            DeskPosition::Sitting,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(1),
+            DeskPosition::Sitting,
+        );
+        assert_eq!(detector.progress(at(1)).motion_elapsed, Duration::ZERO);
+        assert_eq!(
+            detector.progress(at(1)).candidate_direction,
+            Some(MotionDirection::Down)
+        );
     }
 
     #[test]
@@ -676,6 +783,11 @@ mod tests {
         );
         detector.observe(
             MotionObservation::Direction(MotionDirection::Down),
+            at(2),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
             at(4),
             current,
         );
@@ -695,6 +807,11 @@ mod tests {
         );
         assert_eq!(detector.progress(at(6)).motion_elapsed, Duration::ZERO);
         assert_eq!(detector.progress(at(6)).stability_elapsed, Duration::ZERO);
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(8),
+            current,
+        );
         detector.observe(
             MotionObservation::Direction(MotionDirection::Up),
             at(10),

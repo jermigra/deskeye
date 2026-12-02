@@ -4,12 +4,11 @@ use chrono::NaiveDate;
 #[derive(Clone, Debug)]
 pub enum RuntimeCommand {
     DiscoverCameras,
-    SelectCamera(i32),
     SetInitialPosition(DeskPosition),
     FlipPosition,
     LoadHistory(Option<NaiveDate>),
     ClearHistory,
-    ApplyConfig(AppConfig),
+    ApplyConfig { request_id: u64, config: AppConfig },
     SnoozeReminder { reminder_id: u64 },
     Shutdown,
 }

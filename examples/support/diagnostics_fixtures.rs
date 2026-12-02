@@ -35,7 +35,7 @@ pub fn all() -> Vec<DiagnosticsFixture> {
 
     let mut disconnected = live.clone();
     disconnected.camera_connected = false;
-    disconnected.warning = Some("Reconnecting to desk camera".into());
+    disconnected.warnings.camera = Some("Reconnecting to desk camera".into());
 
     let empty = MonitorState::default();
 

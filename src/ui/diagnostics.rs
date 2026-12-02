@@ -50,7 +50,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, options: 
     let content = chunks[1];
     let compact = content.width < 96;
     let transition_height = if content.width >= 72 { 4 } else { 5 };
-    let summary_height = if compact {
+    let desired_summary_height = if compact {
         if content.height >= 18 {
             12
         } else if content.height >= 12 {
@@ -61,8 +61,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, options: 
     } else {
         6
     };
+    let minimum_summary_height = if compact { 5 } else { 6 };
+    let warning_height = (state.warnings.entries().len() as u16).min(
+        content
+            .height
+            .saturating_sub(transition_height + minimum_summary_height + 1),
+    );
+    let summary_height = desired_summary_height.min(
+        content
+            .height
+            .saturating_sub(transition_height + warning_height + 1),
+    );
     let sections = Layout::vertical([
         Constraint::Length(summary_height),
+        Constraint::Length(warning_height),
         Constraint::Length(transition_height),
         Constraint::Min(1),
     ])
@@ -86,8 +98,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, options: 
         render_evidence(frame, inset(summaries[1], 1), state);
     }
 
-    render_transition(frame, sections[1], state, motion_target, stable_target);
-    render_history(frame, sections[2], state, display_time, scroll);
+    render_warnings(frame, sections[1], state);
+    render_transition(frame, sections[2], state, motion_target, stable_target);
+    render_history(frame, sections[3], state, display_time, scroll);
     render_footer(frame, chunks[2], footer_hint);
 }
 
@@ -131,7 +144,6 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, now: 
         return;
     }
     let rows = Layout::vertical([
-        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -203,18 +215,34 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, now: 
         ),
         theme::MUTED,
     );
-    let (warning, color) = state
-        .warning
-        .as_deref()
-        .map_or(("none", theme::MUTED), |warning| (warning, theme::AMBER));
-    render_line(
-        frame,
-        rows[5],
-        vec![
-            Span::styled("Warning  ", Style::default().fg(theme::MUTED)),
-            Span::styled(warning, Style::default().fg(color)),
-        ],
-    );
+}
+
+fn render_warnings(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
+    if area.is_empty() {
+        return;
+    }
+    for (index, (category, message)) in state
+        .warnings
+        .entries()
+        .into_iter()
+        .take(area.height as usize)
+        .enumerate()
+    {
+        let row = Rect::new(area.x, area.y.saturating_add(index as u16), area.width, 1);
+        render_line(
+            frame,
+            row,
+            vec![
+                Span::styled(
+                    format!("{category} warning  "),
+                    Style::default()
+                        .fg(theme::AMBER)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(message, Style::default().fg(theme::AMBER)),
+            ],
+        );
+    }
 }
 
 fn render_evidence(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
@@ -834,7 +862,7 @@ mod tests {
     fn frozen_disconnect_and_warning_are_visible_on_compact_layout() {
         let mut state = state();
         state.camera_connected = false;
-        state.warning = Some("Reconnecting to desk camera".into());
+        state.warnings.camera = Some("Reconnecting to desk camera".into());
         let rendered = draw(&state, 80, 24, true);
         for expected in [
             "FROZEN",
