@@ -2,68 +2,25 @@
 """Render small, original synthetic recordings for deskeye-replay."""
 
 import argparse
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from functools import lru_cache
 import math
 from pathlib import Path
 import random
 import subprocess
 import tempfile
 
-from PIL import Image, ImageDraw, ImageEnhance
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
-
-ROOT = Path(__file__).resolve().parents[3]
-FIXTURES = ROOT / "tests/fixtures/public/synthetic"
-WIDTH, HEIGHT, FPS, SECONDS = 640, 360, 4, 60
-TRAVEL = 80
-
-
-@dataclass(frozen=True)
-class Movement:
-    start: int
-    end: int
-    target: str
-
-
-@dataclass(frozen=True)
-class Scenario:
-    name: str
-    initial: str
-    seed: int
-    activity: str
-    description: str
-    movements: tuple[Movement, ...] = ()
-    sparse: bool = False
-
-
-DETAILED_SCENARIOS = (
-    Scenario("quiet-sitting", "sitting", 101, "none",
-             "Stationary sitting desk; mild sensor noise and exposure drift."),
-    Scenario("foreground-activity", "sitting", 202, "busy",
-             "Stationary desk; a person leans, gestures, and crosses the view."),
-    Scenario("raise-desk", "sitting", 303, "light",
-             "Desk rises at 15-25s; light independent foreground activity.",
-             (Movement(15, 25, "standing"),)),
-    Scenario("lower-desk", "standing", 404, "busy",
-             "Desk lowers at 15-25s; foreground movement and partial occlusion.",
-             (Movement(15, 25, "sitting"),)),
-    Scenario("round-trip", "sitting", 505, "busy",
-             "Desk rises at 10-20s and lowers at 35-45s; foreground activity.",
-             (Movement(10, 20, "standing"), Movement(35, 45, "sitting"))),
-)
-
-SCENARIOS = DETAILED_SCENARIOS + tuple(
-    replace(scenario, name=f"sparse-{scenario.name}", seed=scenario.seed + 1000,
-            activity="still" if scenario.activity == "none" else scenario.activity,
-            description=(f"{scenario.description} Mostly blank wall with three landmarks; "
-                         "large nearby foreground person."), sparse=True)
-    for scenario in DETAILED_SCENARIOS
+from spec import (
+    BACKGROUND_SEEDS, DISTANCES, FIXTURES, FPS, HEIGHT, MOVEMENTS, ROOT,
+    SCENARIOS, SECONDS, TRAVEL, WIDTH, Scenario,
 )
 
 
-def desk_height(scenario: Scenario, seconds: float) -> float:
-    height = float(TRAVEL if scenario.initial == "standing" else 0)
-    for movement in scenario.movements:
+def desk_height(seconds: float) -> float:
+    height = 0.0
+    for movement in MOVEMENTS:
         if seconds <= movement.start:
             break
         target = float(TRAVEL if movement.target == "standing" else 0)
@@ -147,73 +104,208 @@ def sparse_room(seed: int) -> Image.Image:
     return canvas
 
 
-def draw_person(frame: Image.Image, seconds: float, activity: str, height: float) -> None:
-    if activity == "none":
-        return
-    # A near-desk person moves independently, rather than translating with the
-    # background. Their modest apparent y shift also models camera elevation.
-    x = 476 + 17 * math.sin(seconds * 0.65)
-    y = 196 + 10 * math.sin(seconds * 1.1) + height * 0.25
-    if activity == "busy":
-        # Walk across part of the view at 5-9s, 19-23s, 39-43s, and 51-55s.
-        for start in (5, 19, 39, 51):
-            if start <= seconds < start + 4:
-                x = 710 - 210 * (seconds - start)
-                y -= 24
-                break
-        y += 13 * math.sin(seconds * 1.9)
-    draw_person_shape(frame, x, y, seconds)
+def medium_room(seed: int) -> Image.Image:
+    canvas = sparse_room(seed)
+    draw = ImageDraw.Draw(canvas)
+    rng = random.Random(seed)
+    # The same plain wall, with one modest shelf and a small plant added.
+    draw.rectangle((140, 282, 304, 290), fill=(111, 83, 60))
+    for index, x in enumerate(range(149, 294, 24)):
+        top = 282 - rng.randrange(26, 47)
+        color = ((92, 116, 125), (153, 110, 86), (133, 142, 101))[index % 3]
+        draw.rectangle((x, top, x + 15, 281), fill=color)
+        draw.line((x + 3, top + 7, x + 12, top + 7), fill=(214, 202, 175), width=2)
+    draw.polygon(((451, 320), (457, 349), (483, 349), (489, 320)), fill=(158, 99, 72))
+    for x, y in ((444, 299), (461, 281), (480, 292), (498, 307)):
+        draw.line((470, 323, x, y), fill=(71, 101, 64), width=3)
+        draw.ellipse((x - 9, y - 5, x + 9, y + 5), fill=(83, 119, 74))
+    return canvas
 
 
-def draw_person_shape(frame: Image.Image, x: float, y: float, seconds: float) -> None:
-    draw = ImageDraw.Draw(frame)
+@lru_cache(maxsize=3)
+def background_image(background: str) -> Image.Image:
+    builder = {"few": sparse_room, "medium": medium_room, "many": room}[background]
+    return builder(BACKGROUND_SEEDS[background])
+
+
+@dataclass(frozen=True)
+class Gesture:
+    start: float
+    duration: float
+    dx: float
+    dy: float
+    left_hand: float
+    right_hand: float
+    sharp: bool
+    active: bool
+
+
+@lru_cache(maxsize=9)
+def gestures(seed: int) -> tuple[Gesture, ...]:
+    rng = random.Random(seed)
+    events = []
+    start = rng.uniform(1, 3)
+    while start < SECONDS:
+        kind = rng.random()
+        sharp, active = kind < 0.14, kind < 0.48
+        duration = rng.uniform(0.9, 1.6) if sharp else rng.uniform(4, 8) if active else rng.uniform(2, 4)
+        # Deliberate sideways leans/reaches interrupt quiet activity. Strong
+        # movements cannot randomly collapse to near-zero horizontal amplitude.
+        dx = rng.choice((-1, 1)) * rng.uniform(28, 46) if active else rng.uniform(-6, 6)
+        dy = rng.uniform(-11, 11) if active else rng.uniform(-2, 2)
+        hand_range = 50 if sharp else 40 if active else 10
+        events.append(Gesture(start, duration, dx, dy,
+                              rng.uniform(-hand_range, hand_range),
+                              rng.uniform(-hand_range, hand_range), sharp, active))
+        start += duration + rng.uniform(2, 6)
+    return tuple(events)
+
+
+def smoothstep(value: float) -> float:
+    value = max(0.0, min(1.0, value))
+    return value * value * (3 - 2 * value)
+
+
+def gesture_weight(event: Gesture, seconds: float) -> float:
+    if seconds <= event.start or seconds >= event.start + event.duration:
+        return 0.0
+    phase = (seconds - event.start) / event.duration
+    attack = 0.18 if event.sharp else 0.4
+    return smoothstep(phase / attack) * smoothstep((1 - phase) / 0.4)
+
+
+@dataclass(frozen=True)
+class PostureChange:
+    start: float
+    duration: float
+    standing: float
+
+
+@lru_cache(maxsize=9)
+def posture_changes(seed: int) -> tuple[PostureChange, ...]:
+    rng = random.Random(seed + 7919)
+    return tuple(PostureChange(movement.start + rng.uniform(3, 5), rng.uniform(1, 1.6),
+                               float(movement.target == "standing"))
+                 for movement in MOVEMENTS)
+
+
+def standing_fraction(scenario: Scenario, seconds: float) -> float:
+    standing = 0.0
+    for change in posture_changes(scenario.seed):
+        if seconds <= change.start:
+            break
+        fraction = smoothstep((seconds - change.start) / change.duration)
+        standing += (change.standing - standing) * fraction
+        if fraction < 1:
+            break
+    return standing
+
+
+def posture_offset(scenario: Scenario, seconds: float) -> float:
+    # Camera elevation changes over 12 seconds, but the person stands/sits in
+    # about 1 second, independently. They move UP quickly while standing and
+    # DOWN quickly while sitting; the camera keeps moving afterward. At the
+    # endpoints the two effects cancel, restoring the approved head framing.
+    scale = DISTANCES[scenario.distance].scale / DISTANCES["close"].scale
+    return 40 * scale * (desk_height(seconds) / TRAVEL - standing_fraction(scenario, seconds))
+
+
+@dataclass(frozen=True)
+class Pose:
+    x: float
+    y: float
+    left_hand: float
+    right_hand: float
+
+
+def person_pose(scenario: Scenario, seconds: float) -> Pose:
+    distance = DISTANCES[scenario.distance]
+    scale = distance.scale / DISTANCES["close"].scale
+    phase = (scenario.seed % 997) / 997 * math.tau
+    dx = 3 * math.sin(seconds * 0.43 + phase) + 2 * math.sin(seconds * 0.19 + phase * 2)
+    dy = 1.6 * math.sin(seconds * 0.57 + phase) + 0.8 * math.sin(seconds * 0.29)
+    left_hand = 2 * math.sin(seconds * 0.7 + phase)
+    right_hand = 2 * math.sin(seconds * 0.6 - phase)
+    for event in gestures(scenario.seed):
+        weight = gesture_weight(event, seconds)
+        dx += event.dx * weight
+        dy += event.dy * weight
+        left_hand += event.left_hand * weight
+        right_hand += event.right_hand * weight
+    y = distance.head_y + posture_offset(scenario, seconds) + dy * scale
+    # Bound poses, not the background/camera, to retain the approved framing
+    # during larger leans. Hands can gesture broadly without disappearing
+    # below the foreground desk edge.
+    y = max(13 + 28 * distance.scale, min(321 - 28 * distance.scale, y))
+    hand_min = 5 + HAND_RADIUS * distance.scale - y - HAND_Y * distance.scale
+    hand_max = 329 - HAND_RADIUS * distance.scale - y - HAND_Y * distance.scale
+    return Pose(340 + dx * scale, y,
+                max(hand_min, min(hand_max, left_hand * scale)),
+                max(hand_min, min(hand_max, right_hand * scale)))
+
+
+def head_bounds(scenario: Scenario, seconds: float) -> tuple[float, float, float, float]:
+    pose = person_pose(scenario, seconds)
+    scale = DISTANCES[scenario.distance].scale
+    return (pose.x - 23 * scale, pose.y - 28 * scale,
+            pose.x + 23 * scale, pose.y + 28 * scale)
+
+
+HAND_X, HAND_Y, HAND_RADIUS = 53, 48, 6
+
+
+def hand_bounds(scenario: Scenario, seconds: float) -> tuple:
+    pose = person_pose(scenario, seconds)
+    scale = DISTANCES[scenario.distance].scale
+    radius = HAND_RADIUS * scale
+    return tuple((pose.x + side * HAND_X * scale - radius, pose.y + HAND_Y * scale + hand - radius,
+                  pose.x + side * HAND_X * scale + radius, pose.y + HAND_Y * scale + hand + radius)
+                 for side, hand in ((-1, pose.left_hand), (1, pose.right_hand)))
+
+
+def person_layer(scenario: Scenario, seconds: float) -> Image.Image:
+    pose = person_pose(scenario, seconds)
+    scale = DISTANCES[scenario.distance].scale
+    # Draw at twice the original sprite resolution for smoother large faces.
+    sprite = Image.new("RGBA", (400, 360))
+    draw = ImageDraw.Draw(sprite)
+
+    def point(x: float, y: float) -> tuple[float, float]:
+        return 200 + x * 2, 60 + y * 2
+
+    def box(left: float, top: float, right: float, bottom: float) -> tuple:
+        return point(left, top), point(right, bottom)
+
     skin, shirt = (187, 132, 98), (54, 84, 119)
-    draw.polygon(((x - 34, y + 32), (x + 34, y + 32),
-                  (x + 48, y + 126), (x - 48, y + 126)), fill=shirt)
-    for dy in range(47, 119, 12):
-        draw.line((x - 31, y + dy, x + 31, y + dy), fill=(69, 100, 134), width=2)
-    draw.ellipse((x - 22, y - 24, x + 22, y + 28), fill=skin)
-    draw.pieslice((x - 23, y - 28, x + 23, y + 17), 180, 360, fill=(49, 40, 34))
-    draw.ellipse((x + 7, y - 1, x + 10, y + 2), fill=(42, 38, 33))
-    wave = 20 * math.sin(seconds * 2.4)
-    draw.line((x - 28, y + 45, x - 55, y + 76, x - 78, y + 62 + wave), fill=shirt, width=14)
-    draw.ellipse((x - 85, y + 55 + wave, x - 71, y + 69 + wave), fill=skin)
-
-
-def near_person(seconds: float, activity: str, height: float) -> Image.Image:
-    """A four-times larger bust, cropped naturally by the camera's field of view."""
-    if activity == "still":
-        seconds = 0
-    x = 340 + 24 * math.sin(seconds * 0.65)
-    y = 45 + 6 * math.sin(seconds * 1.1) + height * 0.25
-    if activity == "busy":
-        # Lean to one side and back, continuously (no teleporting/cuts). The
-        # larger body intermittently hides the few wall landmarks.
-        for start in (5, 19, 39, 51):
-            if start <= seconds < start + 4:
-                x += 90 * math.sin(math.pi * (seconds - start) / 4)
-                break
-        y += 8 * math.sin(seconds * 1.9)
-    person = Image.new("RGBA", (200, 180))
-    draw_person_shape(person, 100, 30, seconds)
-    person = person.resize((800, 720), Image.Resampling.BILINEAR)
+    draw.rectangle(box(-9, 20, 9, 40), fill=skin)
+    draw.polygon([point(x, y) for x, y in ((-34, 32), (34, 32), (48, 126), (-48, 126))], fill=shirt)
+    for y in (52, 72, 92, 112):
+        draw.line((point(-31, y), point(31, y)), fill=(69, 100, 134), width=3)
+    for side, hand in ((-1, pose.left_hand), (1, pose.right_hand)):
+        wrist_x, wrist_y = side * HAND_X, HAND_Y + hand / scale
+        draw.line((point(side * 28, 44), point(side * 44, 69), point(wrist_x, wrist_y)),
+                  fill=shirt, width=25)
+        draw.ellipse(box(wrist_x - HAND_RADIUS, wrist_y - HAND_RADIUS,
+                         wrist_x + HAND_RADIUS, wrist_y + HAND_RADIUS), fill=skin)
+    draw.ellipse(box(-22, -24, 22, 28), fill=skin)
+    draw.pieslice(box(-23, -28, 23, 17), 180, 360, fill=(49, 40, 34))
+    for x in (-8, 8):
+        draw.ellipse(box(x - 1.4, -1, x + 1.4, 2), fill=(42, 38, 33))
+    draw.arc(box(-7, 8, 7, 18), 10, 170, fill=(119, 74, 55), width=2)
+    sprite = sprite.resize((round(200 * scale), round(180 * scale)), Image.Resampling.LANCZOS)
     foreground = Image.new("RGBA", (WIDTH, HEIGHT))
-    foreground.paste(person, (round(x - 400), round(y - 120)))
+    foreground.paste(sprite, (round(pose.x - 100 * scale), round(pose.y - 30 * scale)))
     return foreground
 
 
-def render(scenario: Scenario, background: Image.Image, frame_index: int) -> Image.Image:
-    seconds = frame_index / FPS
-    height = desk_height(scenario, seconds)
+def compose(scenario: Scenario, background: Image.Image, seconds: float) -> Image.Image:
+    height = desk_height(seconds)
     # A raised camera sees higher into the room, so fixed features move DOWN.
     top = 100 - height
     frame = background.transform((WIDTH, HEIGHT), Image.Transform.AFFINE,
                                  (1, 0, 0, 0, 1, top), Image.Resampling.BILINEAR)
-    if scenario.sparse:
-        person = near_person(seconds, scenario.activity, height)
-        frame.paste(person, (0, 0), person)
-    else:
-        draw_person(frame, seconds, scenario.activity, height)
+    person = person_layer(scenario, seconds)
+    frame.paste(person, (0, 0), person)
     draw = ImageDraw.Draw(frame)
     # The desk edge and mug move WITH the camera: they must not pan with the room.
     draw.rectangle((0, 334, WIDTH, HEIGHT), fill=(138, 102, 67))
@@ -223,9 +315,14 @@ def render(scenario: Scenario, background: Image.Image, frame_index: int) -> Ima
     draw.ellipse((54, 311, 74, 330), outline=(210, 204, 185), width=4)
     draw.rectangle((30, 302, 59, 333), fill=(216, 211, 192))
     draw.ellipse((30, 299, 59, 307), fill=(85, 67, 51))
+    return frame
+
+
+def render(scenario: Scenario, background: Image.Image, frame_index: int) -> Image.Image:
+    seconds = frame_index / FPS
+    frame = compose(scenario, background, seconds)
     exposure = 1 + 0.006 * math.sin(seconds * 0.4)
-    if scenario.activity == "busy":
-        exposure += 0.025 * math.sin(seconds * 0.17)
+    exposure += 0.012 * math.sin(seconds * 0.17 + scenario.seed)
     frame = ImageEnhance.Brightness(frame).enhance(exposure)
     rng = random.Random(scenario.seed * 1000 + frame_index)
     noise = Image.frombytes("L", frame.size, rng.randbytes(WIDTH * HEIGHT)).convert("RGB")
@@ -235,16 +332,16 @@ def render(scenario: Scenario, background: Image.Image, frame_index: int) -> Ima
 def sidecar(scenario: Scenario) -> str:
     lines = [
         "# Generated by tools/deskeye-replay/fixtures/generate.py; original MIT-licensed artwork.",
-        f"# {scenario.description}",
+        f"# Background: {scenario.background}; distance: {scenario.distance}; motion seed: {scenario.seed}.",
+        "# 180s at 4 FPS. Raise at 45-57s; lower at 120-132s; independent foreground activity throughout.",
+        "# Intermittent larger movements; person stands/sits quickly during the slower desk transitions.",
         "# Default replay settings: 4s minimum motion + 3s confirmation.",
         "# Continued directional motion can provide confirmation before the desk stops.",
         "# Windows allow 1-4 FPS sampling latency and brief weak foreground evidence.",
         "version = 1", f'video = "{scenario.name}.mp4"',
-        f'initial_position = "{scenario.initial}"',
+        'initial_position = "sitting"',
     ]
-    if not scenario.movements:
-        lines.append("expected_transition = []")
-    for movement in scenario.movements:
+    for movement in MOVEMENTS:
         # Seven seconds of evidence, with up to four seconds for sampling and
         # brief weak observations. These windows are NOT fitted to replay output.
         lines.extend(("", f"# Physical desk motion: {movement.start}-{movement.end}s.",
@@ -254,40 +351,84 @@ def sidecar(scenario: Scenario) -> str:
     return "\n".join(lines) + "\n"
 
 
+def encode(video: Path, frames, size: tuple[int, int]) -> None:
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{size[0]}x{size[1]}",
+        "-framerate", str(FPS), "-i", "pipe:0", "-an", "-c:v", "libx264",
+        "-preset", "slow", "-crf", "25", "-pix_fmt", "yuv420p", "-threads", "1",
+        "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
+        "-movflags", "+faststart", str(video),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
+        try:
+            for frame in frames:
+                if frame.mode != "RGB" or frame.size != size:
+                    raise ValueError("encoder needs RGB frames of the declared size")
+                encoder.stdin.write(frame.tobytes())
+        finally:
+            encoder.stdin.close()
+        if encoder.wait() != 0:
+            raise RuntimeError(f"ffmpeg failed for {video}")
+
+
 def generate(scenario: Scenario, output: Path) -> None:
-    background = sparse_room(scenario.seed) if scenario.sparse else room(scenario.seed)
+    background = background_image(scenario.background)
     # Publish only complete encodings; do not leave a truncated committed MP4
     # behind if ffmpeg fails or generation is interrupted.
     with tempfile.TemporaryDirectory(prefix=".render-", dir=output) as temporary:
         video = Path(temporary) / f"{scenario.name}.mp4"
-        command = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{WIDTH}x{HEIGHT}",
-            "-framerate", str(FPS), "-i", "pipe:0", "-an", "-c:v", "libx264",
-            "-preset", "slow", "-crf", "25", "-pix_fmt", "yuv420p", "-threads", "1",
-            "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:v", "+bitexact",
-            "-movflags", "+faststart", str(video),
-        ]
-        with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
-            try:
-                for index in range(FPS * SECONDS):
-                    encoder.stdin.write(render(scenario, background, index).tobytes())
-            finally:
-                encoder.stdin.close()
-            if encoder.wait() != 0:
-                raise RuntimeError(f"ffmpeg failed for {scenario.name}")
+        encode(video, (render(scenario, background, index) for index in range(FPS * SECONDS)),
+               (WIDTH, HEIGHT))
         video.replace(output / video.name)
     (output / f"{scenario.name}.toml").write_text(sidecar(scenario))
     print(f"Generated {scenario.name}", flush=True)
 
 
+PREVIEW_SIZE = (1440, 882)
+# Preview-only excerpts have labeled source timestamps; the full fixtures have
+# no cuts and use every frame from 0 to 179.75s.
+PREVIEW_TIMES = tuple(index / FPS for start, end in ((8, 16), (44, 60), (119, 135))
+                      for index in range(start * FPS, end * FPS))
+
+
+def preview_frame(seconds: float) -> Image.Image:
+    sheet = Image.new("RGB", PREVIEW_SIZE, (243, 240, 232))
+    labels = ImageDraw.Draw(sheet)
+    font = ImageFont.load_default(size=16)
+    for index, scenario in enumerate(SCENARIOS):
+        row, column = divmod(index, 3)
+        x, y = column * 480, row * 294
+        frame = render(scenario, background_image(scenario.background), round(seconds * FPS))
+        sheet.paste(frame.resize((480, 270), Image.Resampling.LANCZOS), (x, y + 24))
+        labels.text((x + 6, y + 3), f"{scenario.background} features / {scenario.distance} / {seconds:.2f}s",
+                    font=font, fill=(38, 38, 38))
+    return sheet
+
+
+def preview(output: Path) -> None:
+    sheet = output / "contact-sheet.png"
+    preview_frame(8).save(sheet)
+    print(f"Still preview: {sheet}", flush=True)
+    with tempfile.TemporaryDirectory(prefix=".preview-", dir=output) as temporary:
+        video = Path(temporary) / "motion-preview.mp4"
+        encode(video, (preview_frame(seconds) for seconds in PREVIEW_TIMES), PREVIEW_SIZE)
+        video.replace(output / video.name)
+    print(f"Animated preview: {output / 'motion-preview.mp4'} (40s; idle, raise, lower excerpts)", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", type=Path, default=FIXTURES)
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--preview", action="store_true", help="Only render a still sheet and animated montage")
     args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    output = args.output_dir or (ROOT / "tests/fixtures/local/preview-matrix" if args.preview else FIXTURES)
+    output.mkdir(parents=True, exist_ok=True)
+    if args.preview:
+        preview(output)
+        return
     for scenario in SCENARIOS:
-        generate(scenario, args.output_dir)
+        generate(scenario, output)
 
 
 if __name__ == "__main__":
