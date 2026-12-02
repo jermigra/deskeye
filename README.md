@@ -20,13 +20,25 @@ For **Ubuntu 24.04 on x86-64 (amd64)**, check
 package. Download it, then run from the download directory:
 
 ```sh
+sudo apt update
 sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
 deskeye
 ```
 
-APT installs the required runtime libraries; Rust and Nix are not needed.
+Use **`apt install`, not `dpkg -i`**: APT downloads missing runtime libraries,
+including OpenCV, while `dpkg` does not. Rust, Nix, and compiler tools are not
+needed.
 Packages are specific to Ubuntu 24.04, not every Debian/Ubuntu version. If no
 package is available yet, build from source instead.
+
+If you already used `dpkg -i` and it reported missing dependencies, finish the
+installation with:
+
+```sh
+sudo apt --fix-broken install
+```
+
+Review APT's proposed changes before confirming.
 
 To build from source with [Nix](https://nixos.org/download/), run from a clone
 of this repo:
