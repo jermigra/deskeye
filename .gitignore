@@ -3,3 +3,4 @@ target/
 /.pre-commit-config.yaml
 tests/fixtures/local/
 /deskeye-replay-report/
+/tools/deskeye-replay/fixtures/__pycache__/
