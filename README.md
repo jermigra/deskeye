@@ -9,51 +9,38 @@ DeskEye uses a camera mounted on your sit/stand desk to detect when it moves
 between sitting and standing. It tracks your time in each position and reminds
 you when you've been sitting for a while—all locally, right in your terminal.
 
+## Installation
+
+### Ubuntu 24.04 (amd64)
+
+Download the `.deb` from [GitHub Releases](https://github.com/jermigra/deskeye/releases),
+then run from the download directory:
+
+```sh
+sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
+```
+
+### From source
+
+With [Nix](https://nixos.org/download/) installed, run from a clone of this repo:
+
+```sh
+nix develop
+cargo build --release --locked --bin deskeye
+```
+
+Without Nix, install Rust, OpenCV, pkg-config, and Clang/libclang first.
+See the [technical reference](docs/reference.md#development) for development details.
+
 ## Get started
 
 You'll need **Linux, an X11 session, and a camera that moves with your desk**.
 Aim it at a stationary, detailed background—plants, pictures, or shelves give
 the camera something to track, and make an excellent excuse for more decorations.
 
-For **Ubuntu 24.04 on x86-64 (amd64)**, check
-[GitHub Releases](https://github.com/jermigra/deskeye/releases) for a `.deb`
-package. Download it, then run from the download directory:
-
-```sh
-sudo apt update
-sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
-deskeye
-```
-
-Use **`apt install`, not `dpkg -i`**: APT downloads missing runtime libraries,
-including OpenCV, while `dpkg` does not. Rust, Nix, and compiler tools are not
-needed.
-Packages are specific to Ubuntu 24.04, not every Debian/Ubuntu version. If no
-package is available yet, build from source instead.
-
-If you already used `dpkg -i` and it reported missing dependencies, finish the
-installation with:
-
-```sh
-sudo apt --fix-broken install
-```
-
-Review APT's proposed changes before confirming.
-
-To build from source with [Nix](https://nixos.org/download/), run from a clone
-of this repo:
-
-```sh
-nix develop
-cargo run --locked --bin deskeye
-```
-
-Without Nix, you'll need Rust, OpenCV, pkg-config, and Clang/libclang installed
-before running the Cargo command. See the [technical reference](docs/reference.md#development)
-for development details.
-
-On first launch, choose your camera and tell DeskEye whether your desk is sitting
-or standing. Then leave it running as you work and move your desk as usual.
+Run `deskeye` (or `./target/release/deskeye` from source). Choose your camera and
+tell DeskEye whether your desk is sitting or standing, then leave it running as
+you work and move your desk as usual.
 
 | Key | Action |
 | --- | --- |
