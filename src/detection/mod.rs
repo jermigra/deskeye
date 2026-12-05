@@ -66,7 +66,7 @@ impl DetectionSession {
             self.tracker.reset();
             self.transition.reset();
         }
-        let evidence = MotionEvidence::from(self.tracker.update(frame)?);
+        let evidence = MotionEvidence::from(self.tracker.update(frame, at)?);
         self.last_processed_at = Some(at);
         let transition = self
             .transition
@@ -99,6 +99,9 @@ pub struct MotionEvidence {
     pub phase_vertical_shift: Option<f64>,
     pub phase_response: Option<f64>,
     pub phase_frame_span: usize,
+    pub adjacent_duration: Option<Duration>,
+    pub phase_duration: Option<Duration>,
+    pub measurement_duration: Option<Duration>,
     pub phase_regions: usize,
     pub phase_consensus_regions: usize,
     pub phase_agreement: Option<f64>,
@@ -212,6 +215,9 @@ impl From<MotionEstimate> for MotionEvidence {
             phase_vertical_shift: estimate.phase_dy,
             phase_response: estimate.phase_response,
             phase_frame_span: estimate.phase_frame_span,
+            adjacent_duration: estimate.adjacent_duration,
+            phase_duration: estimate.phase_duration,
+            measurement_duration: estimate.measurement_duration,
             phase_regions: estimate.phase_regions,
             phase_consensus_regions: estimate.phase_consensus_regions,
             phase_agreement: estimate.phase_agreement,
@@ -285,6 +291,9 @@ mod tests {
             phase_dy: None,
             phase_response: None,
             phase_frame_span: 0,
+            adjacent_duration: None,
+            phase_duration: None,
+            measurement_duration: None,
             phase_accumulated_dy: None,
             phase_regions: 0,
             phase_consensus_regions: 0,
@@ -419,8 +428,8 @@ mod tests {
         )?;
 
         let mut tracker = SparseMotionTracker::default();
-        let _ = tracker.update(&first)?;
-        let evidence = MotionEvidence::from(tracker.update(&second)?);
+        let _ = tracker.update(&first, Instant::now())?;
+        let evidence = MotionEvidence::from(tracker.update(&second, Instant::now())?);
         assert_eq!(
             evidence.observation,
             MotionObservation::Direction(MotionDirection::Down),

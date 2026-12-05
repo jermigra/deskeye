@@ -7,6 +7,7 @@ pub(super) fn copy_phase_estimate(target: &mut MotionEstimate, phase: MotionEsti
     target.phase_dy = phase.phase_dy;
     target.phase_response = phase.phase_response;
     target.phase_frame_span = phase.phase_frame_span;
+    target.phase_duration = phase.phase_duration;
     target.phase_regions = phase.phase_regions;
     target.phase_consensus_regions = phase.phase_consensus_regions;
     target.phase_agreement = phase.phase_agreement;
@@ -131,10 +132,16 @@ pub(super) fn select_motion_source(estimate: &mut MotionEstimate) {
         estimate.source = source;
         estimate.dy = dy;
         estimate.moving = Some(moving);
+        estimate.measurement_duration = match source {
+            MotionSource::SparseFlow => estimate.adjacent_duration,
+            MotionSource::PhaseCorrelation | MotionSource::Combined => estimate.phase_duration,
+            MotionSource::Unavailable => None,
+        };
     } else {
         estimate.source = MotionSource::Unavailable;
         estimate.dy = None;
         estimate.moving = None;
+        estimate.measurement_duration = None;
     }
 }
 

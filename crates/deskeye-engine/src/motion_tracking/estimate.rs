@@ -1,5 +1,7 @@
 //! Public motion measurement types and the unavailable estimate baseline.
 
+use std::time::Duration;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MotionSource {
     SparseFlow,
@@ -9,7 +11,7 @@ pub enum MotionSource {
     Unavailable,
 }
 
-/// Sparse-flow motion summary for one adjacent frame pair.
+/// Sparse-flow and phase-correlation motion summary for one frame comparison.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MotionEstimate {
     /// Median vertical displacement at the reduced analysis resolution.
@@ -21,6 +23,12 @@ pub struct MotionEstimate {
     pub phase_response: Option<f64>,
     /// Frame intervals covered by the selected phase measurement.
     pub phase_frame_span: usize,
+    /// Elapsed time covered by the adjacent-frame sparse-flow comparison.
+    pub adjacent_duration: Option<Duration>,
+    /// Elapsed time covered by the selected phase-correlation comparison.
+    pub phase_duration: Option<Duration>,
+    /// Elapsed time covered by the selected `dy` measurement.
+    pub measurement_duration: Option<Duration>,
     /// Signed displacement accumulated across consecutive subthreshold phase
     /// measurements that jointly confirmed motion.
     pub phase_accumulated_dy: Option<f64>,
@@ -64,6 +72,9 @@ pub(super) fn unavailable() -> MotionEstimate {
         phase_dy: None,
         phase_response: None,
         phase_frame_span: 0,
+        adjacent_duration: None,
+        phase_duration: None,
+        measurement_duration: None,
         phase_accumulated_dy: None,
         phase_regions: 0,
         phase_consensus_regions: 0,
