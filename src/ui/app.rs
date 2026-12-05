@@ -281,6 +281,7 @@ impl App {
                     snooze_minutes,
                 );
             }
+            RuntimeEvent::GoalAchieved(_) => {}
             RuntimeEvent::HistoryLoaded(result) => self.handle_history_loaded(result),
             RuntimeEvent::Stopped => self.quit = true,
         }

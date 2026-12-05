@@ -1,5 +1,8 @@
 use crate::osal::camera::CameraDevice;
-use crate::{config::AppConfig, history::DailySummary};
+use crate::{
+    config::AppConfig,
+    history::{DailySummary, StandingGoalAchievement},
+};
 use chrono::NaiveDate;
 use std::{
     collections::VecDeque,
@@ -53,6 +56,7 @@ pub enum RuntimeEvent {
         reminder_id: u64,
         snooze_minutes: u64,
     },
+    GoalAchieved(StandingGoalAchievement),
     HistoryLoaded(Result<HistorySnapshot, HistoryLoadError>),
     Stopped,
 }

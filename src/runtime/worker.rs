@@ -11,7 +11,7 @@ use crate::{
     config::{AppConfig, ConfigStore},
     detection::DetectionSession,
     domain::MotionStatus,
-    history::HistoryStore,
+    history::{HistoryStore, StandingGoalAchievement},
     osal::{self, activity::ActivitySource, camera::CameraBackend, suspend::SuspendDetector},
 };
 
@@ -106,6 +106,7 @@ struct Worker {
     last_activity_sample: Option<ActivitySampleTime>,
     next_frame_at: Instant,
     next_activity_at: Instant,
+    next_goal_check_at: Instant,
     next_reconnect_at: Instant,
     capture_started_at: Option<Instant>,
     capture_unavailable_since: Option<Instant>,
@@ -211,6 +212,7 @@ impl Worker {
             last_activity_sample: None,
             next_frame_at: now,
             next_activity_at: now,
+            next_goal_check_at: now,
             next_reconnect_at: now,
             capture_started_at: None,
             capture_unavailable_since: None,
@@ -240,6 +242,7 @@ impl Worker {
     fn run(mut self) {
         self.publish_state();
         while !self.shutdown {
+            self.process_due_goal_check();
             self.process_due_activity();
             self.process_due_camera();
             self.update_sitting_reminder(Instant::now());
@@ -261,6 +264,7 @@ impl Worker {
     fn wait_for_command(&mut self) {
         let now = Instant::now();
         let mut deadline = self.next_activity_at;
+        deadline = deadline.min(self.next_goal_check_at);
         if self.state.camera_index.is_some() {
             deadline = deadline.min(if self.camera.is_some() {
                 self.next_frame_at
@@ -382,6 +386,7 @@ impl Worker {
         let processing_rate_changed =
             config.camera.processing_fps != self.config.camera.processing_fps;
         self.config = config;
+        self.check_standing_goal();
         if self.config.user.sitting_reminder_minutes == 0 {
             self.clear_sitting_reminder();
         }
@@ -916,6 +921,7 @@ impl Worker {
             }
             self.open_history_session = None;
             self.last_history_checkpoint = last_input;
+            self.check_standing_goal();
             return;
         }
         self.last_history_input_at = Some(wall_now.saturating_sub(idle.as_secs() as i64));
@@ -938,6 +944,80 @@ impl Worker {
                 );
             }
             self.last_history_checkpoint = wall_now;
+        }
+        self.check_standing_goal();
+    }
+
+    fn process_due_goal_check(&mut self) {
+        let now = Instant::now();
+        if now < self.next_goal_check_at {
+            return;
+        }
+        if self.suspend_detector.observe(now, SystemTime::now()) {
+            self.end_history_session(self.last_history_checkpoint);
+        }
+        let standing_session_open = self.config.user.daily_standing_goal_minutes > 0
+            && self.activity_is_eligible()
+            && self.state.camera_connected
+            && self.state.position == Some(crate::domain::DeskPosition::Standing)
+            && self.open_history_session.is_some();
+        self.next_goal_check_at = now
+            + if standing_session_open {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(15)
+            };
+        let wall_now = unix_now();
+        if let Some(id) = self.open_history_session
+            && standing_session_open
+        {
+            match self
+                .history
+                .as_mut()
+                .map(|history| history.checkpoint_session(id, wall_now))
+            {
+                Some(Ok(())) => self.last_history_checkpoint = wall_now,
+                Some(Err(error)) => self.set_warning(
+                    super::WarningCategory::History,
+                    Some(format!("could not save statistics checkpoint: {error}")),
+                ),
+                None => {}
+            }
+        }
+        self.check_standing_goal();
+    }
+
+    fn check_standing_goal(&mut self) {
+        let goal_minutes = self.config.user.daily_standing_goal_minutes;
+        if goal_minutes == 0 {
+            return;
+        }
+        let date = chrono::Local::now().date_naive();
+        let result = match self.history.as_mut() {
+            Some(history) => match history.standing_goal_achieved_at(date, goal_minutes) {
+                Ok(Some(achieved_at)) => history
+                    .record_goal_achievement(date, goal_minutes, achieved_at)
+                    .map(|inserted| {
+                        inserted.then_some(StandingGoalAchievement {
+                            date,
+                            goal_minutes,
+                            achieved_at_unix: achieved_at,
+                        })
+                    }),
+                Ok(None) => return,
+                Err(error) => Err(error),
+            },
+            None => return,
+        };
+        match result {
+            Ok(Some(achievement)) => {
+                let _ = self.events.send(RuntimeEvent::GoalAchieved(achievement));
+            }
+            Ok(None) => {}
+            Err(error) => self.set_warning(
+                super::WarningCategory::History,
+                Some(format!("could not save standing goal achievement: {error}")),
+            ),
         }
     }
 
@@ -1150,6 +1230,7 @@ mod tests {
         camera,
         notifications::{ActionHandler, NotificationAction, Notifier, ReminderNotification},
     };
+    use chrono::TimeZone;
 
     fn test_worker(
         config: AppConfig,
@@ -1655,6 +1736,57 @@ mod tests {
             .sum();
         assert_eq!(total, 20, "the resumed gap must not enter history");
         assert!(worker.last_history_checkpoint >= start + 120);
+    }
+
+    #[test]
+    fn reached_standing_goal_is_persisted_and_announced_only_once() {
+        let (_commands, command_rx) = mpsc::channel();
+        let (events, received) = event_channel();
+        let mut config = AppConfig::default();
+        config.user.daily_standing_goal_minutes = 1;
+        let mut worker = test_worker(
+            config,
+            ConfigStore::new("unused.toml".into()),
+            command_rx,
+            events,
+        );
+        let date = chrono::Local::now().date_naive();
+        let start = chrono::Local
+            .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .timestamp();
+        let mut history = HistoryStore::open(":memory:".into()).unwrap();
+        history
+            .record_interval(
+                crate::domain::DeskPosition::Standing,
+                start + 10,
+                start + 100,
+            )
+            .unwrap();
+        worker.history = Some(history);
+        let _ = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
+
+        worker.check_standing_goal();
+        worker.check_standing_goal();
+
+        let achievements = worker
+            .history
+            .as_ref()
+            .unwrap()
+            .goal_achievements()
+            .unwrap();
+        assert_eq!(achievements.len(), 1);
+        assert_eq!(achievements[0].date, date);
+        assert_eq!(achievements[0].goal_minutes, 1);
+        assert_eq!(achievements[0].achieved_at_unix, start + 70);
+        let goal_events = std::iter::from_fn(|| received.try_recv().ok())
+            .filter_map(|event| match event {
+                RuntimeEvent::GoalAchieved(achievement) => Some(achievement),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(goal_events, achievements);
     }
 
     struct DeferredNotifier {
