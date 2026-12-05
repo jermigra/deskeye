@@ -7,7 +7,6 @@ use std::{
 };
 
 use crate::{
-    camera::CameraCaptureWorker,
     config::{AppConfig, ConfigStore},
     detection::DetectionSession,
     domain::MotionStatus,
@@ -18,8 +17,13 @@ use crate::{
 use super::{
     RuntimeEvent,
     activity::{ActivityFailure, ActivityMonitor, ActivityPoll, ActivitySourceFactory},
+    capture::{
+        CAMERA_NO_FRAME_TIMEOUT, CAMERA_STALE_WARNING, CaptureSupervisor, capture_has_timed_out,
+        capture_loss_unix_time,
+    },
     commands::RuntimeCommand,
     events::{RuntimeEventReceiver, RuntimeEventSender, event_channel},
+    recording::HistoryRecorder,
     reminder::SittingReminder,
     state::{MonitorState, ObservationSample, append_observation},
 };
@@ -27,9 +31,6 @@ use super::{
 #[cfg(test)]
 use super::activity::ACTIVITY_RETRY_MAX;
 
-const CAMERA_NO_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-const CAMERA_STALE_WARNING: &str =
-    "Camera capture has stopped delivering frames; desk position may be out of date.";
 const ACTIVITY_PENDING: &str = "waiting for a successful activity check";
 
 pub struct MonitorRuntime {
@@ -91,24 +92,11 @@ struct Worker {
     commands: Receiver<RuntimeCommand>,
     events: RuntimeEventSender,
     state: MonitorState,
-    camera: Option<CameraCaptureWorker>,
-    camera_backend: Arc<dyn CameraBackend>,
+    capture: CaptureSupervisor,
     detection: DetectionSession,
     activity: ActivityMonitor,
-    next_frame_at: Instant,
     next_goal_check_at: Instant,
-    next_reconnect_at: Instant,
-    capture_started_at: Option<Instant>,
-    capture_unavailable_since: Option<Instant>,
-    capture_stale_reported: bool,
-    capture_recovery_warning_pending: bool,
-    capture_recovery_warning_active: bool,
-    last_processed_frame_at: Option<Instant>,
-    history: Option<HistoryStore>,
-    open_history_session: Option<i64>,
-    last_history_checkpoint: i64,
-    last_history_input_at: Option<i64>,
-    suspend_detector: Box<dyn SuspendDetector>,
+    history: HistoryRecorder,
     shutdown: bool,
     sitting_reminder: SittingReminder,
 }
@@ -185,24 +173,11 @@ impl Worker {
             commands,
             events,
             state,
-            camera: None,
-            camera_backend: sources.camera,
+            capture: CaptureSupervisor::new(sources.camera, now),
             detection,
             activity,
-            next_frame_at: now,
             next_goal_check_at: now,
-            next_reconnect_at: now,
-            capture_started_at: None,
-            capture_unavailable_since: None,
-            capture_stale_reported: false,
-            capture_recovery_warning_pending: false,
-            capture_recovery_warning_active: false,
-            last_processed_frame_at: None,
-            history,
-            open_history_session: None,
-            last_history_checkpoint: 0,
-            last_history_input_at: None,
-            suspend_detector: sources.suspend,
+            history: HistoryRecorder::new(history, sources.suspend),
             shutdown: false,
             sitting_reminder: SittingReminder::default(),
         };
@@ -223,13 +198,10 @@ impl Worker {
             self.update_sitting_reminder(Instant::now());
             self.wait_for_command();
         }
-        if let Some(last_input) = self.last_history_input_at
+        if let Some(last_input) = self.history.last_input()
             && self.activity_is_eligible()
         {
-            if let Some(history) = &mut self.history {
-                let _ = history.trim_after(last_input);
-            }
-            self.open_history_session = None;
+            let _ = self.history.trim_after(last_input);
         } else {
             self.end_history_session(unix_now());
         }
@@ -241,10 +213,10 @@ impl Worker {
         let mut deadline = self.activity.deadline();
         deadline = deadline.min(self.next_goal_check_at);
         if self.state.camera_index.is_some() {
-            deadline = deadline.min(if self.camera.is_some() {
-                self.next_frame_at
+            deadline = deadline.min(if self.capture.worker.is_some() {
+                self.capture.next_frame_at
             } else {
-                self.next_reconnect_at
+                self.capture.next_reconnect_at
             });
         }
         deadline = deadline.min(now + Duration::from_millis(250));
@@ -269,7 +241,7 @@ impl Worker {
     fn handle_command(&mut self, command: RuntimeCommand) {
         match command {
             RuntimeCommand::DiscoverCameras => {
-                let (devices, error) = match self.camera_backend.available_devices() {
+                let (devices, error) = match self.capture.backend.available_devices() {
                     Ok(devices) => (devices, None),
                     Err(error) => (Vec::new(), Some(error.to_string())),
                 };
@@ -282,7 +254,7 @@ impl Worker {
             }
             RuntimeCommand::SetInitialPosition(position) => {
                 self.end_history_session(unix_now());
-                self.last_history_input_at = Some(unix_now());
+                self.history.set_last_input(unix_now());
                 self.state.position = Some(position);
                 self.state.paused_position_elapsed = None;
                 self.acknowledge_capture_recovery_warning();
@@ -295,7 +267,7 @@ impl Worker {
             RuntimeCommand::FlipPosition => {
                 if let Some(position) = self.state.position {
                     self.end_history_session(unix_now());
-                    self.last_history_input_at = Some(unix_now());
+                    self.history.set_last_input(unix_now());
                     self.state.position = Some(position.opposite());
                     self.state.paused_position_elapsed = None;
                     self.acknowledge_capture_recovery_warning();
@@ -307,9 +279,8 @@ impl Worker {
                 }
             }
             RuntimeCommand::LoadHistory(selected) => self.publish_history(selected),
-            RuntimeCommand::ClearHistory => match self.history.as_mut().map(HistoryStore::clear) {
+            RuntimeCommand::ClearHistory => match self.history.clear() {
                 Some(Ok(())) => {
-                    self.open_history_session = None;
                     if let Some(position) = self.state.position {
                         self.start_history_session(position, unix_now());
                     }
@@ -364,7 +335,7 @@ impl Worker {
             Duration::from_secs(self.config.detection.minimum_motion_duration),
             Duration::from_secs(self.config.detection.stability_duration),
         );
-        if camera_changed || processing_rate_changed || self.camera.is_none() {
+        if camera_changed || processing_rate_changed || self.capture.worker.is_none() {
             let now = Instant::now();
             let was_available = self.state.camera_connected;
             if camera_changed {
@@ -374,30 +345,30 @@ impl Worker {
                 self.state.paused_position_elapsed = None;
                 self.set_warning(super::WarningCategory::Camera, None);
                 self.set_camera_missed_movement(false);
-                self.capture_recovery_warning_active = false;
-                self.capture_recovery_warning_pending = false;
-                self.capture_unavailable_since = None;
-                self.capture_stale_reported = false;
+                self.capture.recovery_warning_active = false;
+                self.capture.recovery_warning_pending = false;
+                self.capture.unavailable_since = None;
+                self.capture.stale_reported = false;
             } else if was_available {
-                self.capture_recovery_warning_pending = true;
+                self.capture.recovery_warning_pending = true;
             }
             self.set_capture_available(false, now, unix_now());
             if camera_changed {
-                self.capture_recovery_warning_pending = false;
+                self.capture.recovery_warning_pending = false;
             }
-            self.capture_started_at = None;
+            self.capture.started_at = None;
             // Dropping the worker joins its thread; a stuck OpenCV read can
             // therefore block reconfiguration here despite the watchdog.
-            self.camera.take();
+            self.capture.worker.take();
             self.state.camera_index = self.config.camera.device_index;
             if self.config.camera.device_index.is_none() {
-                self.capture_unavailable_since = None;
+                self.capture.unavailable_since = None;
             }
             self.update_timer_pause(now);
             self.reset_motion();
-            self.next_reconnect_at = now;
+            self.capture.next_reconnect_at = now;
         }
-        self.next_frame_at = Instant::now();
+        self.capture.next_frame_at = Instant::now();
         let _ = self.events.send(RuntimeEvent::ConfigurationApplied {
             request_id,
             config: submitted_config,
@@ -421,31 +392,26 @@ impl Worker {
             self.state.capture.reconnects = self.state.capture.reconnects.saturating_add(1);
         }
         let started_at = Instant::now();
-        self.capture_started_at = Some(started_at);
+        self.capture.started_at = Some(started_at);
         self.set_capture_available(false, started_at, unix_now());
-        match CameraCaptureWorker::start_with_backend(
-            index,
-            self.config.camera.processing_fps,
-            Arc::clone(&self.camera_backend),
-        ) {
-            Ok(camera) => {
-                self.camera = Some(camera);
+        match self.capture.start(index, self.config.camera.processing_fps) {
+            Ok(()) => {
                 self.state.camera_index = Some(index);
                 self.state.camera_connected = false;
-                self.next_frame_at = Instant::now() + Duration::from_millis(50);
+                self.capture.next_frame_at = Instant::now() + Duration::from_millis(50);
                 self.publish_state();
             }
             Err(error) => {
-                self.camera = None;
-                self.capture_started_at = None;
-                self.capture_recovery_warning_pending = true;
+                self.capture.worker = None;
+                self.capture.started_at = None;
+                self.capture.recovery_warning_pending = true;
                 self.state.camera_index = Some(index);
                 self.state.camera_connected = false;
                 self.set_warning(
                     super::WarningCategory::Camera,
                     Some(format!("could not start camera {index}: {error}")),
                 );
-                self.next_reconnect_at = Instant::now() + Duration::from_secs(5);
+                self.capture.next_reconnect_at = Instant::now() + Duration::from_secs(5);
                 self.publish_state();
             }
         }
@@ -456,16 +422,16 @@ impl Worker {
             return;
         }
         let now = Instant::now();
-        if self.camera.is_none() {
-            if now >= self.next_reconnect_at {
+        if self.capture.worker.is_none() {
+            if now >= self.capture.next_reconnect_at {
                 self.start_camera_worker();
             }
             return;
         }
-        if now < self.next_frame_at {
+        if now < self.capture.next_frame_at {
             return;
         }
-        let capture_status = self.camera.as_ref().expect("camera checked").status();
+        let capture_status = self.capture.status().expect("camera checked");
         self.state.capture.frames_received = capture_status.received_frames;
         self.state.capture.dropped_frame_updates = capture_status.replaced_frames;
         self.state.capture.last_frame_received_at = capture_status.last_received_at;
@@ -475,46 +441,46 @@ impl Worker {
         if let Some(error) = capture_status.error
             && !capture_status.running
         {
-            self.capture_started_at = None;
-            self.capture_recovery_warning_pending = true;
+            self.capture.started_at = None;
+            self.capture.recovery_warning_pending = true;
             let unavailable_at = capture_status
                 .last_received_at
                 .filter(|received_at| {
                     now.saturating_duration_since(*received_at) >= CAMERA_NO_FRAME_TIMEOUT
                 })
                 .unwrap_or(now);
-            self.capture_unavailable_since.get_or_insert(unavailable_at);
+            self.capture.unavailable_since.get_or_insert(unavailable_at);
             self.set_capture_available(
                 false,
                 now,
                 capture_loss_unix_time(now, capture_status.last_received_at),
             );
-            self.camera.take();
+            self.capture.worker.take();
             self.state.camera_connected = false;
             self.set_warning(
                 super::WarningCategory::Camera,
                 Some(format!("camera capture failed: {error}")),
             );
-            self.next_reconnect_at = now + Duration::from_secs(5);
+            self.capture.next_reconnect_at = now + Duration::from_secs(5);
             self.reset_motion();
             self.publish_state();
             return;
         }
-        let capture_started_at = self.capture_started_at.unwrap_or(now);
+        let capture_started_at = self.capture.started_at.unwrap_or(now);
         let capture_stale =
             capture_has_timed_out(capture_started_at, capture_status.last_received_at, now);
-        let stale_warning_new = capture_stale && !self.capture_stale_reported;
+        let stale_warning_new = capture_stale && !self.capture.stale_reported;
         if capture_stale {
-            self.capture_recovery_warning_pending = true;
+            self.capture.recovery_warning_pending = true;
             if stale_warning_new {
-                self.capture_stale_reported = true;
+                self.capture.stale_reported = true;
                 self.set_warning(
                     super::WarningCategory::Camera,
                     Some(CAMERA_STALE_WARNING.into()),
                 );
             }
         } else if capture_status.last_received_at.is_some() {
-            self.capture_stale_reported = false;
+            self.capture.stale_reported = false;
         }
         let capture_available =
             capture_status.connected && capture_status.last_received_at.is_some() && !capture_stale;
@@ -526,7 +492,7 @@ impl Worker {
             } else {
                 now
             };
-            self.capture_unavailable_since.get_or_insert(unavailable_at);
+            self.capture.unavailable_since.get_or_insert(unavailable_at);
         }
         self.set_capture_available(
             capture_available,
@@ -540,14 +506,14 @@ impl Worker {
             // This only pauses accounting and reports stale capture. Do not
             // replace the worker: joining one blocked in OpenCV may itself
             // block indefinitely, so recovery is limited to that same worker.
-            self.next_frame_at = now + Duration::from_millis(50);
+            self.capture.next_frame_at = now + Duration::from_millis(50);
             return;
         }
-        let Some(frame) = self.camera.as_ref().expect("camera checked").take_latest() else {
-            self.next_frame_at = now + Duration::from_millis(50);
+        let Some(frame) = self.capture.take_latest() else {
+            self.capture.next_frame_at = now + Duration::from_millis(50);
             return;
         };
-        self.next_frame_at =
+        self.capture.next_frame_at =
             now + Duration::from_secs_f64(1.0 / f64::from(self.config.camera.processing_fps));
         if self.state.position.is_none() {
             return;
@@ -563,9 +529,10 @@ impl Worker {
                 self.state.capture.frames_processed =
                     self.state.capture.frames_processed.saturating_add(1);
                 let frame_interval = self
+                    .capture
                     .last_processed_frame_at
                     .map(|previous| frame.received_at.saturating_duration_since(previous));
-                self.last_processed_frame_at = Some(frame.received_at);
+                self.capture.last_processed_frame_at = Some(frame.received_at);
                 self.apply_motion(observation, frame.received_at, frame_interval);
             }
             Err(error) => {
@@ -685,7 +652,7 @@ impl Worker {
     fn update_timer_pause(&mut self, now: Instant) -> bool {
         let activity_paused = !self.activity_is_eligible();
         let inactive = self.state.activity == super::ActivityStatus::Inactive;
-        let capture_paused = self.capture_unavailable_since.is_some();
+        let capture_paused = self.capture.unavailable_since.is_some();
         let paused = capture_paused || activity_paused;
         if paused == self.state.timer_paused {
             if paused && inactive {
@@ -698,7 +665,7 @@ impl Worker {
         self.state.timer_paused = paused;
         if paused {
             let paused_at = if capture_paused && !activity_paused {
-                self.capture_unavailable_since.unwrap_or(now)
+                self.capture.unavailable_since.unwrap_or(now)
             } else {
                 now
             };
@@ -741,9 +708,9 @@ impl Worker {
             super::ActivityStatus::Unavailable(error.to_string()),
             cutoff.monotonic,
         );
-        if self.open_history_session.is_some() {
+        if self.history.session_id().is_some() {
             self.end_history_session(cutoff.wall_unix);
-            self.last_history_checkpoint = cutoff.wall_unix;
+            self.history.set_last_checkpoint(cutoff.wall_unix);
         }
         if report {
             let message = format!("activity detection unavailable: {error}");
@@ -766,7 +733,7 @@ impl Worker {
     fn set_capture_available(&mut self, available: bool, now: Instant, history_end: i64) {
         if self.state.camera_connected == available {
             if !available {
-                self.capture_unavailable_since.get_or_insert(now);
+                self.capture.unavailable_since.get_or_insert(now);
             }
             if self.update_timer_pause(now) {
                 self.publish_state();
@@ -775,15 +742,15 @@ impl Worker {
         }
 
         if available {
-            if let Some(unavailable_since) = self.capture_unavailable_since.take() {
+            if let Some(unavailable_since) = self.capture.unavailable_since.take() {
                 let unavailable_for = now.saturating_duration_since(unavailable_since);
                 self.sitting_reminder.pause_for(unavailable_for);
             }
             self.state.camera_connected = true;
-            if self.capture_recovery_warning_pending {
-                self.capture_recovery_warning_active = true;
+            if self.capture.recovery_warning_pending {
+                self.capture.recovery_warning_active = true;
                 self.set_camera_missed_movement(true);
-                self.capture_recovery_warning_pending = false;
+                self.capture.recovery_warning_pending = false;
             }
             self.set_warning(super::WarningCategory::Camera, None);
             self.update_timer_pause(now);
@@ -792,21 +759,21 @@ impl Worker {
             }
         } else {
             if self.state.camera_connected {
-                self.capture_recovery_warning_pending = true;
+                self.capture.recovery_warning_pending = true;
             }
             self.end_history_session(history_end);
             self.state.camera_connected = false;
-            self.capture_unavailable_since.get_or_insert(now);
+            self.capture.unavailable_since.get_or_insert(now);
             self.update_timer_pause(now);
         }
         self.publish_state();
     }
 
     fn acknowledge_capture_recovery_warning(&mut self) {
-        if !self.capture_recovery_warning_active {
+        if !self.capture.recovery_warning_active {
             return;
         }
-        self.capture_recovery_warning_active = false;
+        self.capture.recovery_warning_active = false;
         self.set_camera_missed_movement(false);
     }
 
@@ -846,46 +813,39 @@ impl Worker {
 
     fn sync_history_activity(&mut self, idle: Duration, now: Instant, wall_now: i64) {
         let system_now = SystemTime::now();
-        if self.suspend_detector.observe(now, system_now) {
+        if self.history.observe_suspend(now, system_now) {
             // Stop at the last durable checkpoint rather than counting the gap.
-            self.end_history_session(self.last_history_checkpoint);
+            self.end_history_session(self.history.last_checkpoint());
         }
         if !self.activity_is_eligible() {
             let last_input = wall_now.saturating_sub(idle.as_secs() as i64);
-            self.last_history_input_at = Some(last_input);
-            if let Some(history) = &mut self.history
-                && let Err(error) = history.trim_after(last_input)
-            {
+            self.history.set_last_input(last_input);
+            if let Err(error) = self.history.trim_after(last_input) {
                 self.set_warning(
                     super::WarningCategory::History,
                     Some(format!("could not update statistics history: {error}")),
                 );
             }
-            self.open_history_session = None;
-            self.last_history_checkpoint = last_input;
             self.check_standing_goal();
             return;
         }
-        self.last_history_input_at = Some(wall_now.saturating_sub(idle.as_secs() as i64));
+        self.history
+            .set_last_input(wall_now.saturating_sub(idle.as_secs() as i64));
 
-        if self.open_history_session.is_none()
+        if self.history.session_id().is_none()
             && let Some(position) = self.state.position
             && self.state.camera_connected
         {
             self.start_history_session(position, wall_now);
         }
-        if let Some(id) = self.open_history_session
-            && wall_now.saturating_sub(self.last_history_checkpoint) >= 5
+        if self.history.session_id().is_some()
+            && wall_now.saturating_sub(self.history.last_checkpoint()) >= 5
+            && let Err(error) = self.history.checkpoint(wall_now)
         {
-            if let Some(history) = &mut self.history
-                && let Err(error) = history.checkpoint_session(id, wall_now)
-            {
-                self.set_warning(
-                    super::WarningCategory::History,
-                    Some(format!("could not save statistics checkpoint: {error}")),
-                );
-            }
-            self.last_history_checkpoint = wall_now;
+            self.set_warning(
+                super::WarningCategory::History,
+                Some(format!("could not save statistics checkpoint: {error}")),
+            );
         }
         self.check_standing_goal();
     }
@@ -895,14 +855,14 @@ impl Worker {
         if now < self.next_goal_check_at {
             return;
         }
-        if self.suspend_detector.observe(now, SystemTime::now()) {
-            self.end_history_session(self.last_history_checkpoint);
+        if self.history.observe_suspend(now, SystemTime::now()) {
+            self.end_history_session(self.history.last_checkpoint());
         }
         let standing_session_open = self.config.user.daily_standing_goal_minutes > 0
             && self.activity_is_eligible()
             && self.state.camera_connected
             && self.state.position == Some(crate::domain::DeskPosition::Standing)
-            && self.open_history_session.is_some();
+            && self.history.session_id().is_some();
         self.next_goal_check_at = now
             + if standing_session_open {
                 Duration::from_secs(1)
@@ -910,20 +870,13 @@ impl Worker {
                 Duration::from_secs(15)
             };
         let wall_now = unix_now();
-        if let Some(id) = self.open_history_session
-            && standing_session_open
-        {
-            match self
-                .history
-                .as_mut()
-                .map(|history| history.checkpoint_session(id, wall_now))
-            {
-                Some(Ok(())) => self.last_history_checkpoint = wall_now,
-                Some(Err(error)) => self.set_warning(
+        if standing_session_open {
+            match self.history.checkpoint(wall_now) {
+                Ok(()) => {}
+                Err(error) => self.set_warning(
                     super::WarningCategory::History,
                     Some(format!("could not save statistics checkpoint: {error}")),
                 ),
-                None => {}
             }
         }
         self.check_standing_goal();
@@ -935,7 +888,7 @@ impl Worker {
             return;
         }
         let date = chrono::Local::now().date_naive();
-        let result = match self.history.as_mut() {
+        let result = match self.history.store_mut() {
             Some(history) => match history.standing_goal_achieved_at(date, goal_minutes) {
                 Ok(Some(achieved_at)) => history
                     .record_goal_achievement(date, goal_minutes, achieved_at)
@@ -967,28 +920,19 @@ impl Worker {
         if !self.state.camera_connected || !self.activity_is_eligible() {
             return;
         }
-        if let Some(history) = &mut self.history {
-            match history.start_session(position, at) {
-                Ok(id) => {
-                    self.open_history_session = Some(id);
-                    self.last_history_checkpoint = at;
-                }
-                Err(error) => {
-                    self.open_history_session = None;
-                    self.set_warning(
-                        super::WarningCategory::History,
-                        Some(format!("could not record statistics: {error}")),
-                    );
-                }
+        match self.history.start_session(position, at) {
+            Ok(()) => {}
+            Err(error) => {
+                self.set_warning(
+                    super::WarningCategory::History,
+                    Some(format!("could not record statistics: {error}")),
+                );
             }
         }
     }
 
     fn end_history_session(&mut self, at: i64) {
-        if let Some(id) = self.open_history_session.take()
-            && let Some(history) = &mut self.history
-            && let Err(error) = history.finish_session(id, at)
-        {
+        if let Err(error) = self.history.finish_session(at) {
             self.set_warning(
                 super::WarningCategory::History,
                 Some(format!("could not finish statistics interval: {error}")),
@@ -998,7 +942,7 @@ impl Worker {
 
     fn publish_history(&mut self, selected_date: Option<chrono::NaiveDate>) {
         let today = chrono::Local::now().date_naive();
-        let Some(history) = &self.history else {
+        let Some(history) = self.history.store() else {
             self.publish_history_error(super::HistoryLoadError::Unavailable(
                 "statistics history is unavailable".into(),
             ));
@@ -1055,7 +999,7 @@ impl Worker {
         self.state.latest_motion = None;
         self.state.motion_status = MotionStatus::Observing;
         self.state.transition_progress = crate::domain::TransitionProgress::default();
-        self.last_processed_frame_at = None;
+        self.capture.last_processed_frame_at = None;
     }
 
     fn clear_sitting_reminder(&mut self) -> bool {
@@ -1066,7 +1010,7 @@ impl Worker {
         let update = self.sitting_reminder.update(
             &mut self.state,
             now,
-            self.capture_unavailable_since.is_some(),
+            self.capture.unavailable_since.is_some(),
             self.config.user.sitting_reminder_minutes,
             self.config.user.sitting_reminder_snooze_minutes,
         );
@@ -1101,23 +1045,6 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64
-}
-
-fn capture_has_timed_out(
-    started_at: Instant,
-    last_frame_at: Option<Instant>,
-    now: Instant,
-) -> bool {
-    let reference = last_frame_at.unwrap_or(started_at);
-    now.saturating_duration_since(reference) >= CAMERA_NO_FRAME_TIMEOUT
-}
-
-fn capture_loss_unix_time(now: Instant, last_frame_at: Option<Instant>) -> i64 {
-    unix_now().saturating_sub(
-        last_frame_at
-            .map(|received_at| now.saturating_duration_since(received_at).as_secs() as i64)
-            .unwrap_or_default(),
-    )
 }
 
 #[cfg(test)]
@@ -1217,7 +1144,9 @@ mod tests {
             commands,
             events,
         );
-        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker
+            .history
+            .set_store_for_test(HistoryStore::open(":memory:".into()).unwrap());
         let base = Instant::now();
         let history_start = unix_now() - 100;
         worker.state.activity = super::super::ActivityStatus::Active;
@@ -1231,7 +1160,7 @@ mod tests {
         worker.sitting_reminder.notified = true;
 
         let outage_at = base + Duration::from_secs(10);
-        worker.capture_recovery_warning_pending = true;
+        worker.capture.recovery_warning_pending = true;
         worker.set_capture_available(false, outage_at, history_start + 10);
         assert!(worker.state.timer_paused);
         assert_eq!(
@@ -1288,7 +1217,7 @@ mod tests {
         );
         assert!(worker.state.warnings.camera_missed_movement);
 
-        let history = worker.history.as_ref().unwrap();
+        let history = worker.history.store().unwrap();
         let total: u64 = history
             .dates(365)
             .unwrap()
@@ -1310,14 +1239,14 @@ mod tests {
         );
         let gates = Arc::new((Mutex::new(vec![false, false]), Condvar::new()));
         let _release_reads_on_drop = ReleaseGatedReads(Arc::clone(&gates));
-        worker.camera_backend = Arc::new(GatedCamera(Arc::clone(&gates)));
+        worker.capture.backend = Arc::new(GatedCamera(Arc::clone(&gates)));
         worker.config.camera.device_index = Some(4);
         worker.start_camera_worker();
         wait_for_capture(&worker, |status| status.connected);
 
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
-        worker.capture_started_at = Some(Instant::now() - CAMERA_NO_FRAME_TIMEOUT);
-        worker.next_frame_at = Instant::now();
+        worker.capture.started_at = Some(Instant::now() - CAMERA_NO_FRAME_TIMEOUT);
+        worker.capture.next_frame_at = Instant::now();
         worker.process_due_camera();
         assert!(!worker.state.camera_connected);
         assert!(worker.state.timer_paused);
@@ -1334,7 +1263,7 @@ mod tests {
         wait_for_capture(&worker, |status| {
             status.received_frames > 0 && status.running
         });
-        worker.next_frame_at = Instant::now();
+        worker.capture.next_frame_at = Instant::now();
         worker.process_due_camera();
         assert!(worker.state.camera_connected);
         assert!(!worker.state.timer_paused);
@@ -1474,7 +1403,7 @@ mod tests {
 
     fn wait_for_capture(worker: &Worker, condition: impl Fn(&camera::CameraCaptureStatus) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !condition(&worker.camera.as_ref().unwrap().status()) {
+        while !condition(&worker.capture.status().unwrap()) {
             assert!(
                 Instant::now() < deadline,
                 "capture worker did not reach expected status"
@@ -1494,7 +1423,7 @@ mod tests {
                 commands,
                 events,
             );
-            worker.camera_backend = Arc::new(RecoveringCamera {
+            worker.capture.backend = Arc::new(RecoveringCamera {
                 opens: Arc::new(AtomicUsize::new(0)),
                 discovery_fails: fails,
             });
@@ -1557,16 +1486,16 @@ mod tests {
             events,
         );
         let opens = Arc::new(AtomicUsize::new(0));
-        worker.camera_backend = Arc::new(RecoveringCamera {
+        worker.capture.backend = Arc::new(RecoveringCamera {
             opens: Arc::clone(&opens),
             discovery_fails: false,
         });
         worker.config.camera.device_index = Some(4);
         worker.start_camera_worker();
         wait_for_capture(&worker, |status| !status.running);
-        worker.next_frame_at = Instant::now();
+        worker.capture.next_frame_at = Instant::now();
         worker.process_due_camera();
-        assert!(worker.camera.is_none());
+        assert!(worker.capture.worker.is_none());
         assert!(!worker.state.camera_connected);
         assert!(
             worker
@@ -1577,20 +1506,20 @@ mod tests {
                 .unwrap()
                 .contains("fake camera disconnected")
         );
-        assert!(worker.next_reconnect_at > Instant::now());
+        assert!(worker.capture.next_reconnect_at > Instant::now());
         worker.process_due_camera();
         assert_eq!(opens.load(Ordering::SeqCst), 1);
 
-        worker.next_reconnect_at = Instant::now();
+        worker.capture.next_reconnect_at = Instant::now();
         worker.process_due_camera();
         wait_for_capture(&worker, |status| status.received_frames > 0);
-        worker.next_frame_at = Instant::now();
+        worker.capture.next_frame_at = Instant::now();
         worker.process_due_camera();
         assert!(worker.state.camera_connected);
         assert!(worker.state.warnings.camera_missed_movement);
         assert_eq!(worker.state.capture.reconnects, 1);
         assert_eq!(opens.load(Ordering::SeqCst), 2);
-        worker.next_frame_at = Instant::now();
+        worker.capture.next_frame_at = Instant::now();
         worker.process_due_camera();
         assert!(worker.state.warnings.camera_missed_movement);
     }
@@ -1613,24 +1542,28 @@ mod tests {
             commands,
             events,
         );
-        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
-        worker.suspend_detector = Box::new(ReportSuspend);
+        worker
+            .history
+            .set_store_for_test(HistoryStore::open(":memory:".into()).unwrap());
+        worker
+            .history
+            .set_suspend_detector_for_test(Box::new(ReportSuspend));
         worker.state.camera_connected = true;
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         let start = unix_now() - 120;
         worker.start_history_session(crate::domain::DeskPosition::Sitting, start);
-        let previous_session = worker.open_history_session.unwrap();
+        let previous_session = worker.history.session_id().unwrap();
         worker
             .history
-            .as_mut()
+            .store_mut()
             .unwrap()
             .checkpoint_session(previous_session, start + 20)
             .unwrap();
-        worker.last_history_checkpoint = start + 20;
+        worker.history.set_last_checkpoint(start + 20);
 
         worker.sync_history_activity(Duration::ZERO, Instant::now(), unix_now());
-        assert_ne!(worker.open_history_session.unwrap(), previous_session);
-        let history = worker.history.as_ref().unwrap();
+        assert_ne!(worker.history.session_id().unwrap(), previous_session);
+        let history = worker.history.store().unwrap();
         let total: u64 = history
             .dates(365)
             .unwrap()
@@ -1638,7 +1571,7 @@ mod tests {
             .map(|date| history.summary(date).unwrap().sitting_seconds)
             .sum();
         assert_eq!(total, 20, "the resumed gap must not enter history");
-        assert!(worker.last_history_checkpoint >= start + 120);
+        assert!(worker.history.last_checkpoint() >= start + 120);
     }
 
     #[test]
@@ -1667,18 +1600,13 @@ mod tests {
                 start + 100,
             )
             .unwrap();
-        worker.history = Some(history);
+        worker.history.set_store_for_test(history);
         let _ = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
 
         worker.check_standing_goal();
         worker.check_standing_goal();
 
-        let achievements = worker
-            .history
-            .as_ref()
-            .unwrap()
-            .goal_achievements()
-            .unwrap();
+        let achievements = worker.history.store().unwrap().goal_achievements().unwrap();
         assert_eq!(achievements.len(), 1);
         assert_eq!(achievements[0].date, date);
         assert_eq!(achievements[0].goal_minutes, 1);
@@ -1832,7 +1760,9 @@ mod tests {
                 },
             ),
         );
-        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker
+            .history
+            .set_store_for_test(HistoryStore::open(":memory:".into()).unwrap());
         worker.config.user.sitting_reminder_minutes = 1;
         worker.state.camera_connected = true;
         worker.handle_command(RuntimeCommand::SetInitialPosition(
@@ -1845,7 +1775,7 @@ mod tests {
         ));
         assert!(worker.state.timer_paused);
         assert_eq!(worker.state.position_since, None);
-        assert_eq!(worker.open_history_session, None);
+        assert_eq!(worker.history.session_id(), None);
         assert_eq!(worker.sitting_reminder.since, None);
         worker.update_sitting_reminder(Instant::now() + Duration::from_secs(3_600));
         assert!(!worker.state.sitting_reminder_active);
@@ -1882,7 +1812,7 @@ mod tests {
         );
         assert_eq!(worker.sitting_reminder.since, Some(recovered_at));
         assert!(!worker.state.sitting_reminder_active);
-        assert!(worker.open_history_session.is_some());
+        assert!(worker.history.session_id().is_some());
 
         worker.update_sitting_reminder(recovered_at + Duration::from_secs(59));
         assert!(!worker.state.sitting_reminder_active);
@@ -1913,7 +1843,9 @@ mod tests {
             commands,
             events,
         );
-        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker
+            .history
+            .set_store_for_test(HistoryStore::open(":memory:".into()).unwrap());
         worker.config.user.sitting_reminder_minutes = 1;
         worker.state.camera_connected = true;
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
@@ -1951,9 +1883,9 @@ mod tests {
             Some(Duration::from_secs(40)),
             "activity detection and retry gaps must not accrue position time"
         );
-        assert_eq!(worker.open_history_session, None);
-        assert_eq!(worker.last_history_checkpoint, last_good_wall);
-        let history = worker.history.as_ref().unwrap();
+        assert_eq!(worker.history.session_id(), None);
+        assert_eq!(worker.history.last_checkpoint(), last_good_wall);
+        let history = worker.history.store().unwrap();
         let total: u64 = history
             .dates(365)
             .unwrap()
@@ -2010,7 +1942,9 @@ mod tests {
             commands,
             events,
         );
-        worker.history = Some(HistoryStore::open(":memory:".into()).unwrap());
+        worker
+            .history
+            .set_store_for_test(HistoryStore::open(":memory:".into()).unwrap());
         worker.state.camera_connected = true;
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         worker.state.position_since = Some(Instant::now() - Duration::from_secs(90));
@@ -2024,7 +1958,7 @@ mod tests {
         );
         assert!(worker.state.timer_paused);
         assert_eq!(worker.state.paused_position_elapsed, None);
-        assert_eq!(worker.open_history_session, None);
+        assert_eq!(worker.history.session_id(), None);
         assert!(!worker.state.sitting_reminder_active);
 
         worker.handle_activity_failure(
@@ -2038,7 +1972,7 @@ mod tests {
         ));
         assert!(worker.state.timer_paused);
         assert_eq!(worker.state.paused_position_elapsed, None);
-        assert_eq!(worker.open_history_session, None);
+        assert_eq!(worker.history.session_id(), None);
 
         let inactive_recovery_at = inactive_at + Duration::from_secs(20);
         worker.apply_activity_sample(idle, inactive_recovery_at, inactive_wall + 20);
@@ -2051,7 +1985,7 @@ mod tests {
             worker.state.position_elapsed(inactive_recovery_at),
             Some(Duration::ZERO)
         );
-        assert_eq!(worker.open_history_session, None);
+        assert_eq!(worker.history.session_id(), None);
         assert!(!worker.state.sitting_reminder_active);
 
         let active_at = inactive_recovery_at + Duration::from_secs(10);
@@ -2059,7 +1993,7 @@ mod tests {
         assert_eq!(worker.state.activity, super::super::ActivityStatus::Active);
         assert!(!worker.state.timer_paused);
         assert_eq!(worker.state.position_since, Some(active_at));
-        assert!(worker.open_history_session.is_some());
+        assert!(worker.history.session_id().is_some());
         assert_eq!(worker.sitting_reminder.since, Some(active_at));
     }
 
@@ -2172,7 +2106,7 @@ mod tests {
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         worker.state.warnings.camera = Some("old camera failed".into());
         worker.state.warnings.camera_missed_movement = true;
-        worker.capture_recovery_warning_active = true;
+        worker.capture.recovery_warning_active = true;
         worker.state.warnings.activity = Some("activity unavailable".into());
         worker.state.warnings.history = Some("history unavailable".into());
         worker.state.warnings.motion = Some("motion analysis failed".into());
@@ -2184,7 +2118,7 @@ mod tests {
         assert!(worker.state.position.is_none());
         assert!(worker.state.warnings.camera.is_none());
         assert!(!worker.state.warnings.camera_missed_movement);
-        assert!(!worker.capture_recovery_warning_active);
+        assert!(!worker.capture.recovery_warning_active);
         assert_eq!(
             worker.state.warnings.activity.as_deref(),
             Some("activity unavailable")
@@ -2211,8 +2145,8 @@ mod tests {
             events,
         );
         let unavailable_since = Instant::now();
-        worker.capture_unavailable_since = Some(unavailable_since);
-        worker.capture_recovery_warning_pending = true;
+        worker.capture.unavailable_since = Some(unavailable_since);
+        worker.capture.recovery_warning_pending = true;
         worker.set_warning(
             super::super::WarningCategory::Camera,
             Some("camera capture failed: device read error".into()),
@@ -2264,7 +2198,7 @@ mod tests {
         worker.state.camera_connected = true;
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         worker.state.position_since = Some(Instant::now());
-        worker.capture_recovery_warning_active = true;
+        worker.capture.recovery_warning_active = true;
         worker.state.warnings.camera_missed_movement = true;
         worker.state.warnings.activity = Some("activity detection unavailable".into());
         worker.state.warnings.motion = Some("motion analysis failed".into());
@@ -2283,9 +2217,9 @@ mod tests {
             worker.state.warnings.motion.as_deref(),
             Some("motion analysis failed")
         );
-        assert!(!worker.capture_recovery_warning_active);
+        assert!(!worker.capture.recovery_warning_active);
 
-        worker.capture_recovery_warning_active = true;
+        worker.capture.recovery_warning_active = true;
         worker.state.warnings.camera_missed_movement = true;
         worker.handle_command(RuntimeCommand::SetInitialPosition(
             crate::domain::DeskPosition::Sitting,
@@ -2295,7 +2229,7 @@ mod tests {
             Some(crate::domain::DeskPosition::Sitting)
         );
         assert!(!worker.state.warnings.camera_missed_movement);
-        assert!(!worker.capture_recovery_warning_active);
+        assert!(!worker.capture.recovery_warning_active);
 
         worker.state.warnings.activity = Some("activity detection unavailable".into());
         worker.handle_command(RuntimeCommand::FlipPosition);
