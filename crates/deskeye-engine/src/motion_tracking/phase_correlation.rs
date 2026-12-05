@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opencv::{
     core::{self, Mat, Scalar},
@@ -18,8 +18,15 @@ pub(super) const MIN_PHASE_STATIONARY_REGIONS: usize = 4;
 pub(super) const MIN_PHASE_AGREEMENT: f64 = 2.0 / 3.0;
 pub(super) const PHASE_STATIONARY_THRESHOLD_PX: f64 = 0.20;
 const MIN_TEMPORAL_PHASE_SHIFT_PX: f64 = 0.20;
-const MIN_TEMPORAL_PHASE_SUM_PX: f64 = 0.55;
-const TEMPORAL_PHASE_WINDOW: usize = 2;
+const TEMPORAL_PHASE_CONFIRMATION_DURATION: Duration = Duration::from_millis(500);
+const MAX_TEMPORAL_PHASE_DURATION: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+pub(super) struct TemporalPhaseSample {
+    pub start_at: Instant,
+    pub end_at: Instant,
+    pub shift: f64,
+}
 
 pub(super) fn refine_with_phase_correlation(
     previous: &Mat,
@@ -160,24 +167,23 @@ fn phase_shift_class(shift: f64) -> i8 {
 }
 
 pub(super) fn update_temporal_phase_consensus(
-    history: &mut VecDeque<f64>,
+    history: &mut VecDeque<TemporalPhaseSample>,
     estimate: &mut MotionEstimate,
+    adjacent_phase: MotionEstimate,
+    previous_at: Instant,
+    at: Instant,
     repeated_frame: bool,
 ) {
-    if repeated_frame {
+    if repeated_frame || estimate.phase_moving == Some(true) {
         history.clear();
         return;
     }
-    if estimate.phase_moving.is_some() {
-        history.clear();
-        return;
-    }
-    let reliable_phase = estimate.phase_regions >= MIN_PHASE_REGIONS
-        && estimate.phase_consensus_regions >= MIN_PHASE_REGIONS
-        && estimate
+    let reliable_phase = adjacent_phase.phase_regions >= MIN_PHASE_REGIONS
+        && adjacent_phase.phase_consensus_regions >= MIN_PHASE_REGIONS
+        && adjacent_phase
             .phase_agreement
             .is_some_and(|agreement| agreement >= MIN_PHASE_AGREEMENT);
-    let Some(shift) = estimate
+    let Some(shift) = adjacent_phase
         .phase_dy
         .filter(|shift| shift.is_finite() && shift.abs() >= MIN_TEMPORAL_PHASE_SHIFT_PX)
         .filter(|_| reliable_phase)
@@ -186,21 +192,34 @@ pub(super) fn update_temporal_phase_consensus(
         return;
     };
 
-    if history
-        .back()
-        .is_some_and(|previous| previous.is_sign_positive() != shift.is_sign_positive())
-    {
+    if history.back().is_some_and(|previous| {
+        previous.end_at != previous_at
+            || previous.shift.is_sign_positive() != shift.is_sign_positive()
+    }) {
         history.clear();
     }
-    history.push_back(shift);
-    while history.len() > TEMPORAL_PHASE_WINDOW {
+    history.push_back(TemporalPhaseSample {
+        start_at: previous_at,
+        end_at: at,
+        shift,
+    });
+    while history.front().is_some_and(|first| {
+        at.saturating_duration_since(first.start_at) > MAX_TEMPORAL_PHASE_DURATION
+    }) {
         history.pop_front();
     }
-    if history.len() == TEMPORAL_PHASE_WINDOW
-        && history.iter().map(|shift| shift.abs()).sum::<f64>() >= MIN_TEMPORAL_PHASE_SUM_PX
+
+    let Some(first) = history.front() else {
+        return;
+    };
+    let duration = at.saturating_duration_since(first.start_at);
+    let accumulated_shift = history.iter().map(|sample| sample.shift).sum::<f64>();
+    if duration >= TEMPORAL_PHASE_CONFIRMATION_DURATION
+        && accumulated_shift.abs() >= super::motion_displacement_threshold(duration)
     {
         estimate.phase_moving = Some(true);
-        estimate.phase_accumulated_dy = Some(history.iter().sum());
+        estimate.phase_accumulated_dy = Some(accumulated_shift);
+        estimate.phase_accumulated_duration = Some(duration);
     }
 }
 
@@ -215,14 +234,27 @@ mod tests {
 
     #[test]
     fn repeated_frame_clears_pending_subpixel_motion() {
-        let mut history = VecDeque::from([0.30]);
+        let base = Instant::now();
+        let mut history = VecDeque::from([TemporalPhaseSample {
+            start_at: base,
+            end_at: base + Duration::from_millis(250),
+            shift: 0.30,
+        }]);
         let mut estimate = super::super::unavailable();
         estimate.phase_dy = Some(0.30);
         estimate.phase_regions = MIN_PHASE_REGIONS;
         estimate.phase_consensus_regions = MIN_PHASE_REGIONS;
         estimate.phase_agreement = Some(1.0);
 
-        update_temporal_phase_consensus(&mut history, &mut estimate, true);
+        let adjacent_phase = estimate;
+        update_temporal_phase_consensus(
+            &mut history,
+            &mut estimate,
+            adjacent_phase,
+            base + Duration::from_millis(250),
+            base + Duration::from_millis(500),
+            true,
+        );
 
         assert!(history.is_empty());
         assert_eq!(estimate.phase_moving, None);
@@ -257,24 +289,44 @@ mod tests {
     }
 
     #[test]
-    fn consecutive_subthreshold_phase_shifts_confirm_slow_motion() {
+    fn subthreshold_phase_confirmation_uses_elapsed_duration() {
         let mut history = VecDeque::new();
-        let mut first = super::super::unavailable();
-        first.phase_dy = Some(0.30);
-        first.phase_regions = 5;
-        first.phase_consensus_regions = 5;
-        first.phase_agreement = Some(1.0);
-        update_temporal_phase_consensus(&mut history, &mut first, false);
-        super::super::select_motion_source(&mut first);
-        assert_eq!(first.moving, None);
+        let base = Instant::now();
+        let mut final_estimate = super::super::unavailable();
+        for step in 1..=4 {
+            let previous_at = base + Duration::from_millis((step - 1) * 125);
+            let at = base + Duration::from_millis(step * 125);
+            let mut adjacent = super::super::unavailable();
+            adjacent.phase_dy = Some(0.25);
+            adjacent.phase_regions = 5;
+            adjacent.phase_consensus_regions = 5;
+            adjacent.phase_agreement = Some(1.0);
+            final_estimate = adjacent;
 
-        let mut second = first;
-        second.phase_moving = None;
-        update_temporal_phase_consensus(&mut history, &mut second, false);
-        super::super::select_motion_source(&mut second);
-        assert_eq!(second.moving, Some(true));
-        assert_eq!(second.source, super::super::MotionSource::PhaseCorrelation);
-        assert_eq!(second.dy, Some(0.30));
+            update_temporal_phase_consensus(
+                &mut history,
+                &mut final_estimate,
+                adjacent,
+                previous_at,
+                at,
+                false,
+            );
+            if step < 4 {
+                assert_eq!(final_estimate.phase_moving, None);
+            }
+        }
+        super::super::select_motion_source(&mut final_estimate);
+        assert_eq!(final_estimate.phase_moving, Some(true));
+        assert_eq!(final_estimate.phase_accumulated_dy, Some(1.0));
+        assert_eq!(
+            final_estimate.phase_accumulated_duration,
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(final_estimate.moving, Some(true));
+        assert_eq!(
+            final_estimate.source,
+            super::super::MotionSource::PhaseCorrelation
+        );
     }
 
     #[test]

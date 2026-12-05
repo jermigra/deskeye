@@ -13,7 +13,7 @@ use crate::domain::{
 const MIN_DIRECTIONAL_TRACKS: usize = 8;
 const MIN_DIRECTIONAL_REGIONS: usize = 3;
 const MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX: f64 = 0.30;
-const MIN_TEMPORALLY_CONFIRMED_SHIFT_PX: f64 = 0.55;
+const MIN_DIRECTIONAL_SPEED_PX_PER_SEC: f64 = 0.45;
 const STATIONARY_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.20;
 const MIN_DIRECTIONAL_PHASE_AGREEMENT: f64 = 2.0 / 3.0;
 
@@ -103,6 +103,7 @@ pub struct MotionEvidence {
     pub adjacent_duration: Option<Duration>,
     pub phase_duration: Option<Duration>,
     pub measurement_duration: Option<Duration>,
+    pub phase_accumulated_duration: Option<Duration>,
     pub phase_regions: usize,
     pub phase_consensus_regions: usize,
     pub phase_agreement: Option<f64>,
@@ -145,7 +146,14 @@ impl From<MotionEstimate> for MotionEvidence {
                 .is_some_and(|agreement| agreement >= 0.60);
         let temporally_confirmed_shift = estimate
             .phase_accumulated_dy
-            .filter(|dy| dy.is_finite() && dy.abs() >= MIN_TEMPORALLY_CONFIRMED_SHIFT_PX);
+            .zip(estimate.phase_accumulated_duration)
+            .filter(|(dy, duration)| {
+                dy.is_finite()
+                    && dy.abs()
+                        >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX
+                            .max(MIN_DIRECTIONAL_SPEED_PX_PER_SEC * duration.as_secs_f64())
+            })
+            .map(|(dy, _)| dy);
         let current_shift = estimate
             .dy
             .filter(|dy| dy.is_finite() && dy.abs() >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX);
@@ -221,6 +229,7 @@ impl From<MotionEstimate> for MotionEvidence {
             adjacent_duration: estimate.adjacent_duration,
             phase_duration: estimate.phase_duration,
             measurement_duration: estimate.measurement_duration,
+            phase_accumulated_duration: estimate.phase_accumulated_duration,
             phase_regions: estimate.phase_regions,
             phase_consensus_regions: estimate.phase_consensus_regions,
             phase_agreement: estimate.phase_agreement,
@@ -304,6 +313,7 @@ mod tests {
             adjacent_duration: Some(Duration::from_millis(250)),
             phase_duration: Some(Duration::from_millis(250)),
             measurement_duration: Some(Duration::from_millis(250)),
+            phase_accumulated_duration: None,
             phase_accumulated_dy: None,
             phase_regions: 0,
             phase_consensus_regions: 0,

@@ -746,6 +746,7 @@ mod tests {
             adjacent_duration: Some(Duration::from_millis(500)),
             phase_duration: Some(Duration::from_millis(1500)),
             measurement_duration: Some(Duration::from_millis(1500)),
+            phase_accumulated_duration: None,
             phase_regions: 6,
             phase_consensus_regions: 5,
             phase_agreement: Some(0.88),

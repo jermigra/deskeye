@@ -17,7 +17,7 @@ pub use estimate::{MotionEstimate, MotionSource, TrackRejections};
 use frame::prepare_frame;
 use fusion::{copy_phase_estimate, prefer_extended_phase, select_motion_source};
 use phase_correlation::{
-    MIN_PHASE_AGREEMENT, MIN_PHASE_REGIONS, refine_with_phase_correlation,
+    MIN_PHASE_AGREEMENT, MIN_PHASE_REGIONS, TemporalPhaseSample, refine_with_phase_correlation,
     update_temporal_phase_consensus,
 };
 use sparse_flow::{detect_grid_features, track_pair};
@@ -32,8 +32,8 @@ const MIN_REGIONS: usize = 3;
 const MIN_MEASURABLE_SHIFT_PX: f64 = 0.30;
 const MOTION_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.45;
 const STATIONARY_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.20;
-const TARGET_PHASE_BASELINE: Duration = Duration::from_secs(1);
-const MAX_PHASE_BASELINE: Duration = Duration::from_secs(2);
+const TARGET_PHASE_BASELINE: Duration = Duration::from_millis(500);
+const MAX_PHASE_BASELINE: Duration = Duration::from_secs(1);
 
 pub(super) fn motion_displacement_threshold(duration: Duration) -> f64 {
     MIN_MEASURABLE_SHIFT_PX.max(MOTION_SPEED_THRESHOLD_PX_PER_SEC * duration.as_secs_f64())
@@ -56,7 +56,7 @@ pub struct SparseMotionTracker {
     previous_at: Option<Instant>,
     phase_history: VecDeque<TimedFrame>,
     previous_points: Vector<Point2f>,
-    phase_direction_history: VecDeque<f64>,
+    phase_direction_history: VecDeque<TemporalPhaseSample>,
 }
 
 impl SparseMotionTracker {
@@ -140,6 +140,9 @@ impl SparseMotionTracker {
         update_temporal_phase_consensus(
             &mut self.phase_direction_history,
             &mut estimate,
+            adjacent_phase,
+            previous_at,
+            at,
             repeated_frame,
         );
         select_motion_source(&mut estimate);
@@ -462,10 +465,10 @@ mod tests {
             if rate == 4 {
                 assert_eq!(
                     final_estimate.measurement_duration,
-                    Some(Duration::from_secs(1)),
-                    "high-rate motion should use the real one-second baseline: {final_estimate:?}"
+                    Some(Duration::from_millis(500)),
+                    "high-rate motion should use a timestamp-selected multi-frame baseline: {final_estimate:?}"
                 );
-                assert!(final_estimate.phase_frame_span >= 3);
+                assert!(final_estimate.phase_frame_span >= 2);
             }
         }
 
@@ -497,8 +500,8 @@ mod tests {
         assert_eq!(final_estimate.moving, Some(true), "{final_estimate:?}");
         assert_eq!(
             final_estimate.measurement_duration,
-            Some(Duration::from_secs(1)),
-            "irregular sampling should select the actual one-second baseline: {final_estimate:?}"
+            Some(Duration::from_millis(500)),
+            "irregular sampling should select the actual elapsed baseline: {final_estimate:?}"
         );
         Ok(())
     }

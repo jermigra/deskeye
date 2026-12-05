@@ -158,6 +158,7 @@ fn evidence(observation: MotionObservation) -> MotionEvidence {
         adjacent_duration: Some(Duration::from_millis(250)),
         phase_duration: Some(Duration::from_millis(750)),
         measurement_duration: moving.then_some(Duration::from_millis(750)),
+        phase_accumulated_duration: None,
         phase_regions: 6,
         phase_consensus_regions: 5,
         phase_agreement: Some(0.88),

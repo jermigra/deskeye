@@ -4,6 +4,7 @@ use super::DeskPosition;
 
 const UNCERTAIN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 pub(crate) const MAX_INTER_FRAME_GAP: Duration = Duration::from_secs(2);
+const DIRECTION_REVERSAL_CONFIRMATION: Duration = Duration::from_secs(2);
 
 /// Direction of scene motion in image coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,7 @@ pub enum TransitionReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EvidenceKind {
     Direction,
+    OppositeDirection,
     Stable,
     Insufficient,
 }
@@ -82,6 +84,7 @@ pub struct TransitionDetector {
     stability_duration: Duration,
     direction: Option<MotionDirection>,
     opposite_direction: Option<MotionDirection>,
+    opposite_elapsed: Duration,
     stability_started_at: Option<Instant>,
     last_stable_at: Option<Instant>,
     uncertain_started_at: Option<Instant>,
@@ -100,6 +103,7 @@ impl TransitionDetector {
             stability_duration,
             direction: None,
             opposite_direction: None,
+            opposite_elapsed: Duration::ZERO,
             stability_started_at: None,
             last_stable_at: None,
             uncertain_started_at: None,
@@ -115,6 +119,7 @@ impl TransitionDetector {
     pub fn reset(&mut self) {
         self.direction = None;
         self.opposite_direction = None;
+        self.opposite_elapsed = Duration::ZERO;
         self.stability_started_at = None;
         self.last_stable_at = None;
         self.uncertain_started_at = None;
@@ -170,13 +175,13 @@ impl TransitionDetector {
         let uncertain_duration =
             uncertain_started_at.map(|started| at.saturating_duration_since(started));
         self.last_reason = None;
-        // A single opposing classification is treated as a noisy blip. The
-        // interval around it is excluded from elapsed evidence. A second
-        // consecutive opposing classification switches the candidate.
+        // Opposing direction must persist in real time before it reverses the
+        // candidate. Uncertain or same-direction evidence cancels that timer.
         if self.opposite_direction.is_some()
             && !matches!(observation, MotionObservation::Direction(_))
         {
             self.opposite_direction = None;
+            self.opposite_elapsed = Duration::ZERO;
             previous_evidence = Some(EvidenceKind::Insufficient);
         }
         match observation {
@@ -190,26 +195,35 @@ impl TransitionDetector {
                 self.uncertain_started_at = None;
                 if self.direction == Some(direction) && self.opposite_direction.is_some() {
                     self.opposite_direction = None;
+                    self.opposite_elapsed = Duration::ZERO;
                     previous_evidence = Some(EvidenceKind::Insufficient);
-                } else if self.direction.is_some_and(|current| current != direction)
-                    && self.opposite_direction == Some(direction)
-                {
-                    self.last_reason = Some(if self.direction.is_some() {
-                        TransitionReason::DirectionReversed
-                    } else {
-                        TransitionReason::DirectionStarted
-                    });
-                    self.direction = Some(direction);
-                    self.opposite_direction = None;
-                    self.motion_elapsed = Duration::ZERO;
-                    self.stability_elapsed = Duration::ZERO;
-                    self.stable_elapsed = Duration::ZERO;
-                    self.last_stable_at = None;
                 } else if self.direction.is_some_and(|current| current != direction) {
-                    self.opposite_direction = Some(direction);
-                    self.last_observation_at = Some(at);
-                    self.last_evidence = Some(EvidenceKind::Insufficient);
-                    return None;
+                    if self.opposite_direction == Some(direction) {
+                        if previous_evidence == Some(EvidenceKind::OppositeDirection) {
+                            self.opposite_elapsed = self.opposite_elapsed.saturating_add(elapsed);
+                        }
+                        if self.opposite_elapsed >= DIRECTION_REVERSAL_CONFIRMATION {
+                            self.last_reason = Some(TransitionReason::DirectionReversed);
+                            self.direction = Some(direction);
+                            self.opposite_direction = None;
+                            self.opposite_elapsed = Duration::ZERO;
+                            self.motion_elapsed = Duration::ZERO;
+                            self.stability_elapsed = Duration::ZERO;
+                            self.stable_elapsed = Duration::ZERO;
+                            self.last_stable_at = None;
+                            previous_evidence = Some(EvidenceKind::Insufficient);
+                        } else {
+                            self.last_observation_at = Some(at);
+                            self.last_evidence = Some(EvidenceKind::OppositeDirection);
+                            return None;
+                        }
+                    } else {
+                        self.opposite_direction = Some(direction);
+                        self.opposite_elapsed = Duration::ZERO;
+                        self.last_observation_at = Some(at);
+                        self.last_evidence = Some(EvidenceKind::OppositeDirection);
+                        return None;
+                    }
                 } else if self.direction.is_none() {
                     self.last_reason = Some(TransitionReason::DirectionStarted);
                     self.direction = Some(direction);
@@ -262,7 +276,9 @@ impl TransitionDetector {
                             self.add_confirmation_time(bridged);
                         }
                     }
-                    Some(EvidenceKind::Insufficient) | None => {}
+                    Some(EvidenceKind::Insufficient)
+                    | Some(EvidenceKind::OppositeDirection)
+                    | None => {}
                 }
                 if self.stability_started_at.is_none() {
                     self.stability_started_at = Some(at);
@@ -773,7 +789,7 @@ mod tests {
     }
 
     #[test]
-    fn two_consecutive_opposite_observations_switch_direction_and_reset_credit() {
+    fn sustained_opposite_observations_switch_direction_and_reset_credit() {
         let mut detector = detector();
         let current = DeskPosition::Sitting;
         detector.observe(
@@ -803,23 +819,77 @@ mod tests {
         );
         assert_eq!(
             detector.progress(at(6)).candidate_direction,
-            Some(MotionDirection::Up)
+            Some(MotionDirection::Down)
         );
-        assert_eq!(detector.progress(at(6)).motion_elapsed, Duration::ZERO);
-        assert_eq!(detector.progress(at(6)).stability_elapsed, Duration::ZERO);
         detector.observe(
             MotionObservation::Direction(MotionDirection::Up),
             at(8),
             current,
         );
+        assert_eq!(
+            detector.progress(at(8)).candidate_direction,
+            Some(MotionDirection::Up)
+        );
+        assert_eq!(detector.progress(at(8)).motion_elapsed, Duration::ZERO);
+        assert_eq!(detector.progress(at(8)).stability_elapsed, Duration::ZERO);
         detector.observe(
             MotionObservation::Direction(MotionDirection::Up),
             at(10),
             current,
         );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(12),
+            current,
+        );
         assert_eq!(
-            detector.progress(at(10)).motion_elapsed,
+            detector.progress(at(12)).motion_elapsed,
             Duration::from_secs(4)
+        );
+    }
+
+    #[test]
+    fn reversal_requires_two_seconds_of_opposing_evidence_not_two_samples() {
+        let mut detector = detector();
+        let current = DeskPosition::Sitting;
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Down),
+            at(0),
+            current,
+        );
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(1),
+            current,
+        );
+
+        for milliseconds in [1250, 1500, 1750, 2000, 2250, 2500, 2750] {
+            detector.observe(
+                MotionObservation::Direction(MotionDirection::Up),
+                at_duration(Duration::from_millis(milliseconds)),
+                current,
+            );
+            assert_eq!(
+                detector
+                    .progress(at_duration(Duration::from_millis(milliseconds)))
+                    .candidate_direction,
+                Some(MotionDirection::Down),
+                "reversal was accepted too early at {milliseconds}ms"
+            );
+        }
+        detector.observe(
+            MotionObservation::Direction(MotionDirection::Up),
+            at(3),
+            current,
+        );
+        assert_eq!(
+            detector.progress(at(3)).candidate_direction,
+            Some(MotionDirection::Up)
+        );
+        assert_eq!(detector.progress(at(3)).motion_elapsed, Duration::ZERO);
+        assert_eq!(
+            detector.progress(at(3)).last_reason,
+            Some(TransitionReason::DirectionReversed)
         );
     }
 }

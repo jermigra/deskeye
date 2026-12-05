@@ -32,6 +32,8 @@ pub struct MotionEstimate {
     /// Signed displacement accumulated across consecutive subthreshold phase
     /// measurements that jointly confirmed motion.
     pub phase_accumulated_dy: Option<f64>,
+    /// Elapsed time covered by the accumulated phase displacement.
+    pub phase_accumulated_duration: Option<Duration>,
     /// Number of regions with a usable local phase-correlation measurement.
     pub phase_regions: usize,
     /// Number of regions agreeing with the robust phase displacement.
@@ -76,6 +78,7 @@ pub(super) fn unavailable() -> MotionEstimate {
         phase_duration: None,
         measurement_duration: None,
         phase_accumulated_dy: None,
+        phase_accumulated_duration: None,
         phase_regions: 0,
         phase_consensus_regions: 0,
         phase_agreement: None,

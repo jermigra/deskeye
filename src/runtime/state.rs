@@ -226,6 +226,7 @@ mod tests {
                 adjacent_duration: None,
                 phase_duration: None,
                 measurement_duration: None,
+                phase_accumulated_duration: None,
                 phase_regions: 0,
                 phase_consensus_regions: 0,
                 phase_agreement: None,
