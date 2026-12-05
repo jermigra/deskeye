@@ -1068,17 +1068,19 @@ impl Worker {
                 .iter()
                 .map(|date| history.summary(*date))
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let achievements = history.goal_achievements()?;
             Ok((
                 history.summary(today)?,
                 dates,
                 summaries,
+                achievements,
                 selected_date
                     .map(|date| history.summary(date))
                     .transpose()?,
             ))
         })();
         match loaded {
-            Ok((today, dates, summaries, selected)) => {
+            Ok((today, dates, summaries, achievements, selected)) => {
                 self.clear_warning(super::WarningCategory::History);
                 let _ = self
                     .events
@@ -1086,6 +1088,7 @@ impl Worker {
                         today,
                         dates,
                         summaries,
+                        achievements,
                         selected,
                     })));
             }

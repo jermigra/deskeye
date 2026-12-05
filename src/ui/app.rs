@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
@@ -23,7 +23,7 @@ use ratatui::{
 use crate::{
     config::AppConfig,
     domain::{DeskPosition, MotionStatus},
-    history::DailySummary,
+    history::{DailySummary, StandingGoalAchievement},
     osal::camera::CameraDevice,
     runtime::{
         HistoryLoadError, HistorySnapshot, MonitorRuntime, MonitorState, RuntimeEvent,
@@ -157,6 +157,8 @@ struct App {
     diagnostics_frozen: Option<(MonitorState, Instant)>,
     quit: bool,
     today_summary: Option<DailySummary>,
+    goal_achievements: Vec<StandingGoalAchievement>,
+    goal_celebration_started_at: Option<Instant>,
     history_dates: Vec<NaiveDate>,
     history_summaries: Vec<DailySummary>,
     history_selected: usize,
@@ -199,6 +201,8 @@ impl App {
             diagnostics_frozen: None,
             quit: false,
             today_summary: None,
+            goal_achievements: Vec::new(),
+            goal_celebration_started_at: None,
             history_dates: Vec::new(),
             history_summaries: Vec::new(),
             history_selected: 0,
@@ -281,7 +285,9 @@ impl App {
                     snooze_minutes,
                 );
             }
-            RuntimeEvent::GoalAchieved(_) => {}
+            RuntimeEvent::GoalAchieved(achievement) => {
+                self.handle_goal_achieved(achievement, runtime);
+            }
             RuntimeEvent::HistoryLoaded(result) => self.handle_history_loaded(result),
             RuntimeEvent::Stopped => self.quit = true,
         }
@@ -335,6 +341,7 @@ impl App {
         match result {
             Ok(snapshot) => {
                 self.today_summary = Some(snapshot.today);
+                self.goal_achievements = snapshot.achievements;
                 self.history_dates = snapshot.dates;
                 self.history_summaries = snapshot.summaries;
                 if self.history_selected >= self.history_dates.len() {
@@ -366,6 +373,44 @@ impl App {
                     .set(WarningCategory::History, Some(message));
             }
         }
+    }
+
+    fn handle_goal_achieved(
+        &mut self,
+        achievement: StandingGoalAchievement,
+        runtime: &MonitorRuntime,
+    ) {
+        self.goal_achievements.retain(|existing| {
+            existing.date != achievement.date || existing.goal_minutes != achievement.goal_minutes
+        });
+        self.goal_achievements.push(achievement);
+        if achievement.date == Local::now().date_naive()
+            && achievement.goal_minutes == self.config.user.daily_standing_goal_minutes
+        {
+            if let Some(mut summary) = self.today_summary
+                && summary.date == achievement.date
+            {
+                summary.standing_seconds = summary
+                    .standing_seconds
+                    .max(achievement.goal_minutes.saturating_mul(60));
+                self.today_summary = Some(summary);
+            }
+            let age = chrono::Utc::now()
+                .timestamp()
+                .abs_diff(achievement.achieved_at_unix);
+            if age <= 3 {
+                self.goal_celebration_started_at = Some(Instant::now());
+            }
+        }
+        self.request_history(runtime);
+    }
+
+    fn today_goal_achievement(&self) -> Option<StandingGoalAchievement> {
+        let today = Local::now().date_naive();
+        self.goal_achievements.iter().copied().find(|achievement| {
+            achievement.date == today
+                && achievement.goal_minutes == self.config.user.daily_standing_goal_minutes
+        })
     }
 
     fn handle_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
@@ -833,6 +878,8 @@ impl App {
                 super::dashboard::RenderOptions {
                     footer_hint: None,
                     history_status: Some(&self.history_status),
+                    goal_achievement: self.today_goal_achievement(),
+                    goal_celebration_started_at: self.goal_celebration_started_at,
                 },
             ),
             Screen::Diagnostics => self.render_diagnostics(frame),
@@ -848,6 +895,7 @@ impl App {
                     clear_confirmation: self.clear_history_confirmation,
                     status: &self.history_status,
                     warnings: &self.state.warnings,
+                    goal_achievements: &self.goal_achievements,
                 },
             ),
         }
@@ -1361,6 +1409,7 @@ mod tests {
             },
             dates: Vec::new(),
             summaries: Vec::new(),
+            achievements: Vec::new(),
             selected: None,
         }));
         assert_eq!(empty.history_status, HistoryStatus::Empty);
@@ -1405,6 +1454,33 @@ mod tests {
     }
 
     #[test]
+    fn history_snapshot_keeps_achievements_for_the_configured_goal() {
+        let date = Local::now().date_naive();
+        let achievement = StandingGoalAchievement {
+            date,
+            goal_minutes: 60,
+            achieved_at_unix: chrono::Utc::now().timestamp(),
+        };
+        let mut app = App::new(AppConfig::default());
+        app.handle_history_loaded(Ok(HistorySnapshot {
+            today: DailySummary {
+                date,
+                standing_seconds: 3_600,
+                ..DailySummary::default()
+            },
+            dates: vec![date],
+            summaries: Vec::new(),
+            achievements: vec![achievement],
+            selected: None,
+        }));
+
+        assert_eq!(app.today_goal_achievement(), Some(achievement));
+        app.config.user.daily_standing_goal_minutes = 90;
+        assert_eq!(app.today_goal_achievement(), None);
+        assert_eq!(app.goal_achievements, vec![achievement]);
+    }
+
+    #[test]
     fn failed_history_refresh_retains_last_successful_cache_as_stale() {
         let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
         let summary = DailySummary {
@@ -1417,6 +1493,7 @@ mod tests {
             today: summary,
             dates: vec![date],
             summaries: vec![summary],
+            achievements: Vec::new(),
             selected: Some(summary),
         }));
         app.history_selected = 0;

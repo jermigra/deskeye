@@ -38,10 +38,10 @@ or standing. Then leave it running as you work and move your desk as usual.
 
 ## Privacy
 
-Camera frames are processed in memory and never saved. Only desk position and
-timestamps are stored in your local activity history—not keyboard contents or
-pointer coordinates. DeskEye detects **desk position**, not whether you're
-actually sitting or standing.
+Camera frames are processed in memory and never saved. Desk position, timestamps,
+and achieved daily standing goals are stored in your local activity history—not
+keyboard contents or pointer coordinates. DeskEye detects **desk position**, not
+whether you're actually sitting or standing.
 
 ## Project status
 

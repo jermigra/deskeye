@@ -1,17 +1,17 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Gauge, Paragraph},
+    widgets::Paragraph,
 };
 
 use super::theme;
 use crate::{
     domain::{DeskPosition, MotionStatus},
-    history::DailySummary,
+    history::{DailySummary, StandingGoalAchievement},
     runtime::{ActivityStatus, MonitorState},
 };
 
@@ -23,6 +23,16 @@ use theme::{MUTED as COLOR_MUTED, RULE as COLOR_RULE, TEXT as COLOR_TEXT};
 pub(super) struct RenderOptions<'a> {
     pub footer_hint: Option<&'a str>,
     pub history_status: Option<&'a HistoryStatus>,
+    pub goal_achievement: Option<StandingGoalAchievement>,
+    pub goal_celebration_started_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct GoalProgressOptions {
+    summary: Option<DailySummary>,
+    goal_minutes: u64,
+    achievement: Option<StandingGoalAchievement>,
+    celebration_started_at: Option<Instant>,
 }
 
 pub fn render(
@@ -44,6 +54,8 @@ pub fn render(
         RenderOptions {
             footer_hint,
             history_status: None,
+            goal_achievement: None,
+            goal_celebration_started_at: None,
         },
     );
 }
@@ -60,7 +72,15 @@ pub(super) fn render_with_history_status(
     let RenderOptions {
         footer_hint,
         history_status,
+        goal_achievement,
+        goal_celebration_started_at,
     } = options;
+    let goal_options = GoalProgressOptions {
+        summary: today_summary,
+        goal_minutes: standing_goal_minutes,
+        achievement: goal_achievement,
+        celebration_started_at: goal_celebration_started_at,
+    };
     if area.is_empty() {
         return;
     }
@@ -85,9 +105,8 @@ pub(super) fn render_with_history_status(
             frame,
             below_scene_heading(activity_area),
             state,
-            today_summary,
             displayed_motion_status,
-            standing_goal_minutes,
+            goal_options,
             history_status,
         );
     } else {
@@ -98,9 +117,8 @@ pub(super) fn render_with_history_status(
             frame,
             inset(rows[1], 1, 0),
             state,
-            today_summary,
             displayed_motion_status,
-            standing_goal_minutes,
+            goal_options,
             history_status,
         );
     }
@@ -220,14 +238,14 @@ fn render_activity(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &MonitorState,
-    summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
-    standing_goal_minutes: u64,
+    goal_options: GoalProgressOptions,
     history_status: Option<&HistoryStatus>,
 ) {
     if area.is_empty() {
         return;
     }
+    let summary = goal_options.summary;
     let rows = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -260,12 +278,11 @@ fn render_activity(
         summary.map(|item| item.standing_seconds),
         COLOR_GREEN,
     );
-    render_gauge(frame, rows[3], summary, standing_goal_minutes);
-    render_goal_progress(frame, rows[4], summary, standing_goal_minutes);
+    render_goal_progress(frame, rows[3], rows[4], rows[5], goal_options);
     if let Some(history_status) = history_status {
         render_text(
             frame,
-            rows[5],
+            rows[6],
             &history_status.dashboard_label(),
             Style::default().fg(if history_status.is_degraded() {
                 COLOR_AMBER
@@ -274,26 +291,26 @@ fn render_activity(
             }),
         );
     }
-    section_heading(frame, rows[6], "SESSION AVERAGES");
+    section_heading(frame, rows[7], "SESSION AVERAGES");
     render_optional_metric(
         frame,
-        rows[7],
+        rows[8],
         "Sitting",
         summary.and_then(DailySummary::average_sitting_seconds),
         COLOR_CYAN,
     );
     render_optional_metric(
         frame,
-        rows[8],
+        rows[9],
         "Standing",
         summary.and_then(DailySummary::average_standing_seconds),
         COLOR_GREEN,
     );
-    section_heading(frame, rows[10], "LIVE STATUS");
-    render_activity_state(frame, rows[11], &state.activity);
+    section_heading(frame, rows[11], "LIVE STATUS");
+    render_activity_state(frame, rows[12], &state.activity);
     render_labeled_status(
         frame,
-        rows[12],
+        rows[13],
         "Motion",
         &live_motion_status_label(state, displayed_motion_status),
         Style::default().fg(COLOR_TEXT),
@@ -304,14 +321,14 @@ fn render_compact_activity(
     frame: &mut Frame<'_>,
     area: Rect,
     state: &MonitorState,
-    summary: Option<DailySummary>,
     displayed_motion_status: MotionStatus,
-    standing_goal_minutes: u64,
+    goal_options: GoalProgressOptions,
     history_status: Option<&HistoryStatus>,
 ) {
     if area.is_empty() {
         return;
     }
+    let summary = goal_options.summary;
     let mut y = area.y;
     section_heading(frame, row(area, y), "TODAY");
     y = y.saturating_add(1);
@@ -340,10 +357,13 @@ fn render_compact_activity(
         }),
     );
     y = y.saturating_add(1);
-    render_gauge(frame, row(area, y), summary, standing_goal_minutes);
-    y = y.saturating_add(1);
-    render_goal_progress(frame, row(area, y), summary, standing_goal_minutes);
-    y = y.saturating_add(1);
+    render_compact_goal_progress(
+        frame,
+        row(area, y),
+        row(area, y.saturating_add(1)),
+        goal_options,
+    );
+    y = y.saturating_add(2);
     let averages = summary.map_or_else(
         || "Average sessions  —".to_owned(),
         |item| {
@@ -414,49 +434,226 @@ fn render_optional_metric(
     );
 }
 
-fn render_gauge(
+fn render_goal_progress(
     frame: &mut Frame<'_>,
-    area: Rect,
-    summary: Option<DailySummary>,
-    standing_goal_minutes: u64,
+    heading_area: Rect,
+    bar_area: Rect,
+    detail_area: Rect,
+    options: GoalProgressOptions,
 ) {
-    if standing_goal_minutes == 0 || summary.is_none() {
+    let display = goal_display(options);
+    render_goal_heading(frame, heading_area, &display);
+    if display.enabled {
+        render_goal_bar(frame, bar_area, &display, 10);
+    }
+    render_goal_detail(frame, detail_area, &display);
+}
+
+fn render_compact_goal_progress(
+    frame: &mut Frame<'_>,
+    heading_area: Rect,
+    detail_area: Rect,
+    options: GoalProgressOptions,
+) {
+    let display = goal_display(options);
+    render_goal_heading(frame, heading_area, &display);
+    if detail_area.is_empty() {
         return;
     }
-    let ratio =
-        goal_progress(summary, standing_goal_minutes).map_or(0.0, |progress| progress.ratio);
+    if !display.enabled {
+        render_goal_detail(frame, detail_area, &display);
+        return;
+    }
+    let segment_count = usize::from(detail_area.width).div_ceil(5).clamp(1, 10);
+    let mut spans = goal_bar_spans(&display, segment_count);
+    spans.push(Span::raw("  "));
+    spans.push(Span::styled(
+        display.detail.as_str(),
+        Style::default().fg(display.detail_color),
+    ));
+    frame.render_widget(Paragraph::new(Line::from(spans)), detail_area);
+}
+
+#[derive(Clone, Debug)]
+struct GoalDisplay {
+    heading: String,
+    heading_color: Color,
+    percent: String,
+    percent_color: Color,
+    ratio: f64,
+    detail: String,
+    detail_color: Color,
+    achieved: bool,
+    celebrating: bool,
+    enabled: bool,
+}
+
+fn goal_display(options: GoalProgressOptions) -> GoalDisplay {
+    let GoalProgressOptions {
+        summary,
+        goal_minutes,
+        achievement,
+        celebration_started_at,
+    } = options;
+    let achieved = achievement.is_some();
+    let celebrating = achieved
+        && celebration_started_at
+            .is_some_and(|started_at| started_at.elapsed() < Duration::from_secs(3));
+    let (heading, heading_color) = if goal_minutes == 0 {
+        ("DAILY GOAL DISABLED".to_owned(), COLOR_MUTED)
+    } else if celebrating {
+        let sparkles = ["✦", "✧", "⋆", "✧"];
+        let phase = celebration_started_at
+            .map(|started_at| (started_at.elapsed().as_millis() / 180) as usize % sparkles.len())
+            .unwrap_or_default();
+        (
+            format!(
+                "{} DAILY GOAL ACHIEVED! {}",
+                sparkles[phase], sparkles[phase]
+            ),
+            COLOR_AMBER,
+        )
+    } else if achieved {
+        ("✓ DAILY GOAL ACHIEVED".to_owned(), COLOR_GREEN)
+    } else {
+        ("DAILY STANDING GOAL".to_owned(), COLOR_CYAN)
+    };
+
+    let progress = goal_progress(summary, goal_minutes);
+    let goal_seconds = goal_minutes.checked_mul(60).unwrap_or_default();
+    let standing_seconds = summary
+        .map(|item| item.standing_seconds)
+        .unwrap_or_default()
+        .max(if achieved { goal_seconds } else { 0 });
+    let ratio = if achieved {
+        1.0
+    } else {
+        progress.map_or(0.0, |value| value.ratio)
+    };
+    let percent = if goal_minutes == 0 {
+        "—".to_owned()
+    } else if achieved {
+        "100%".to_owned()
+    } else {
+        progress.map_or_else(|| "—".to_owned(), |value| format!("{}%", value.percent))
+    };
+    let (detail, detail_color) = if goal_minutes == 0 {
+        ("Standing goal off".to_owned(), COLOR_MUTED)
+    } else if let Some(progress) = progress {
+        let left = progress.goal_seconds.saturating_sub(standing_seconds);
+        let detail = if achieved {
+            format!(
+                "{} / {} · ✓ Made it!",
+                super::app::format_duration(standing_seconds),
+                super::app::format_duration(progress.goal_seconds),
+            )
+        } else {
+            format!(
+                "{} / {} · {} left",
+                super::app::format_duration(standing_seconds),
+                super::app::format_duration(progress.goal_seconds),
+                super::app::format_duration(left),
+            )
+        };
+        (detail, if achieved { COLOR_GREEN } else { COLOR_MUTED })
+    } else if achieved {
+        (
+            format!(
+                "{} / {} · ✓ Made it!",
+                super::app::format_duration(goal_seconds),
+                super::app::format_duration(goal_seconds),
+            ),
+            COLOR_GREEN,
+        )
+    } else {
+        ("Goal progress unavailable".to_owned(), COLOR_MUTED)
+    };
+
+    GoalDisplay {
+        heading,
+        heading_color,
+        percent_color: if celebrating {
+            COLOR_AMBER
+        } else {
+            COLOR_GREEN
+        },
+        percent,
+        ratio,
+        detail,
+        detail_color,
+        achieved,
+        celebrating,
+        enabled: goal_minutes > 0,
+    }
+}
+
+fn render_goal_heading(frame: &mut Frame<'_>, area: Rect, display: &GoalDisplay) {
+    if area.is_empty() {
+        return;
+    }
+    let columns = Layout::horizontal([Constraint::Min(1), Constraint::Length(5)]).split(area);
     frame.render_widget(
-        Gauge::default()
-            .ratio(ratio)
-            .label(" ")
-            .gauge_style(Style::default().fg(COLOR_GREEN).bg(COLOR_RULE))
-            .use_unicode(true),
+        Paragraph::new(display.heading.as_str()).style(
+            Style::default()
+                .fg(display.heading_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        columns[0],
+    );
+    frame.render_widget(
+        Paragraph::new(display.percent.as_str())
+            .alignment(Alignment::Right)
+            .style(
+                Style::default()
+                    .fg(display.percent_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        columns[1],
+    );
+}
+
+fn render_goal_bar(frame: &mut Frame<'_>, area: Rect, display: &GoalDisplay, count: usize) {
+    if area.is_empty() {
+        return;
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(goal_bar_spans(
+            display,
+            count.min(usize::from(area.width)),
+        ))),
         area,
     );
 }
 
-fn render_goal_progress(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    summary: Option<DailySummary>,
-    standing_goal_minutes: u64,
-) {
-    let text = match (summary, standing_goal_minutes) {
-        (_, 0) => "Standing goal off".to_owned(),
-        (None, _) => "Goal progress unavailable".to_owned(),
-        (Some(_), goal) => goal_progress(summary, goal).map_or_else(
-            || "Goal progress unavailable".to_owned(),
-            |progress| {
-                format!(
-                    "{} / {} · {}% of goal",
-                    super::app::format_duration(progress.standing_seconds),
-                    super::app::format_duration(progress.goal_seconds),
-                    progress.percent,
-                )
-            },
-        ),
+fn goal_bar_spans(display: &GoalDisplay, count: usize) -> Vec<Span<'static>> {
+    let filled = if display.achieved {
+        count
+    } else {
+        (display.ratio * count as f64).floor() as usize
     };
-    render_text(frame, area, &text, Style::default().fg(COLOR_MUTED));
+    let filled_color = if display.celebrating {
+        COLOR_AMBER
+    } else {
+        COLOR_GREEN
+    };
+    (0..count)
+        .map(|index| {
+            if index < filled {
+                Span::styled("▰", Style::default().fg(filled_color))
+            } else {
+                Span::styled("▱", Style::default().fg(COLOR_RULE))
+            }
+        })
+        .collect()
+}
+
+fn render_goal_detail(frame: &mut Frame<'_>, area: Rect, display: &GoalDisplay) {
+    render_text(
+        frame,
+        area,
+        &display.detail,
+        Style::default().fg(display.detail_color),
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -591,8 +788,13 @@ pub(super) fn motion_status_label(status: MotionStatus) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DailySummary, goal_progress};
+    use super::{
+        DailySummary, RenderOptions, StandingGoalAchievement, goal_progress,
+        render_with_history_status,
+    };
+    use crate::runtime::{ActivityStatus, MonitorState};
     use chrono::NaiveDate;
+    use ratatui::{Terminal, backend::TestBackend};
 
     fn summary(standing_seconds: u64) -> DailySummary {
         DailySummary {
@@ -618,5 +820,86 @@ mod tests {
         assert_eq!(progress.ratio, 1.0);
         assert!(goal_progress(Some(summary(0)), 0).is_none());
         assert!(goal_progress(None, 60).is_none());
+    }
+
+    #[test]
+    fn compact_goal_bar_shows_remaining_time_and_achievement_badge() {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let today = summary(24 * 60);
+        terminal
+            .draw(|frame| {
+                render_with_history_status(
+                    frame,
+                    frame.area(),
+                    &MonitorState {
+                        activity: ActivityStatus::Active,
+                        ..MonitorState::default()
+                    },
+                    Some(today),
+                    crate::domain::MotionStatus::Observing,
+                    60,
+                    RenderOptions {
+                        footer_hint: None,
+                        history_status: None,
+                        goal_achievement: None,
+                        goal_celebration_started_at: None,
+                    },
+                );
+            })
+            .unwrap();
+        let area = terminal.backend().buffer().area;
+        let rendered = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<String>();
+        assert!(rendered.contains("40%"));
+        assert!(rendered.contains("36m left"));
+        assert!(rendered.contains("▰▰▰▰▱▱▱▱▱▱"));
+    }
+
+    #[test]
+    fn achieved_goal_renders_a_full_bar_and_persistent_success_message() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let today = summary(60 * 60);
+        let achievement = StandingGoalAchievement {
+            date: today.date,
+            goal_minutes: 60,
+            achieved_at_unix: 1_767_360_000,
+        };
+        terminal
+            .draw(|frame| {
+                render_with_history_status(
+                    frame,
+                    frame.area(),
+                    &MonitorState::default(),
+                    Some(today),
+                    crate::domain::MotionStatus::Observing,
+                    60,
+                    RenderOptions {
+                        footer_hint: None,
+                        history_status: None,
+                        goal_achievement: Some(achievement),
+                        goal_celebration_started_at: None,
+                    },
+                );
+            })
+            .unwrap();
+        let area = terminal.backend().buffer().area;
+        let rendered = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<String>();
+        assert!(rendered.contains("DAILY GOAL ACHIEVED"));
+        assert!(rendered.contains("100%"));
+        assert!(rendered.contains("▰▰▰▰▰▰▰▰▰▰"));
+        assert!(rendered.contains("Made it!"));
     }
 }

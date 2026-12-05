@@ -26,6 +26,7 @@ pub struct HistorySnapshot {
     pub today: DailySummary,
     pub dates: Vec<NaiveDate>,
     pub summaries: Vec<DailySummary>,
+    pub achievements: Vec<StandingGoalAchievement>,
     pub selected: Option<DailySummary>,
 }
 

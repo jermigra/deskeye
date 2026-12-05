@@ -1,4 +1,4 @@
-use chrono::NaiveDate;
+use chrono::{Local, NaiveDate, TimeZone};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Layout, Rect},
@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Cell, Paragraph, Row, Table},
 };
 
-use crate::history::DailySummary;
+use crate::history::{DailySummary, StandingGoalAchievement};
 use crate::runtime::SubsystemWarnings;
 
 use super::{
@@ -36,6 +36,7 @@ pub(super) struct HistoryRenderOptions<'a> {
     pub clear_confirmation: bool,
     pub status: &'a HistoryStatus,
     pub warnings: &'a SubsystemWarnings,
+    pub goal_achievements: &'a [StandingGoalAchievement],
 }
 
 impl HistoryStatus {
@@ -82,6 +83,7 @@ pub(super) fn render(
         clear_confirmation,
         status,
         warnings,
+        goal_achievements,
     } = options;
     if area.is_empty() {
         return;
@@ -110,12 +112,31 @@ pub(super) fn render(
     .split(area);
 
     render_header(frame, chunks[0], dates.len(), status, warnings);
-    render_day_list(frame, chunks[1], dates, summaries, selected, status);
+    render_day_list(
+        frame,
+        chunks[1],
+        dates,
+        summaries,
+        selected,
+        status,
+        goal_achievements,
+    );
+    let selected_achievements = dates
+        .get(selected)
+        .map(|date| {
+            goal_achievements
+                .iter()
+                .copied()
+                .filter(|achievement| achievement.date == *date)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     render_selected_day(
         frame,
         chunks[2],
         dates.get(selected).copied(),
         selected_summary,
+        &selected_achievements,
     );
     render_history_footer(frame, chunks[3], clear_confirmation);
 }
@@ -193,6 +214,7 @@ fn render_day_list(
     summaries: &[DailySummary],
     selected: usize,
     status: &HistoryStatus,
+    goal_achievements: &[StandingGoalAchievement],
 ) {
     if area.is_empty() {
         return;
@@ -240,13 +262,27 @@ fn render_day_list(
             } else {
                 "%a, %b %-d"
             };
-            let date_cell = Cell::from(format!("{marker}{}", date.format(date_format))).style(
-                if index == selected {
-                    Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(COLOR_TEXT)
-                },
-            );
+            let date_style = if index == selected {
+                Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLOR_TEXT)
+            };
+            let achieved = goal_achievements
+                .iter()
+                .any(|achievement| achievement.date == *date);
+            let mut date_spans = vec![Span::styled(
+                format!("{marker}{}", date.format(date_format)),
+                date_style,
+            )];
+            if achieved {
+                date_spans.push(Span::styled(
+                    " ✓",
+                    Style::default()
+                        .fg(COLOR_GREEN)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            let date_cell = Cell::from(Line::from(date_spans));
             let sitting =
                 summary.map_or_else(|| "—".into(), |item| format_duration(item.sitting_seconds));
             let standing =
@@ -304,6 +340,7 @@ fn render_selected_day(
     area: Rect,
     date: Option<NaiveDate>,
     summary: Option<DailySummary>,
+    achievements: &[StandingGoalAchievement],
 ) {
     if area.is_empty() {
         return;
@@ -312,9 +349,9 @@ fn render_selected_day(
         return;
     };
     if area.height >= 7 {
-        render_full_summary(frame, area, date, summary);
+        render_full_summary(frame, area, date, summary, achievements);
     } else if area.height >= 4 {
-        render_compact_summary(frame, area, date, summary);
+        render_compact_summary(frame, area, date, summary, achievements);
     }
 }
 
@@ -323,6 +360,7 @@ fn render_full_summary(
     area: Rect,
     date: NaiveDate,
     summary: Option<DailySummary>,
+    achievements: &[StandingGoalAchievement],
 ) {
     render_text(
         frame,
@@ -389,6 +427,7 @@ fn render_full_summary(
         "SESSION AVERAGES",
         Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
     );
+    render_goal_achievements(frame, row(area, 4), achievements);
     render_averages(frame, row(area, 6), summary);
 }
 
@@ -397,6 +436,7 @@ fn render_compact_summary(
     area: Rect,
     date: NaiveDate,
     summary: Option<DailySummary>,
+    achievements: &[StandingGoalAchievement],
 ) {
     render_text(
         frame,
@@ -428,7 +468,80 @@ fn render_compact_summary(
             metric_area,
         );
     }
-    render_averages(frame, row(area, 3), summary);
+    render_averages_with_achievements(frame, row(area, 3), summary, achievements);
+}
+
+fn render_goal_achievements(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    achievements: &[StandingGoalAchievement],
+) {
+    if achievements.is_empty() {
+        return;
+    }
+    let details = achievements
+        .iter()
+        .map(|achievement| {
+            let time = Local
+                .timestamp_opt(achievement.achieved_at_unix, 0)
+                .single()
+                .map_or_else(
+                    || "time unavailable".to_owned(),
+                    |value| value.format("%-I:%M %p").to_string(),
+                );
+            format!("{}m · {time}", achievement.goal_minutes)
+        })
+        .collect::<Vec<_>>()
+        .join("   ");
+    render_text(
+        frame,
+        area,
+        &format!("✓ GOAL ACHIEVED · {details}"),
+        Style::default()
+            .fg(COLOR_GREEN)
+            .add_modifier(Modifier::BOLD),
+    );
+}
+
+fn render_averages_with_achievements(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    summary: Option<DailySummary>,
+    achievements: &[StandingGoalAchievement],
+) {
+    if achievements.is_empty() {
+        render_averages(frame, area, summary);
+        return;
+    }
+    let averages = summary.map_or_else(
+        || "—".to_owned(),
+        |item| {
+            format!(
+                "{} sit · {} stand",
+                format_optional_duration(item.average_sitting_seconds()),
+                format_optional_duration(item.average_standing_seconds()),
+            )
+        },
+    );
+    let goal = achievements
+        .iter()
+        .map(|achievement| format!("✓ {}m goal", achievement.goal_minutes))
+        .collect::<Vec<_>>()
+        .join(" · ");
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("AVG  ", Style::default().fg(COLOR_MUTED)),
+            Span::styled(averages, Style::default().fg(COLOR_TEXT)),
+            Span::styled(" · ", Style::default().fg(COLOR_MUTED)),
+            Span::styled(
+                goal,
+                Style::default()
+                    .fg(COLOR_GREEN)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])),
+        area,
+    );
 }
 
 fn summary_metrics(summary: Option<DailySummary>) -> (String, String, String) {
@@ -509,5 +622,60 @@ fn row(area: Rect, offset: u16) -> Rect {
         Rect::default()
     } else {
         Rect::new(area.x, area.y.saturating_add(offset), area.width, 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::SubsystemWarnings;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn history_marks_days_with_saved_goal_achievements_and_shows_the_target() {
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let achievement = StandingGoalAchievement {
+            date,
+            goal_minutes: 60,
+            achieved_at_unix: 1_767_360_000,
+        };
+        let summary = DailySummary {
+            date,
+            standing_seconds: 3_600,
+            ..DailySummary::default()
+        };
+        let status = HistoryStatus::Available;
+        let warnings = SubsystemWarnings::default();
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    &[date],
+                    &[summary],
+                    HistoryRenderOptions {
+                        selected: 0,
+                        selected_summary: Some(summary),
+                        clear_confirmation: false,
+                        status: &status,
+                        warnings: &warnings,
+                        goal_achievements: &[achievement],
+                    },
+                );
+            })
+            .unwrap();
+        let area = terminal.backend().buffer().area;
+        let rendered = (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<String>();
+        assert!(rendered.contains("✓"));
+        assert!(rendered.contains("GOAL ACHIEVED"));
+        assert!(rendered.contains("60m"));
     }
 }
