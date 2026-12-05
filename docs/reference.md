@@ -48,10 +48,11 @@ next notification, not the on-screen reminder.
 History is stored in a local SQLite database at
 `$XDG_DATA_HOME/deskeye/history.sqlite3`, or
 `~/.local/share/deskeye/history.sqlite3` when unset. It records desk position
-and timestamps only. DeskEye does not detect a person's posture; totals pause
-when monitoring or activity tracking is unavailable and exclude time while the
-app is closed or the computer is suspended. History stays until cleared in the
-app. Configuration is stored separately under `$XDG_CONFIG_HOME`.
+and timestamps, plus achieved daily standing goals with their target and time.
+DeskEye does not detect a person's posture; totals pause when monitoring or
+activity tracking is unavailable and exclude time while the app is closed or the
+computer is suspended. History stays until cleared in the app. Configuration is
+stored separately under `$XDG_CONFIG_HOME`.
 
 ## Configuration
 
