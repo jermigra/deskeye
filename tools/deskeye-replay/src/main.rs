@@ -417,6 +417,10 @@ fn write_reports(
         "reason",
         "motion_source",
         "vertical_shift_px",
+        "adjacent_duration_seconds",
+        "phase_duration_seconds",
+        "measurement_duration_seconds",
+        "phase_accumulated_duration_seconds",
         "valid_tracks",
         "supporting_regions",
         "spatial_coverage",
@@ -435,6 +439,10 @@ fn write_reports(
             format!("{:?}", evidence.reason),
             format!("{:?}", evidence.source),
             option_number(evidence.vertical_shift),
+            option_duration(evidence.adjacent_duration),
+            option_duration(evidence.phase_duration),
+            option_duration(evidence.measurement_duration),
+            option_duration(evidence.phase_accumulated_duration),
             evidence.valid_tracks.to_string(),
             evidence.supporting_regions.to_string(),
             format!("{:.4}", evidence.spatial_coverage),
@@ -461,6 +469,12 @@ fn write_reports(
 fn option_number(value: Option<f64>) -> String {
     value
         .map(|number| format!("{number:.4}"))
+        .unwrap_or_default()
+}
+
+fn option_duration(value: Option<Duration>) -> String {
+    value
+        .map(|duration| format!("{:.6}", duration.as_secs_f64()))
         .unwrap_or_default()
 }
 

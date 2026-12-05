@@ -12,8 +12,9 @@ use crate::domain::{
 
 const MIN_DIRECTIONAL_TRACKS: usize = 8;
 const MIN_DIRECTIONAL_REGIONS: usize = 3;
-const MIN_DIRECTIONAL_SHIFT_PX: f64 = 0.45;
-const MIN_TEMPORALLY_CONFIRMED_SHIFT_PX: f64 = 0.55;
+const MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX: f64 = 0.30;
+const MIN_DIRECTIONAL_SPEED_PX_PER_SEC: f64 = 0.45;
+const STATIONARY_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.20;
 const MIN_DIRECTIONAL_PHASE_AGREEMENT: f64 = 2.0 / 3.0;
 
 /// Stateful motion and transition pipeline shared by live capture and video replay.
@@ -66,7 +67,7 @@ impl DetectionSession {
             self.tracker.reset();
             self.transition.reset();
         }
-        let evidence = MotionEvidence::from(self.tracker.update(frame)?);
+        let evidence = MotionEvidence::from(self.tracker.update(frame, at)?);
         self.last_processed_at = Some(at);
         let transition = self
             .transition
@@ -99,6 +100,10 @@ pub struct MotionEvidence {
     pub phase_vertical_shift: Option<f64>,
     pub phase_response: Option<f64>,
     pub phase_frame_span: usize,
+    pub adjacent_duration: Option<Duration>,
+    pub phase_duration: Option<Duration>,
+    pub measurement_duration: Option<Duration>,
+    pub phase_accumulated_duration: Option<Duration>,
     pub phase_regions: usize,
     pub phase_consensus_regions: usize,
     pub phase_agreement: Option<f64>,
@@ -141,17 +146,26 @@ impl From<MotionEstimate> for MotionEvidence {
                 .is_some_and(|agreement| agreement >= 0.60);
         let temporally_confirmed_shift = estimate
             .phase_accumulated_dy
-            .filter(|dy| dy.is_finite() && dy.abs() >= MIN_TEMPORALLY_CONFIRMED_SHIFT_PX);
+            .zip(estimate.phase_accumulated_duration)
+            .filter(|(dy, duration)| {
+                dy.is_finite()
+                    && dy.abs()
+                        >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX
+                            .max(MIN_DIRECTIONAL_SPEED_PX_PER_SEC * duration.as_secs_f64())
+            })
+            .map(|(dy, _)| dy);
         let current_shift = estimate
             .dy
-            .filter(|dy| dy.is_finite() && dy.abs() >= MIN_DIRECTIONAL_SHIFT_PX);
+            .filter(|dy| dy.is_finite() && dy.abs() >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX);
         let direction = if estimate.moving == Some(true) {
             current_shift
                 .or_else(|| {
                     sparse_supported
                         .then_some(estimate.sparse_dy)
                         .flatten()
-                        .filter(|dy| dy.is_finite() && dy.abs() >= MIN_DIRECTIONAL_SHIFT_PX)
+                        .filter(|dy| {
+                            dy.is_finite() && dy.abs() >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX
+                        })
                 })
                 .or_else(|| {
                     phase_supported
@@ -177,9 +191,9 @@ impl From<MotionEstimate> for MotionEvidence {
             }
             (None, Some(false), source)
                 if source != MotionSource::Unavailable
-                    && estimate
-                        .dy
-                        .is_none_or(|dy| dy.abs() < MIN_DIRECTIONAL_SHIFT_PX) =>
+                    && estimate.dy.is_none_or(|dy| {
+                        dy.abs() <= stationary_displacement_threshold(estimate.measurement_duration)
+                    }) =>
             {
                 (MotionObservation::Stable, MotionReason::EngineStationary)
             }
@@ -212,6 +226,10 @@ impl From<MotionEstimate> for MotionEvidence {
             phase_vertical_shift: estimate.phase_dy,
             phase_response: estimate.phase_response,
             phase_frame_span: estimate.phase_frame_span,
+            adjacent_duration: estimate.adjacent_duration,
+            phase_duration: estimate.phase_duration,
+            measurement_duration: estimate.measurement_duration,
+            phase_accumulated_duration: estimate.phase_accumulated_duration,
             phase_regions: estimate.phase_regions,
             phase_consensus_regions: estimate.phase_consensus_regions,
             phase_agreement: estimate.phase_agreement,
@@ -224,6 +242,13 @@ impl From<MotionEstimate> for MotionEvidence {
             rejected: estimate.rejected,
         }
     }
+}
+
+fn stationary_displacement_threshold(duration: Option<Duration>) -> f64 {
+    MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX.max(
+        STATIONARY_SPEED_THRESHOLD_PX_PER_SEC
+            * duration.unwrap_or(Duration::from_secs(1)).as_secs_f64(),
+    )
 }
 
 fn direction_observation(dy: f64) -> MotionObservation {
@@ -285,6 +310,10 @@ mod tests {
             phase_dy: None,
             phase_response: None,
             phase_frame_span: 0,
+            adjacent_duration: Some(Duration::from_millis(250)),
+            phase_duration: Some(Duration::from_millis(250)),
+            measurement_duration: Some(Duration::from_millis(250)),
+            phase_accumulated_duration: None,
             phase_accumulated_dy: None,
             phase_regions: 0,
             phase_consensus_regions: 0,
@@ -336,18 +365,18 @@ mod tests {
     }
 
     #[test]
-    fn small_displacement_does_not_override_the_estimator_confidence() {
+    fn adapter_preserves_engine_confidence_above_the_noise_floor() {
         assert_eq!(
-            MotionEvidence::from(estimate(None, Some(0.3))).observation,
+            MotionEvidence::from(estimate(None, Some(0.35))).observation,
             MotionObservation::Insufficient
         );
         assert_eq!(
-            MotionEvidence::from(estimate(Some(false), Some(0.3))).observation,
-            MotionObservation::Stable
+            MotionEvidence::from(estimate(Some(false), Some(0.35))).observation,
+            MotionObservation::Insufficient
         );
         assert_eq!(
-            MotionEvidence::from(estimate(Some(true), Some(0.3))).observation,
-            MotionObservation::Insufficient
+            MotionEvidence::from(estimate(Some(true), Some(0.35))).observation,
+            MotionObservation::Direction(MotionDirection::Down)
         );
     }
 
@@ -419,8 +448,8 @@ mod tests {
         )?;
 
         let mut tracker = SparseMotionTracker::default();
-        let _ = tracker.update(&first)?;
-        let evidence = MotionEvidence::from(tracker.update(&second)?);
+        let _ = tracker.update(&first, Instant::now())?;
+        let evidence = MotionEvidence::from(tracker.update(&second, Instant::now())?);
         assert_eq!(
             evidence.observation,
             MotionObservation::Direction(MotionDirection::Down),
