@@ -1,8 +1,10 @@
 //! Sparse feature detection and Lucas–Kanade tracking.
 
+use std::time::Duration;
+
 use super::{
-    MIN_REGIONS, MIN_TRACKS, MOTION_THRESHOLD_PX, MotionEstimate, MotionSource,
-    PHASE_STATIONARY_THRESHOLD_PX, TrackRejections, median, unavailable,
+    MIN_REGIONS, MIN_TRACKS, MotionEstimate, MotionSource, TrackRejections, median,
+    motion_displacement_threshold, stationary_displacement_threshold, unavailable,
 };
 use opencv::{
     core::{self, Mat, Point2f, Scalar, Size, TermCriteria, Vector},
@@ -76,6 +78,7 @@ pub(super) fn track_pair(
     current: &Mat,
     points: &Vector<Point2f>,
     coarse_dy: Option<f64>,
+    comparison_duration: Duration,
 ) -> opencv::Result<MotionEstimate> {
     if points.len() < MIN_TRACKS {
         return Ok(unavailable());
@@ -202,24 +205,26 @@ pub(super) fn track_pair(
         });
     }
     let dy = median(&mut shifts).unwrap_or(0.0);
+    let motion_threshold = motion_displacement_threshold(comparison_duration);
+    let stationary_threshold = stationary_displacement_threshold(comparison_duration);
     let moving_tracks = shifts
         .iter()
-        .filter(|shift| shift.abs() >= MOTION_THRESHOLD_PX)
+        .filter(|shift| shift.abs() >= motion_threshold)
         .count();
     let moving_fraction = moving_tracks as f64 / shifts.len() as f64;
     let stationary_tracks = shifts
         .iter()
-        .filter(|shift| shift.abs() <= PHASE_STATIONARY_THRESHOLD_PX)
+        .filter(|shift| shift.abs() <= stationary_threshold)
         .count();
     let stationary_fraction = stationary_tracks as f64 / shifts.len() as f64;
     let sparse_direction_agreement = shifts
         .iter()
         .filter(|shift| {
-            shift.abs() >= MOTION_THRESHOLD_PX && shift.is_sign_positive() == dy.is_sign_positive()
+            shift.abs() >= motion_threshold && shift.is_sign_positive() == dy.is_sign_positive()
         })
         .count() as f64
         / moving_tracks.max(1) as f64;
-    let moving = sparse_motion_vote(&cell_shifts);
+    let moving = sparse_motion_vote(&cell_shifts, comparison_duration);
     Ok(MotionEstimate {
         dy: Some(dy),
         sparse_dy: Some(dy),
@@ -251,27 +256,32 @@ pub(super) fn track_pair(
     })
 }
 
-fn sparse_motion_vote(cell_shifts: &[Vec<f64>; GRID_COLUMNS * GRID_ROWS]) -> Option<bool> {
+fn sparse_motion_vote(
+    cell_shifts: &[Vec<f64>; GRID_COLUMNS * GRID_ROWS],
+    comparison_duration: Duration,
+) -> Option<bool> {
     let shifts = cell_shifts.iter().flatten().copied().collect::<Vec<_>>();
     let regions = cell_shifts.iter().filter(|cell| !cell.is_empty()).count();
     if shifts.len() < MIN_TRACKS || regions < MIN_REGIONS {
         return None;
     }
     let dy = median(&mut shifts.clone())?;
+    let motion_threshold = motion_displacement_threshold(comparison_duration);
+    let stationary_threshold = stationary_displacement_threshold(comparison_duration);
     let moving_tracks = shifts
         .iter()
-        .filter(|shift| shift.abs() >= MOTION_THRESHOLD_PX)
+        .filter(|shift| shift.abs() >= motion_threshold)
         .count();
     let moving_fraction = moving_tracks as f64 / shifts.len() as f64;
     let stationary_tracks = shifts
         .iter()
-        .filter(|shift| shift.abs() <= PHASE_STATIONARY_THRESHOLD_PX)
+        .filter(|shift| shift.abs() <= stationary_threshold)
         .count();
     let stationary_fraction = stationary_tracks as f64 / shifts.len() as f64;
     let direction_agreement = shifts
         .iter()
         .filter(|shift| {
-            shift.abs() >= MOTION_THRESHOLD_PX && shift.is_sign_positive() == dy.is_sign_positive()
+            shift.abs() >= motion_threshold && shift.is_sign_positive() == dy.is_sign_positive()
         })
         .count() as f64
         / moving_tracks.max(1) as f64;
@@ -281,19 +291,19 @@ fn sparse_motion_vote(cell_shifts: &[Vec<f64>; GRID_COLUMNS * GRID_ROWS]) -> Opt
         let cell_dy = median(&mut cell.clone())?;
         let cell_moving_tracks = cell
             .iter()
-            .filter(|shift| shift.abs() >= MOTION_THRESHOLD_PX)
+            .filter(|shift| shift.abs() >= motion_threshold)
             .count();
         let cell_moving_fraction = cell_moving_tracks as f64 / cell.len() as f64;
         let cell_direction_agreement = cell
             .iter()
             .filter(|shift| {
-                shift.abs() >= MOTION_THRESHOLD_PX
+                shift.abs() >= motion_threshold
                     && shift.is_sign_positive() == cell_dy.is_sign_positive()
             })
             .count() as f64
             / cell_moving_tracks.max(1) as f64;
         if cell_moving_fraction >= 0.60
-            && cell_dy.abs() >= MOTION_THRESHOLD_PX
+            && cell_dy.abs() >= motion_threshold
             && cell_direction_agreement >= 0.60
         {
             moving_regions += 1;
@@ -301,21 +311,21 @@ fn sparse_motion_vote(cell_shifts: &[Vec<f64>; GRID_COLUMNS * GRID_ROWS]) -> Opt
 
         let cell_stationary_fraction = cell
             .iter()
-            .filter(|shift| shift.abs() <= PHASE_STATIONARY_THRESHOLD_PX)
+            .filter(|shift| shift.abs() <= stationary_threshold)
             .count() as f64
             / cell.len() as f64;
-        if cell_stationary_fraction >= 0.75 && cell_dy.abs() <= PHASE_STATIONARY_THRESHOLD_PX {
+        if cell_stationary_fraction >= 0.75 && cell_dy.abs() <= stationary_threshold {
             stationary_regions += 1;
         }
     }
     if moving_fraction >= 0.60
-        && dy.abs() >= MOTION_THRESHOLD_PX
+        && dy.abs() >= motion_threshold
         && direction_agreement >= 0.60
         && moving_regions >= MIN_REGIONS
     {
         Some(true)
     } else if stationary_fraction >= 0.75
-        && dy.abs() <= PHASE_STATIONARY_THRESHOLD_PX
+        && dy.abs() <= stationary_threshold
         && stationary_regions >= MIN_REGIONS
     {
         Some(false)
@@ -328,6 +338,8 @@ fn sparse_motion_vote(cell_shifts: &[Vec<f64>; GRID_COLUMNS * GRID_ROWS]) -> Opt
 mod tests {
     use super::*;
 
+    const TEST_DURATION: Duration = Duration::from_secs(1);
+
     #[test]
     fn sparse_vote_rejects_motion_confined_to_one_region() {
         let mut cell_shifts: [Vec<f64>; GRID_COLUMNS * GRID_ROWS] =
@@ -336,7 +348,7 @@ mod tests {
         cell_shifts[1].extend([0.0; 4]);
         cell_shifts[2].extend([0.0; 4]);
 
-        assert_eq!(sparse_motion_vote(&cell_shifts), None);
+        assert_eq!(sparse_motion_vote(&cell_shifts, TEST_DURATION), None);
     }
 
     #[test]
@@ -347,7 +359,7 @@ mod tests {
         cell_shifts[1].extend([2.0; 2]);
         cell_shifts[2].extend([2.0; 2]);
 
-        assert_eq!(sparse_motion_vote(&cell_shifts), None);
+        assert_eq!(sparse_motion_vote(&cell_shifts, TEST_DURATION), None);
     }
 
     #[test]
@@ -357,13 +369,16 @@ mod tests {
         moving_cells[0].extend([2.0; 4]);
         moving_cells[1].extend([2.0; 4]);
         moving_cells[2].extend([2.0; 4]);
-        assert_eq!(sparse_motion_vote(&moving_cells), Some(true));
+        assert_eq!(sparse_motion_vote(&moving_cells, TEST_DURATION), Some(true));
 
         let mut stationary_cells: [Vec<f64>; GRID_COLUMNS * GRID_ROWS] =
             std::array::from_fn(|_| Vec::new());
         stationary_cells[0].extend([0.0; 4]);
         stationary_cells[1].extend([0.0; 4]);
         stationary_cells[2].extend([0.0; 4]);
-        assert_eq!(sparse_motion_vote(&stationary_cells), Some(false));
+        assert_eq!(
+            sparse_motion_vote(&stationary_cells, TEST_DURATION),
+            Some(false)
+        );
     }
 }

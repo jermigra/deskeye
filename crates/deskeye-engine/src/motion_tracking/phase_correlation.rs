@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use opencv::{
     core::{self, Mat, Scalar},
@@ -16,7 +17,6 @@ pub(super) const MIN_PHASE_REGIONS: usize = 3;
 pub(super) const MIN_PHASE_STATIONARY_REGIONS: usize = 4;
 pub(super) const MIN_PHASE_AGREEMENT: f64 = 2.0 / 3.0;
 pub(super) const PHASE_STATIONARY_THRESHOLD_PX: f64 = 0.20;
-const PHASE_MOTION_THRESHOLD_PX: f64 = super::MOTION_THRESHOLD_PX;
 const MIN_TEMPORAL_PHASE_SHIFT_PX: f64 = 0.20;
 const MIN_TEMPORAL_PHASE_SUM_PX: f64 = 0.55;
 const TEMPORAL_PHASE_WINDOW: usize = 2;
@@ -24,6 +24,7 @@ const TEMPORAL_PHASE_WINDOW: usize = 2;
 pub(super) fn refine_with_phase_correlation(
     previous: &Mat,
     current: &Mat,
+    comparison_duration: Duration,
     estimate: &mut MotionEstimate,
 ) -> opencv::Result<()> {
     let width = previous.cols();
@@ -94,14 +95,16 @@ pub(super) fn refine_with_phase_correlation(
         estimate.phase_consensus_regions = consensus_regions;
         estimate.phase_agreement = Some(agreement);
         estimate.phase_dy = Some(dy);
+        let motion_threshold = super::motion_displacement_threshold(comparison_duration);
+        let stationary_threshold = super::stationary_displacement_threshold(comparison_duration);
         if estimate
             .phase_agreement
             .is_some_and(|agreement| agreement >= MIN_PHASE_AGREEMENT)
             && consensus_regions >= MIN_PHASE_REGIONS
         {
-            estimate.phase_moving = if dy.abs() >= PHASE_MOTION_THRESHOLD_PX {
+            estimate.phase_moving = if dy.abs() >= motion_threshold {
                 Some(true)
-            } else if dy.abs() <= PHASE_STATIONARY_THRESHOLD_PX
+            } else if dy.abs() <= stationary_threshold
                 && consensus_regions >= MIN_PHASE_STATIONARY_REGIONS
                 && estimate
                     .phase_agreement
@@ -131,7 +134,7 @@ fn phase_consensus(shifts: &[f64]) -> Option<(f64, usize, f64)> {
         let Some(center) = median(&mut class_shifts) else {
             continue;
         };
-        let tolerance = 0.20_f64.max(center.abs() * 0.20);
+        let tolerance = 0.75_f64.max(center.abs() * 0.20);
         let consensus = class_shifts
             .into_iter()
             .filter(|shift| (shift - center).abs() <= tolerance)
@@ -317,7 +320,7 @@ mod tests {
         }
 
         let mut estimate = super::super::unavailable();
-        refine_with_phase_correlation(&first, &mixed, &mut estimate)?;
+        refine_with_phase_correlation(&first, &mixed, Duration::from_secs(1), &mut estimate)?;
         super::super::select_motion_source(&mut estimate);
         assert!(estimate.phase_regions >= MIN_PHASE_REGIONS);
         assert!(estimate.phase_agreement.unwrap() < MIN_PHASE_AGREEMENT);

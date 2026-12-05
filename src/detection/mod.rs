@@ -12,8 +12,9 @@ use crate::domain::{
 
 const MIN_DIRECTIONAL_TRACKS: usize = 8;
 const MIN_DIRECTIONAL_REGIONS: usize = 3;
-const MIN_DIRECTIONAL_SHIFT_PX: f64 = 0.45;
+const MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX: f64 = 0.30;
 const MIN_TEMPORALLY_CONFIRMED_SHIFT_PX: f64 = 0.55;
+const STATIONARY_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.20;
 const MIN_DIRECTIONAL_PHASE_AGREEMENT: f64 = 2.0 / 3.0;
 
 /// Stateful motion and transition pipeline shared by live capture and video replay.
@@ -147,14 +148,16 @@ impl From<MotionEstimate> for MotionEvidence {
             .filter(|dy| dy.is_finite() && dy.abs() >= MIN_TEMPORALLY_CONFIRMED_SHIFT_PX);
         let current_shift = estimate
             .dy
-            .filter(|dy| dy.is_finite() && dy.abs() >= MIN_DIRECTIONAL_SHIFT_PX);
+            .filter(|dy| dy.is_finite() && dy.abs() >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX);
         let direction = if estimate.moving == Some(true) {
             current_shift
                 .or_else(|| {
                     sparse_supported
                         .then_some(estimate.sparse_dy)
                         .flatten()
-                        .filter(|dy| dy.is_finite() && dy.abs() >= MIN_DIRECTIONAL_SHIFT_PX)
+                        .filter(|dy| {
+                            dy.is_finite() && dy.abs() >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX
+                        })
                 })
                 .or_else(|| {
                     phase_supported
@@ -180,9 +183,9 @@ impl From<MotionEstimate> for MotionEvidence {
             }
             (None, Some(false), source)
                 if source != MotionSource::Unavailable
-                    && estimate
-                        .dy
-                        .is_none_or(|dy| dy.abs() < MIN_DIRECTIONAL_SHIFT_PX) =>
+                    && estimate.dy.is_none_or(|dy| {
+                        dy.abs() <= stationary_displacement_threshold(estimate.measurement_duration)
+                    }) =>
             {
                 (MotionObservation::Stable, MotionReason::EngineStationary)
             }
@@ -230,6 +233,13 @@ impl From<MotionEstimate> for MotionEvidence {
             rejected: estimate.rejected,
         }
     }
+}
+
+fn stationary_displacement_threshold(duration: Option<Duration>) -> f64 {
+    MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX.max(
+        STATIONARY_SPEED_THRESHOLD_PX_PER_SEC
+            * duration.unwrap_or(Duration::from_secs(1)).as_secs_f64(),
+    )
 }
 
 fn direction_observation(dy: f64) -> MotionObservation {
@@ -291,9 +301,9 @@ mod tests {
             phase_dy: None,
             phase_response: None,
             phase_frame_span: 0,
-            adjacent_duration: None,
-            phase_duration: None,
-            measurement_duration: None,
+            adjacent_duration: Some(Duration::from_millis(250)),
+            phase_duration: Some(Duration::from_millis(250)),
+            measurement_duration: Some(Duration::from_millis(250)),
             phase_accumulated_dy: None,
             phase_regions: 0,
             phase_consensus_regions: 0,
@@ -345,18 +355,18 @@ mod tests {
     }
 
     #[test]
-    fn small_displacement_does_not_override_the_estimator_confidence() {
+    fn adapter_preserves_engine_confidence_above_the_noise_floor() {
         assert_eq!(
-            MotionEvidence::from(estimate(None, Some(0.3))).observation,
+            MotionEvidence::from(estimate(None, Some(0.35))).observation,
             MotionObservation::Insufficient
         );
         assert_eq!(
-            MotionEvidence::from(estimate(Some(false), Some(0.3))).observation,
-            MotionObservation::Stable
+            MotionEvidence::from(estimate(Some(false), Some(0.35))).observation,
+            MotionObservation::Insufficient
         );
         assert_eq!(
-            MotionEvidence::from(estimate(Some(true), Some(0.3))).observation,
-            MotionObservation::Insufficient
+            MotionEvidence::from(estimate(Some(true), Some(0.35))).observation,
+            MotionObservation::Direction(MotionDirection::Down)
         );
     }
 

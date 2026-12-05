@@ -1,7 +1,10 @@
 use super::phase_correlation::{
     MIN_PHASE_AGREEMENT, MIN_PHASE_REGIONS, MIN_PHASE_STATIONARY_REGIONS,
+    PHASE_STATIONARY_THRESHOLD_PX,
 };
-use super::{MIN_REGIONS, MIN_TRACKS, MotionEstimate, MotionSource, PHASE_STATIONARY_THRESHOLD_PX};
+use super::{
+    MIN_REGIONS, MIN_TRACKS, MotionEstimate, MotionSource, stationary_displacement_threshold,
+};
 
 pub(super) fn copy_phase_estimate(target: &mut MotionEstimate, phase: MotionEstimate) {
     target.phase_dy = phase.phase_dy;
@@ -35,13 +38,9 @@ pub(super) fn prefer_extended_phase(
     if !confident(adjacent) {
         return true;
     }
-    // A stationary phase vote alone is vulnerable to subpixel quantization;
-    // require independent sparse-flow confirmation before it blocks a useful
-    // extended baseline. This still prevents stale motion from winning on a
-    // repeated frame, where both adjacent estimators report stationary.
-    if adjacent.phase_moving == Some(false) && adjacent.sparse_moving == Some(false) {
-        return false;
-    }
+    // Adjacent stationarity may only mean that this interval is too short to
+    // resolve slow motion. The extended comparison has its own elapsed-time
+    // threshold and spatial consensus; exact repeated frames remain guarded.
     extended.phase_moving == Some(true)
         && adjacent.phase_moving != Some(true)
         && extended.phase_consensus_regions >= MIN_PHASE_STATIONARY_REGIONS
@@ -72,9 +71,12 @@ pub(super) fn select_motion_source(estimate: &mut MotionEstimate) {
                 && estimate
                     .sparse_stationary_fraction
                     .is_some_and(|fraction| fraction >= 0.75)
-                && estimate
-                    .sparse_dy
-                    .is_some_and(|shift| shift.abs() <= PHASE_STATIONARY_THRESHOLD_PX)
+                && estimate.sparse_dy.is_some_and(|shift| {
+                    shift.abs()
+                        <= stationary_displacement_threshold(
+                            estimate.adjacent_duration.unwrap_or_default(),
+                        )
+                })
         }
         None => false,
     };
@@ -97,11 +99,20 @@ pub(super) fn select_motion_source(estimate: &mut MotionEstimate) {
                     .sparse_dy
                     .is_some_and(|sparse| phase.is_sign_positive() != sparse.is_sign_positive())
         });
+    let extended_phase_motion_overrides_adjacent_stationarity = phase_vote == Some(true)
+        && sparse_vote == Some(false)
+        && estimate
+            .phase_duration
+            .zip(estimate.adjacent_duration)
+            .is_some_and(|(phase_duration, adjacent_duration)| phase_duration > adjacent_duration);
 
     let selected = if directional_conflict {
         None
     } else {
         match (phase_vote, sparse_vote) {
+            (Some(true), Some(false)) if extended_phase_motion_overrides_adjacent_stationarity => {
+                Some((MotionSource::PhaseCorrelation, true, estimate.phase_dy))
+            }
             (Some(true), Some(false)) | (Some(false), Some(true)) => None,
             (Some(true), Some(true)) => {
                 let aligned =

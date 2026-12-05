@@ -4,7 +4,7 @@
 //! desk position; callers apply their own transition rules to this evidence.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod estimate;
 mod frame;
@@ -17,8 +17,8 @@ pub use estimate::{MotionEstimate, MotionSource, TrackRejections};
 use frame::prepare_frame;
 use fusion::{copy_phase_estimate, prefer_extended_phase, select_motion_source};
 use phase_correlation::{
-    MIN_PHASE_AGREEMENT, MIN_PHASE_REGIONS, PHASE_STATIONARY_THRESHOLD_PX,
-    refine_with_phase_correlation, update_temporal_phase_consensus,
+    MIN_PHASE_AGREEMENT, MIN_PHASE_REGIONS, refine_with_phase_correlation,
+    update_temporal_phase_consensus,
 };
 use sparse_flow::{detect_grid_features, track_pair};
 
@@ -29,7 +29,24 @@ use opencv::{
 
 const MIN_TRACKS: usize = 8;
 const MIN_REGIONS: usize = 3;
-const MOTION_THRESHOLD_PX: f64 = 0.45;
+const MIN_MEASURABLE_SHIFT_PX: f64 = 0.30;
+const MOTION_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.45;
+const STATIONARY_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.20;
+const TARGET_PHASE_BASELINE: Duration = Duration::from_secs(1);
+const MAX_PHASE_BASELINE: Duration = Duration::from_secs(2);
+
+pub(super) fn motion_displacement_threshold(duration: Duration) -> f64 {
+    MIN_MEASURABLE_SHIFT_PX.max(MOTION_SPEED_THRESHOLD_PX_PER_SEC * duration.as_secs_f64())
+}
+
+pub(super) fn stationary_displacement_threshold(duration: Duration) -> f64 {
+    MIN_MEASURABLE_SHIFT_PX.max(STATIONARY_SPEED_THRESHOLD_PX_PER_SEC * duration.as_secs_f64())
+}
+
+struct TimedFrame {
+    image: Mat,
+    at: Instant,
+}
 
 /// Stateful sparse Lucas-Kanade tracker. Feed every selected low-resolution
 /// camera frame; reset it after capture gaps or camera changes.
@@ -37,8 +54,7 @@ const MOTION_THRESHOLD_PX: f64 = 0.45;
 pub struct SparseMotionTracker {
     previous: Option<Mat>,
     previous_at: Option<Instant>,
-    older: Option<Mat>,
-    older_at: Option<Instant>,
+    phase_history: VecDeque<TimedFrame>,
     previous_points: Vector<Point2f>,
     phase_direction_history: VecDeque<f64>,
 }
@@ -47,8 +63,7 @@ impl SparseMotionTracker {
     pub fn reset(&mut self) {
         self.previous = None;
         self.previous_at = None;
-        self.older = None;
-        self.older_at = None;
+        self.phase_history.clear();
         self.previous_points.clear();
         self.phase_direction_history.clear();
     }
@@ -71,19 +86,35 @@ impl SparseMotionTracker {
         if self.previous_points.len() < MIN_TRACKS {
             self.previous_points = detect_grid_features(previous)?;
         }
-        let repeated_frame = self.older.is_some() && core::norm2_def(previous, &current)? == 0.0;
+        let repeated_frame =
+            !self.phase_history.is_empty() && core::norm2_def(previous, &current)? == 0.0;
         let mut adjacent_phase = unavailable();
-        refine_with_phase_correlation(previous, &current, &mut adjacent_phase)?;
+        refine_with_phase_correlation(previous, &current, adjacent_duration, &mut adjacent_phase)?;
         adjacent_phase.phase_frame_span = 1;
         if adjacent_phase.phase_dy.is_some() {
             adjacent_phase.phase_duration = Some(adjacent_duration);
         }
+        let extended_baseline = self
+            .phase_history
+            .iter()
+            .enumerate()
+            .filter_map(|(index, sample)| {
+                let duration = at.saturating_duration_since(sample.at);
+                (duration > adjacent_duration && duration <= MAX_PHASE_BASELINE)
+                    .then_some((index, sample, duration))
+            })
+            .min_by_key(|(_, _, duration)| duration.abs_diff(TARGET_PHASE_BASELINE));
         let mut extended_phase = unavailable();
-        if let (Some(older), Some(older_at)) = (self.older.as_ref(), self.older_at) {
-            refine_with_phase_correlation(older, &current, &mut extended_phase)?;
-            extended_phase.phase_frame_span = 2;
+        if let Some((index, baseline, duration)) = extended_baseline {
+            refine_with_phase_correlation(
+                &baseline.image,
+                &current,
+                duration,
+                &mut extended_phase,
+            )?;
+            extended_phase.phase_frame_span = self.phase_history.len() - index;
             if extended_phase.phase_dy.is_some() {
-                extended_phase.phase_duration = Some(at.saturating_duration_since(older_at));
+                extended_phase.phase_duration = Some(duration);
             }
         }
         // The LK initializer must describe this adjacent pair, not a longer
@@ -94,7 +125,13 @@ impl SparseMotionTracker {
                     .phase_agreement
                     .is_some_and(|agreement| agreement >= MIN_PHASE_AGREEMENT)
         });
-        let mut estimate = track_pair(previous, &current, &self.previous_points, coarse_dy)?;
+        let mut estimate = track_pair(
+            previous,
+            &current,
+            &self.previous_points,
+            coarse_dy,
+            adjacent_duration,
+        )?;
         estimate.adjacent_duration = Some(adjacent_duration);
         copy_phase_estimate(&mut estimate, adjacent_phase);
         if prefer_extended_phase(&estimate, &extended_phase, repeated_frame) {
@@ -106,16 +143,27 @@ impl SparseMotionTracker {
             repeated_frame,
         );
         select_motion_source(&mut estimate);
-        self.older = Some(previous.clone());
-        self.older_at = Some(previous_at);
         self.previous = Some(current.clone());
         self.previous_at = Some(at);
         self.previous_points = detect_grid_features(&current)?;
+        self.phase_history
+            .push_back(TimedFrame { image: current, at });
+        while self
+            .phase_history
+            .front()
+            .is_some_and(|sample| at.saturating_duration_since(sample.at) > MAX_PHASE_BASELINE)
+        {
+            self.phase_history.pop_front();
+        }
         Ok(estimate)
     }
 
     fn seed(&mut self, current: Mat, at: Instant) -> opencv::Result<()> {
         self.previous_points = detect_grid_features(&current)?;
+        self.phase_history.push_back(TimedFrame {
+            image: current.clone(),
+            at,
+        });
         self.previous = Some(current);
         self.previous_at = Some(at);
         Ok(())
@@ -259,7 +307,7 @@ mod tests {
                 Scalar::all(0.0),
             )?;
             let mut estimate = unavailable();
-            refine_with_phase_correlation(&first, &moved, &mut estimate)?;
+            refine_with_phase_correlation(&first, &moved, Duration::from_secs(1), &mut estimate)?;
             select_motion_source(&mut estimate);
             assert!(estimate.moving == Some(true), "shift {shift}: {estimate:?}");
             assert!(estimate.phase_regions >= MIN_PHASE_REGIONS);
@@ -345,11 +393,12 @@ mod tests {
             }
         }
         let mut tracker = SparseMotionTracker::default();
-        tracker.update(&first, Instant::now())?;
+        let base = Instant::now();
+        tracker.update(&first, base)?;
         let mut last = None;
         for step in 1..=5 {
             let transform =
-                Mat::from_slice_2d(&[[1.0_f64, 0.0, 0.0], [0.0, 1.0, f64::from(step) * 0.30]])?;
+                Mat::from_slice_2d(&[[1.0_f64, 0.0, 0.0], [0.0, 1.0, f64::from(step) * 0.15]])?;
             let mut frame = Mat::default();
             imgproc::warp_affine(
                 &first,
@@ -360,11 +409,97 @@ mod tests {
                 core::BORDER_REFLECT_101,
                 Scalar::all(0.0),
             )?;
-            last = Some(tracker.update(&frame, Instant::now())?);
+            last = Some(tracker.update(&frame, base + Duration::from_millis(step as u64 * 250))?);
         }
         let estimate = last.expect("sequence has samples");
         assert_eq!(estimate.moving, Some(true), "estimate: {estimate:?}");
-        assert_eq!(estimate.source, MotionSource::PhaseCorrelation);
+        assert!(matches!(
+            estimate.source,
+            MotionSource::PhaseCorrelation | MotionSource::Combined
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn tracker_classifies_the_same_velocity_at_different_sample_rates() -> opencv::Result<()> {
+        let mut first = Mat::new_rows_cols_with_default(240, 320, core::CV_8UC1, Scalar::all(0.0))?;
+        let mut state = 0x45eed_u32;
+        for y in 0..first.rows() {
+            for x in 0..first.cols() {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                *first.at_2d_mut::<u8>(y, x)? = (state >> 24) as u8;
+            }
+        }
+
+        for rate in [1_u64, 2, 4] {
+            let base = Instant::now();
+            let mut tracker = SparseMotionTracker::default();
+            tracker.update(&first, base)?;
+            let mut final_estimate = unavailable();
+            for step in 1..=rate {
+                let elapsed = Duration::from_millis(step * 1000 / rate);
+                let shift = 0.60 * elapsed.as_secs_f64();
+                let transform = Mat::from_slice_2d(&[[1.0_f64, 0.0, 0.0], [0.0, 1.0, shift]])?;
+                let mut frame = Mat::default();
+                imgproc::warp_affine(
+                    &first,
+                    &mut frame,
+                    &transform,
+                    first.size()?,
+                    imgproc::INTER_LINEAR,
+                    core::BORDER_REFLECT_101,
+                    Scalar::all(0.0),
+                )?;
+                final_estimate = tracker.update(&frame, base + elapsed)?;
+            }
+            assert_eq!(
+                final_estimate.moving,
+                Some(true),
+                "rate {rate} FPS: {final_estimate:?}"
+            );
+            if rate == 4 {
+                assert_eq!(
+                    final_estimate.measurement_duration,
+                    Some(Duration::from_secs(1)),
+                    "high-rate motion should use the real one-second baseline: {final_estimate:?}"
+                );
+                assert!(final_estimate.phase_frame_span >= 3);
+            }
+        }
+
+        let base = Instant::now();
+        let mut tracker = SparseMotionTracker::default();
+        tracker.update(&first, base)?;
+        let mut elapsed = Duration::ZERO;
+        let mut final_estimate = unavailable();
+        for interval in [125_u64, 375, 250, 250] {
+            elapsed += Duration::from_millis(interval);
+            let shift = 0.60 * elapsed.as_secs_f64();
+            let transform = Mat::from_slice_2d(&[[1.0_f64, 0.0, 0.0], [0.0, 1.0, shift]])?;
+            let mut frame = Mat::default();
+            imgproc::warp_affine(
+                &first,
+                &mut frame,
+                &transform,
+                first.size()?,
+                imgproc::INTER_LINEAR,
+                core::BORDER_REFLECT_101,
+                Scalar::all(0.0),
+            )?;
+            final_estimate = tracker.update(&frame, base + elapsed)?;
+            assert_eq!(
+                final_estimate.adjacent_duration,
+                Some(Duration::from_millis(interval))
+            );
+        }
+        assert_eq!(final_estimate.moving, Some(true), "{final_estimate:?}");
+        assert_eq!(
+            final_estimate.measurement_duration,
+            Some(Duration::from_secs(1)),
+            "irregular sampling should select the actual one-second baseline: {final_estimate:?}"
+        );
         Ok(())
     }
 }
