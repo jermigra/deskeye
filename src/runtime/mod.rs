@@ -1,6 +1,8 @@
 //! Command-driven monitor runtime, independent of the terminal UI.
 
+mod activity;
 mod events;
+mod reminder;
 mod state;
 mod worker;
 

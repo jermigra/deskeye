@@ -12,30 +12,25 @@ use crate::{
     detection::DetectionSession,
     domain::MotionStatus,
     history::{HistoryStore, StandingGoalAchievement},
-    osal::{self, activity::ActivitySource, camera::CameraBackend, suspend::SuspendDetector},
+    osal::{self, camera::CameraBackend, suspend::SuspendDetector},
 };
 
 use super::{
     RuntimeEvent,
+    activity::{ActivityFailure, ActivityMonitor, ActivityPoll, ActivitySourceFactory},
     commands::RuntimeCommand,
     events::{RuntimeEventReceiver, RuntimeEventSender, event_channel},
+    reminder::SittingReminder,
     state::{MonitorState, ObservationSample, append_observation},
 };
+
+#[cfg(test)]
+use super::activity::ACTIVITY_RETRY_MAX;
 
 const CAMERA_NO_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const CAMERA_STALE_WARNING: &str =
     "Camera capture has stopped delivering frames; desk position may be out of date.";
-const ACTIVITY_RETRY_INITIAL: Duration = Duration::from_secs(1);
-const ACTIVITY_RETRY_MAX: Duration = Duration::from_secs(60);
 const ACTIVITY_PENDING: &str = "waiting for a successful activity check";
-
-type ActivitySourceFactory = Box<dyn FnMut() -> io::Result<Box<dyn ActivitySource>> + Send>;
-
-#[derive(Clone, Copy)]
-struct ActivitySampleTime {
-    monotonic: Instant,
-    wall_unix: i64,
-}
 
 pub struct MonitorRuntime {
     commands: Sender<RuntimeCommand>,
@@ -99,13 +94,8 @@ struct Worker {
     camera: Option<CameraCaptureWorker>,
     camera_backend: Arc<dyn CameraBackend>,
     detection: DetectionSession,
-    activity: Option<Box<dyn ActivitySource>>,
-    activity_factory: ActivitySourceFactory,
-    activity_retry_delay: Duration,
-    activity_failure_reported: bool,
-    last_activity_sample: Option<ActivitySampleTime>,
+    activity: ActivityMonitor,
     next_frame_at: Instant,
-    next_activity_at: Instant,
     next_goal_check_at: Instant,
     next_reconnect_at: Instant,
     capture_started_at: Option<Instant>,
@@ -120,10 +110,7 @@ struct Worker {
     last_history_input_at: Option<i64>,
     suspend_detector: Box<dyn SuspendDetector>,
     shutdown: bool,
-    sitting_reminder_id: u64,
-    sitting_reminder_notified: bool,
-    sitting_reminder_snoozed_until: Option<Instant>,
-    sitting_reminder_since: Option<Instant>,
+    sitting_reminder: SittingReminder,
 }
 
 /// Selected backends and storage are supplied once, keeping desktop services
@@ -171,12 +158,8 @@ impl Worker {
             Duration::from_secs(config.detection.minimum_motion_duration),
             Duration::from_secs(config.detection.stability_duration),
         );
-        let mut activity_factory = sources.activity_factory;
-        let activity_result = activity_factory();
-        let (activity, activity_error) = match activity_result {
-            Ok(source) => (Some(source), None),
-            Err(error) => (None, Some(error)),
-        };
+        let mut activity = ActivityMonitor::new(sources.activity_factory, now);
+        let activity_error = activity.connect().err();
         let mut state = MonitorState {
             activity: super::ActivityStatus::Unavailable(ACTIVITY_PENDING.into()),
             ..MonitorState::default()
@@ -206,12 +189,7 @@ impl Worker {
             camera_backend: sources.camera,
             detection,
             activity,
-            activity_factory,
-            activity_retry_delay: ACTIVITY_RETRY_INITIAL,
-            activity_failure_reported: false,
-            last_activity_sample: None,
             next_frame_at: now,
-            next_activity_at: now,
             next_goal_check_at: now,
             next_reconnect_at: now,
             capture_started_at: None,
@@ -226,10 +204,7 @@ impl Worker {
             last_history_input_at: None,
             suspend_detector: sources.suspend,
             shutdown: false,
-            sitting_reminder_id: 0,
-            sitting_reminder_notified: false,
-            sitting_reminder_snoozed_until: None,
-            sitting_reminder_since: None,
+            sitting_reminder: SittingReminder::default(),
         };
         if let Some(error) = activity_error {
             worker.handle_activity_failure(error, now, unix_now());
@@ -263,7 +238,7 @@ impl Worker {
 
     fn wait_for_command(&mut self) {
         let now = Instant::now();
-        let mut deadline = self.next_activity_at;
+        let mut deadline = self.activity.deadline();
         deadline = deadline.min(self.next_goal_check_at);
         if self.state.camera_index.is_some() {
             deadline = deadline.min(if self.camera.is_some() {
@@ -351,18 +326,12 @@ impl Worker {
                 self.apply_config(request_id, config)
             }
             RuntimeCommand::SnoozeReminder { reminder_id } => {
-                if reminder_id == self.sitting_reminder_id
-                    && self.state.sitting_reminder_active
-                    && self.config.user.sitting_reminder_snooze_minutes > 0
-                {
-                    self.sitting_reminder_snoozed_until = Some(
-                        Instant::now()
-                            + Duration::from_secs(
-                                self.config.user.sitting_reminder_snooze_minutes * 60,
-                            ),
-                    );
-                    self.sitting_reminder_notified = true;
-                }
+                self.sitting_reminder.snooze(
+                    reminder_id,
+                    self.state.sitting_reminder_active,
+                    self.config.user.sitting_reminder_snooze_minutes,
+                    Instant::now(),
+                );
             }
             RuntimeCommand::Shutdown => self.shutdown = true,
         }
@@ -652,44 +621,25 @@ impl Worker {
     }
 
     fn process_due_activity(&mut self) {
-        let now = Instant::now();
-        if now < self.next_activity_at {
-            return;
-        }
-        if self.activity.is_none() {
-            match (self.activity_factory)() {
-                Ok(activity) => {
-                    self.activity = Some(activity);
-                    self.next_activity_at = Instant::now();
-                }
-                Err(_) => self.schedule_activity_retry(Instant::now()),
+        match self.activity.poll(
+            Instant::now(),
+            Duration::from_secs(self.config.activity.poll_interval),
+        ) {
+            ActivityPoll::NotDue | ActivityPoll::Reconnected | ActivityPoll::RetryScheduled => {}
+            ActivityPoll::Sample {
+                idle,
+                at,
+                wall_unix,
+            } => {
+                self.apply_activity_sample(idle, at, wall_unix);
             }
-            return;
-        }
-        let result = self
-            .activity
-            .as_mut()
-            .expect("activity source checked")
-            .idle_duration();
-        let sample_at = Instant::now();
-        match result {
-            Ok(idle) => {
-                self.next_activity_at =
-                    sample_at + Duration::from_secs(self.config.activity.poll_interval);
-                self.apply_activity_sample(idle, sample_at, unix_now());
-            }
-            Err(error) => self.handle_activity_failure(error, sample_at, unix_now()),
+            ActivityPoll::Failed(failure) => self.apply_activity_failure(failure),
         }
     }
 
     fn apply_activity_sample(&mut self, idle: Duration, at: Instant, wall_unix: i64) {
-        self.activity_retry_delay = ACTIVITY_RETRY_INITIAL;
-        self.activity_failure_reported = false;
+        self.activity.record_success(at, wall_unix);
         let active = idle < Duration::from_secs(self.config.activity.inactivity_timeout);
-        self.last_activity_sample = Some(ActivitySampleTime {
-            monotonic: at,
-            wall_unix,
-        });
         let status = if active {
             super::ActivityStatus::Active
         } else {
@@ -776,11 +726,17 @@ impl Worker {
     }
 
     fn handle_activity_failure(&mut self, error: io::Error, failed_at: Instant, failed_wall: i64) {
-        self.activity = None;
-        let cutoff = self.last_activity_sample.unwrap_or(ActivitySampleTime {
-            monotonic: failed_at,
-            wall_unix: failed_wall,
-        });
+        let failure = self.activity.fail(error, failed_at, failed_wall);
+        self.apply_activity_failure(failure);
+    }
+
+    fn apply_activity_failure(&mut self, failure: ActivityFailure) {
+        let ActivityFailure {
+            error,
+            cutoff,
+            report,
+            ..
+        } = failure;
         let changed = self.transition_activity_status(
             super::ActivityStatus::Unavailable(error.to_string()),
             cutoff.monotonic,
@@ -789,31 +745,22 @@ impl Worker {
             self.end_history_session(cutoff.wall_unix);
             self.last_history_checkpoint = cutoff.wall_unix;
         }
-        let report = !self.activity_failure_reported;
         if report {
             let message = format!("activity detection unavailable: {error}");
             self.set_warning(super::WarningCategory::Activity, Some(message));
-            self.activity_failure_reported = true;
         }
         if changed || report {
             self.publish_state();
         }
-        self.schedule_activity_retry(failed_at);
-    }
-
-    fn schedule_activity_retry(&mut self, now: Instant) {
-        let delay = self.activity_retry_delay;
-        self.next_activity_at = now + delay;
-        self.activity_retry_delay = delay.saturating_mul(2).min(ACTIVITY_RETRY_MAX);
     }
 
     fn start_sitting_reminder_countdown(&mut self, at: Instant) {
-        if self.state.camera_connected
-            && self.state.position == Some(crate::domain::DeskPosition::Sitting)
-            && self.config.user.sitting_reminder_minutes > 0
-        {
-            self.sitting_reminder_since = Some(at);
-        }
+        self.sitting_reminder.start_countdown(
+            at,
+            self.state.camera_connected,
+            self.state.position,
+            self.config.user.sitting_reminder_minutes,
+        );
     }
 
     fn set_capture_available(&mut self, available: bool, now: Instant, history_end: i64) {
@@ -830,12 +777,7 @@ impl Worker {
         if available {
             if let Some(unavailable_since) = self.capture_unavailable_since.take() {
                 let unavailable_for = now.saturating_duration_since(unavailable_since);
-                if let Some(since) = &mut self.sitting_reminder_since {
-                    *since += unavailable_for;
-                }
-                if let Some(until) = &mut self.sitting_reminder_snoozed_until {
-                    *until += unavailable_for;
-                }
+                self.sitting_reminder.pause_for(unavailable_for);
             }
             self.state.camera_connected = true;
             if self.capture_recovery_warning_pending {
@@ -1117,69 +1059,26 @@ impl Worker {
     }
 
     fn clear_sitting_reminder(&mut self) -> bool {
-        let was_active = self.state.sitting_reminder_active;
-        if self.state.sitting_reminder_active {
-            self.state.sitting_reminder_active = false;
-            self.state.sitting_reminder_id = self.state.sitting_reminder_id.wrapping_add(1);
-        }
-        self.sitting_reminder_id = self.state.sitting_reminder_id;
-        self.sitting_reminder_notified = false;
-        self.sitting_reminder_snoozed_until = None;
-        self.sitting_reminder_since = None;
-        was_active
+        self.sitting_reminder.clear(&mut self.state)
     }
 
     fn update_sitting_reminder(&mut self, now: Instant) {
-        if matches!(self.state.activity, super::ActivityStatus::Unavailable(_)) {
-            if self.clear_sitting_reminder() {
-                self.publish_state();
-            }
-            return;
-        }
-        if self.capture_unavailable_since.is_some() && self.state.position.is_some() {
-            return;
-        }
-        let eligible = self.state.camera_connected
-            && self.activity_is_eligible()
-            && self.state.position == Some(crate::domain::DeskPosition::Sitting)
-            && self.config.user.sitting_reminder_minutes > 0;
-        if !eligible {
-            if self.clear_sitting_reminder() {
-                self.publish_state();
-            }
-            return;
-        }
-        let started_at = *self.sitting_reminder_since.get_or_insert(now);
-        let threshold = Duration::from_secs(self.config.user.sitting_reminder_minutes * 60);
-        if now.saturating_duration_since(started_at) < threshold {
-            if self.state.sitting_reminder_active {
-                self.clear_sitting_reminder();
-                self.publish_state();
-            }
-            return;
-        }
-        let was_active = self.state.sitting_reminder_active;
-        if !self.state.sitting_reminder_active {
-            self.sitting_reminder_id = self.sitting_reminder_id.wrapping_add(1);
-            self.state.sitting_reminder_id = self.sitting_reminder_id;
-            self.state.sitting_reminder_active = true;
-            self.sitting_reminder_notified = false;
-            self.sitting_reminder_snoozed_until = None;
-        }
-        let snooze_expired = self
-            .sitting_reminder_snoozed_until
-            .is_some_and(|until| now >= until);
-        if !self.sitting_reminder_notified || snooze_expired {
-            self.sitting_reminder_snoozed_until = None;
-            self.sitting_reminder_notified = true;
+        let update = self.sitting_reminder.update(
+            &mut self.state,
+            now,
+            self.capture_unavailable_since.is_some(),
+            self.config.user.sitting_reminder_minutes,
+            self.config.user.sitting_reminder_snooze_minutes,
+        );
+        if let Some((reminder_id, snooze_minutes)) = update.notification {
             let _ = self
                 .events
                 .send(RuntimeEvent::ReminderNotificationRequested {
-                    reminder_id: self.sitting_reminder_id,
-                    snooze_minutes: self.config.user.sitting_reminder_snooze_minutes,
+                    reminder_id,
+                    snooze_minutes,
                 });
         }
-        if !was_active {
+        if update.state_changed {
             self.publish_state();
         }
     }
@@ -1230,6 +1129,7 @@ mod tests {
     };
 
     use crate::osal::{
+        activity::ActivitySource,
         camera,
         notifications::{ActionHandler, NotificationAction, Notifier, ReminderNotification},
     };
@@ -1325,10 +1225,10 @@ mod tests {
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         worker.state.position_since = Some(base);
         worker.start_history_session(crate::domain::DeskPosition::Sitting, history_start);
-        worker.sitting_reminder_since = Some(base);
-        worker.sitting_reminder_snoozed_until = Some(base + Duration::from_secs(40));
+        worker.sitting_reminder.since = Some(base);
+        worker.sitting_reminder.snoozed_until = Some(base + Duration::from_secs(40));
         worker.state.sitting_reminder_active = true;
-        worker.sitting_reminder_notified = true;
+        worker.sitting_reminder.notified = true;
 
         let outage_at = base + Duration::from_secs(10);
         worker.capture_recovery_warning_pending = true;
@@ -1348,9 +1248,9 @@ mod tests {
         assert!(worker.state.sitting_reminder_active);
 
         worker.update_sitting_reminder(outage_at + Duration::from_secs(600));
-        assert_eq!(worker.sitting_reminder_since, Some(base));
+        assert_eq!(worker.sitting_reminder.since, Some(base));
         assert_eq!(
-            worker.sitting_reminder_snoozed_until,
+            worker.sitting_reminder.snoozed_until,
             Some(base + Duration::from_secs(40))
         );
 
@@ -1372,11 +1272,11 @@ mod tests {
             Some(crate::domain::DeskPosition::Sitting)
         );
         assert_eq!(
-            worker.sitting_reminder_since,
+            worker.sitting_reminder.since,
             Some(base + Duration::from_secs(20))
         );
         assert_eq!(
-            worker.sitting_reminder_snoozed_until,
+            worker.sitting_reminder.snoozed_until,
             Some(base + Duration::from_secs(60))
         );
         assert!(worker.state.warnings.camera_missed_movement);
@@ -1821,7 +1721,7 @@ mod tests {
         let now = Instant::now();
         worker.state.camera_connected = true;
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
-        worker.sitting_reminder_since = Some(now);
+        worker.sitting_reminder.since = Some(now);
         worker.update_sitting_reminder(now + Duration::from_secs(45 * 60));
         let request = std::iter::from_fn(|| received.try_recv().ok())
             .find_map(|event| match event {
@@ -1855,14 +1755,14 @@ mod tests {
         callback(NotificationAction::Snooze);
         let command = worker.commands.try_recv().unwrap();
         worker.handle_command(command);
-        assert!(worker.sitting_reminder_snoozed_until.is_some());
+        assert!(worker.sitting_reminder.snoozed_until.is_some());
         assert!(worker.state.sitting_reminder_active);
 
         worker.clear_sitting_reminder();
         callback(NotificationAction::Snooze);
         let command = worker.commands.try_recv().unwrap();
         worker.handle_command(command);
-        assert!(worker.sitting_reminder_snoozed_until.is_none());
+        assert!(worker.sitting_reminder.snoozed_until.is_none());
         assert!(!worker.state.sitting_reminder_active);
     }
 
@@ -1892,17 +1792,21 @@ mod tests {
             ),
             (Ok(Duration::ZERO), super::super::ActivityStatus::Active),
         ] {
-            worker.activity = Some(Box::new(FakeActivity(result)));
-            worker.next_activity_at = Instant::now();
+            worker
+                .activity
+                .set_source_for_test(Box::new(FakeActivity(result)));
+            worker.activity.set_due_for_test(Instant::now());
             worker.process_due_activity();
             assert_eq!(worker.state.activity, expected);
         }
-        worker.activity = Some(Box::new(FakeActivity(Err(io::Error::other(
-            "lost activity",
-        )))));
-        worker.next_activity_at = Instant::now();
+        worker
+            .activity
+            .set_source_for_test(Box::new(FakeActivity(Err(io::Error::other(
+                "lost activity",
+            )))));
+        worker.activity.set_due_for_test(Instant::now());
         worker.process_due_activity();
-        assert!(worker.activity.is_none());
+        assert!(!worker.activity.is_connected());
         assert!(matches!(
             worker.state.activity,
             super::super::ActivityStatus::Unavailable(_)
@@ -1942,20 +1846,23 @@ mod tests {
         assert!(worker.state.timer_paused);
         assert_eq!(worker.state.position_since, None);
         assert_eq!(worker.open_history_session, None);
-        assert_eq!(worker.sitting_reminder_since, None);
+        assert_eq!(worker.sitting_reminder.since, None);
         worker.update_sitting_reminder(Instant::now() + Duration::from_secs(3_600));
         assert!(!worker.state.sitting_reminder_active);
-        assert_eq!(worker.sitting_reminder_since, None);
+        assert_eq!(worker.sitting_reminder.since, None);
 
-        worker.next_activity_at = Instant::now();
+        worker.activity.set_due_for_test(Instant::now());
         worker.process_due_activity();
-        assert!(worker.activity.is_none());
-        assert!(worker.next_activity_at > Instant::now());
-        assert_eq!(worker.activity_retry_delay, Duration::from_secs(4));
+        assert!(!worker.activity.is_connected());
+        assert!(worker.activity.deadline() > Instant::now());
+        assert_eq!(
+            worker.activity.retry_delay_for_test(),
+            Duration::from_secs(4)
+        );
 
-        worker.next_activity_at = Instant::now();
+        worker.activity.set_due_for_test(Instant::now());
         worker.process_due_activity();
-        assert!(worker.activity.is_some());
+        assert!(worker.activity.is_connected());
         assert!(
             worker.state.timer_paused,
             "a source handle alone is not an active sample"
@@ -1973,7 +1880,7 @@ mod tests {
                 .position_elapsed(recovered_at + Duration::from_secs(20)),
             Some(Duration::from_secs(20))
         );
-        assert_eq!(worker.sitting_reminder_since, Some(recovered_at));
+        assert_eq!(worker.sitting_reminder.since, Some(recovered_at));
         assert!(!worker.state.sitting_reminder_active);
         assert!(worker.open_history_session.is_some());
 
@@ -1993,7 +1900,7 @@ mod tests {
             })
             .count();
         assert_eq!(warnings, 1, "retry failures must not flood warning events");
-        assert!(worker.activity_retry_delay <= ACTIVITY_RETRY_MAX);
+        assert!(worker.activity.retry_delay_for_test() <= ACTIVITY_RETRY_MAX);
     }
 
     #[test]
@@ -2014,12 +1921,12 @@ mod tests {
         worker.state.position_since = Some(position_started);
         let history_started = unix_now() - 100;
         worker.start_history_session(crate::domain::DeskPosition::Sitting, history_started);
-        worker.sitting_reminder_since = Some(position_started);
-        worker.sitting_reminder_snoozed_until = Some(position_started + Duration::from_secs(120));
+        worker.sitting_reminder.since = Some(position_started);
+        worker.sitting_reminder.snoozed_until = Some(position_started + Duration::from_secs(120));
         worker.state.sitting_reminder_active = true;
         worker.state.sitting_reminder_id = 42;
-        worker.sitting_reminder_id = 42;
-        worker.sitting_reminder_notified = true;
+        worker.sitting_reminder.id = 42;
+        worker.sitting_reminder.notified = true;
 
         let last_good_at = position_started + Duration::from_secs(40);
         let last_good_wall = history_started + 20;
@@ -2056,14 +1963,14 @@ mod tests {
         assert_eq!(total, 20, "history must end at the last successful check");
         assert!(!worker.state.sitting_reminder_active);
         assert_ne!(worker.state.sitting_reminder_id, 42);
-        assert_eq!(worker.sitting_reminder_since, None);
-        assert_eq!(worker.sitting_reminder_snoozed_until, None);
-        assert!(!worker.sitting_reminder_notified);
+        assert_eq!(worker.sitting_reminder.since, None);
+        assert_eq!(worker.sitting_reminder.snoozed_until, None);
+        assert!(!worker.sitting_reminder.notified);
         worker.handle_command(RuntimeCommand::SnoozeReminder { reminder_id: 42 });
-        assert_eq!(worker.sitting_reminder_snoozed_until, None);
+        assert_eq!(worker.sitting_reminder.snoozed_until, None);
         worker.update_sitting_reminder(failed_at + Duration::from_secs(600));
         assert!(!worker.state.sitting_reminder_active);
-        assert_eq!(worker.sitting_reminder_since, None);
+        assert_eq!(worker.sitting_reminder.since, None);
         assert!(
             std::iter::from_fn(|| received.try_recv().ok())
                 .all(|event| !matches!(event, RuntimeEvent::ReminderNotificationRequested { .. })),
@@ -2077,8 +1984,8 @@ mod tests {
             worker.state.position_elapsed(recovered_at),
             Some(Duration::ZERO)
         );
-        assert_eq!(worker.sitting_reminder_since, Some(recovered_at));
-        assert_eq!(worker.sitting_reminder_snoozed_until, None);
+        assert_eq!(worker.sitting_reminder.since, Some(recovered_at));
+        assert_eq!(worker.sitting_reminder.snoozed_until, None);
         assert!(!worker.state.sitting_reminder_active);
         assert_eq!(
             worker
@@ -2090,7 +1997,7 @@ mod tests {
         assert!(!worker.state.sitting_reminder_active);
         worker.update_sitting_reminder(recovered_at + Duration::from_secs(60));
         assert!(worker.state.sitting_reminder_active);
-        assert!(worker.next_activity_at > Instant::now());
+        assert!(worker.activity.deadline() > Instant::now());
     }
 
     #[test]
@@ -2153,7 +2060,7 @@ mod tests {
         assert!(!worker.state.timer_paused);
         assert_eq!(worker.state.position_since, Some(active_at));
         assert!(worker.open_history_session.is_some());
-        assert_eq!(worker.sitting_reminder_since, Some(active_at));
+        assert_eq!(worker.sitting_reminder.since, Some(active_at));
     }
 
     #[test]
@@ -2166,19 +2073,24 @@ mod tests {
             commands,
             events,
         );
-        worker.activity_retry_delay = Duration::from_secs(32);
+        worker
+            .activity
+            .set_retry_delay_for_test(Duration::from_secs(32));
         let first_retry = Instant::now();
-        worker.schedule_activity_retry(first_retry);
+        worker.activity.schedule_retry_for_test(first_retry);
         assert_eq!(
-            worker.next_activity_at,
+            worker.activity.deadline(),
             first_retry + Duration::from_secs(32)
         );
-        assert_eq!(worker.activity_retry_delay, ACTIVITY_RETRY_MAX);
+        assert_eq!(worker.activity.retry_delay_for_test(), ACTIVITY_RETRY_MAX);
 
-        let second_retry = worker.next_activity_at;
-        worker.schedule_activity_retry(second_retry);
-        assert_eq!(worker.next_activity_at, second_retry + ACTIVITY_RETRY_MAX);
-        assert_eq!(worker.activity_retry_delay, ACTIVITY_RETRY_MAX);
+        let second_retry = worker.activity.deadline();
+        worker.activity.schedule_retry_for_test(second_retry);
+        assert_eq!(
+            worker.activity.deadline(),
+            second_retry + ACTIVITY_RETRY_MAX
+        );
+        assert_eq!(worker.activity.retry_delay_for_test(), ACTIVITY_RETRY_MAX);
     }
 
     #[test]
@@ -2411,7 +2323,7 @@ mod tests {
         worker.state.camera_connected = true;
         worker.state.position = Some(crate::domain::DeskPosition::Sitting);
         worker.state.position_since = Some(now);
-        worker.sitting_reminder_since = Some(now);
+        worker.sitting_reminder.since = Some(now);
 
         worker.update_sitting_reminder(now + Duration::from_secs(45 * 60));
         let reminder_id = worker.state.sitting_reminder_id;
@@ -2453,12 +2365,12 @@ mod tests {
         );
         worker.state.sitting_reminder_active = true;
         worker.state.sitting_reminder_id = 42;
-        worker.sitting_reminder_id = 42;
-        worker.sitting_reminder_since = Some(Instant::now());
+        worker.sitting_reminder.id = 42;
+        worker.sitting_reminder.since = Some(Instant::now());
         worker.handle_command(RuntimeCommand::SnoozeReminder { reminder_id: 41 });
-        assert!(worker.sitting_reminder_snoozed_until.is_none());
+        assert!(worker.sitting_reminder.snoozed_until.is_none());
         worker.handle_command(RuntimeCommand::SnoozeReminder { reminder_id: 42 });
-        assert!(worker.sitting_reminder_snoozed_until.is_some());
+        assert!(worker.sitting_reminder.snoozed_until.is_some());
         drop(command_tx);
     }
 }
