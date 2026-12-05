@@ -12,7 +12,7 @@ use super::theme;
 use crate::{
     domain::{DeskPosition, MotionStatus},
     history::{DailySummary, StandingGoalAchievement},
-    runtime::{ActivityStatus, MonitorState},
+    monitor::{ActivityStatus, MonitorState},
 };
 
 use super::history::HistoryStatus;
@@ -792,7 +792,7 @@ mod tests {
         DailySummary, RenderOptions, StandingGoalAchievement, goal_progress,
         render_with_history_status,
     };
-    use crate::runtime::{ActivityStatus, MonitorState};
+    use crate::monitor::{ActivityStatus, MonitorState};
     use chrono::NaiveDate;
     use ratatui::{Terminal, backend::TestBackend};
 

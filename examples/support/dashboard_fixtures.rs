@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 use deskeye::{
     domain::{DeskPosition, MotionDirection, MotionStatus, TransitionProgress},
     history::DailySummary,
-    runtime::{ActivityStatus, MonitorState},
+    monitor::{ActivityStatus, MonitorState},
 };
 
 pub struct DashboardFixture {

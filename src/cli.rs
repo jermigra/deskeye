@@ -2,7 +2,7 @@ use std::{io, path::Path};
 
 use crate::{
     config::{self, ConfigStore},
-    runtime::MonitorRuntime,
+    monitor::MonitorService,
     ui::run as run_ui,
 };
 
@@ -17,6 +17,6 @@ pub fn run(explicit_path: Option<&Path>) -> io::Result<()> {
         None => config::default_config_path()?,
     };
     let config = config::load(&path)?;
-    let runtime = MonitorRuntime::start(config.clone(), ConfigStore::new(path))?;
+    let runtime = MonitorService::start(config.clone(), ConfigStore::new(path))?;
     run_ui(runtime, config)
 }

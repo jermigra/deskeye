@@ -8,7 +8,7 @@ use deskeye::{
     domain::{
         MotionDirection, MotionObservation, MotionStatus, TransitionProgress, TransitionReason,
     },
-    runtime::{MonitorState, ObservationSample},
+    monitor::{MonitorState, ObservationSample},
 };
 use deskeye_engine::{MotionSource, TrackRejections};
 
@@ -71,7 +71,7 @@ fn state_with_samples(now: Instant) -> MonitorState {
     let mut state = MonitorState {
         camera_index: Some(0),
         camera_connected: true,
-        capture: deskeye::runtime::CaptureDiagnostics {
+        capture: deskeye::monitor::CaptureDiagnostics {
             configured_fps: 2,
             measured_frame_interval: Some(Duration::from_millis(500)),
             last_frame_received_at: Some(now - Duration::from_millis(400)),
@@ -83,7 +83,7 @@ fn state_with_samples(now: Instant) -> MonitorState {
             dropped_frame_updates: 1,
             reconnects: 1,
             tracking_resets: 1,
-            ..deskeye::runtime::CaptureDiagnostics::default()
+            ..deskeye::monitor::CaptureDiagnostics::default()
         },
         ..MonitorState::default()
     };

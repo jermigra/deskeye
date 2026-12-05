@@ -8,7 +8,7 @@ use ratatui::{
 };
 
 use crate::history::{DailySummary, StandingGoalAchievement};
-use crate::runtime::SubsystemWarnings;
+use crate::monitor::SubsystemWarnings;
 
 use super::{
     app::{format_duration, format_optional_duration},
@@ -628,7 +628,7 @@ fn row(area: Rect, offset: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::SubsystemWarnings;
+    use crate::monitor::SubsystemWarnings;
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
