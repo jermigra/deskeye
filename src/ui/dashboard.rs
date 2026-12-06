@@ -96,7 +96,7 @@ pub(super) fn render_with_history_status(
     .split(area);
     render_header(frame, chunks[0], state);
     let content = chunks[1];
-    if content.width >= 96 && content.height >= 16 {
+    if content.width >= 96 && content.height >= 19 {
         let columns = Layout::horizontal([Constraint::Percentage(64), Constraint::Percentage(36)])
             .split(content);
         render_scene(frame, inset(columns[0], 1, 0), state);
@@ -110,8 +110,13 @@ pub(super) fn render_with_history_status(
             history_status,
         );
     } else {
-        let rows = Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
-            .split(content);
+        let rows = if content.height >= 18 {
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(content)
+        } else {
+            Layout::vertical([Constraint::Percentage(65), Constraint::Percentage(35)])
+                .split(content)
+        };
         render_scene(frame, inset(rows[0], 1, 0), state);
         render_compact_activity(
             frame,
@@ -260,7 +265,9 @@ fn render_activity(
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
-        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
     ])
     .split(area);
     section_heading(frame, rows[0], "TODAY");
@@ -278,11 +285,11 @@ fn render_activity(
         summary.map(|item| item.standing_seconds),
         COLOR_GREEN,
     );
-    render_goal_progress(frame, rows[3], rows[4], rows[5], goal_options);
+    render_goal_progress(frame, rows[4], rows[5], rows[6], goal_options);
     if let Some(history_status) = history_status {
         render_text(
             frame,
-            rows[6],
+            rows[7],
             &history_status.dashboard_label(),
             Style::default().fg(if history_status.is_degraded() {
                 COLOR_AMBER
@@ -291,26 +298,26 @@ fn render_activity(
             }),
         );
     }
-    section_heading(frame, rows[7], "SESSION AVERAGES");
+    section_heading(frame, rows[9], "SESSION AVERAGES");
     render_optional_metric(
         frame,
-        rows[8],
+        rows[10],
         "Sitting",
         summary.and_then(DailySummary::average_sitting_seconds),
         COLOR_CYAN,
     );
     render_optional_metric(
         frame,
-        rows[9],
+        rows[11],
         "Standing",
         summary.and_then(DailySummary::average_standing_seconds),
         COLOR_GREEN,
     );
-    section_heading(frame, rows[11], "LIVE STATUS");
-    render_activity_state(frame, rows[12], &state.activity);
+    section_heading(frame, rows[13], "LIVE STATUS");
+    render_activity_state(frame, rows[14], &state.activity);
     render_labeled_status(
         frame,
-        rows[13],
+        rows[15],
         "Motion",
         &live_motion_status_label(state, displayed_motion_status),
         Style::default().fg(COLOR_TEXT),
@@ -357,6 +364,10 @@ fn render_compact_activity(
         }),
     );
     y = y.saturating_add(1);
+    let add_section_spacing = area.height >= 9;
+    if add_section_spacing {
+        y = y.saturating_add(1);
+    }
     render_compact_goal_progress(
         frame,
         row(area, y),
@@ -364,6 +375,9 @@ fn render_compact_activity(
         goal_options,
     );
     y = y.saturating_add(2);
+    if add_section_spacing {
+        y = y.saturating_add(1);
+    }
     let averages = summary.map_or_else(
         || "Average sessions  —".to_owned(),
         |item| {
@@ -381,23 +395,41 @@ fn render_compact_activity(
         Style::default().fg(COLOR_MUTED),
     );
     y = y.saturating_add(1);
-    render_text(
-        frame,
-        row(area, y),
-        "LIVE STATUS",
-        Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+    if add_section_spacing {
+        y = y.saturating_add(1);
+    }
+    let separate_live_heading = area.height >= 10;
+    let live_status = format!(
+        "Activity: {} · Motion: {}",
+        activity_status_label(&state.activity),
+        live_motion_status_label(state, displayed_motion_status)
     );
-    y = y.saturating_add(1);
-    render_text(
-        frame,
-        row(area, y),
-        &format!(
-            "Activity: {} · Motion: {}",
-            activity_status_label(&state.activity),
-            live_motion_status_label(state, displayed_motion_status)
-        ),
-        activity_style(&state.activity),
-    );
+    if separate_live_heading {
+        render_text(
+            frame,
+            row(area, y),
+            "LIVE STATUS",
+            Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+        );
+        y = y.saturating_add(1);
+        render_text(
+            frame,
+            row(area, y),
+            &live_status,
+            activity_style(&state.activity),
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    "LIVE STATUS · ",
+                    Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(live_status, activity_style(&state.activity)),
+            ])),
+            row(area, y),
+        );
+    }
 }
 
 fn render_metric(
@@ -444,7 +476,7 @@ fn render_goal_progress(
     let display = goal_display(options);
     render_goal_heading(frame, heading_area, &display);
     if display.enabled {
-        render_goal_bar(frame, bar_area, &display, 10);
+        render_goal_bar(frame, bar_area, &display, usize::from(bar_area.width));
     }
     render_goal_detail(frame, detail_area, &display);
 }
@@ -591,7 +623,7 @@ fn render_goal_heading(frame: &mut Frame<'_>, area: Rect, display: &GoalDisplay)
     if area.is_empty() {
         return;
     }
-    let columns = Layout::horizontal([Constraint::Min(1), Constraint::Length(5)]).split(area);
+    let columns = Layout::horizontal([Constraint::Min(1), Constraint::Length(12)]).split(area);
     frame.render_widget(
         Paragraph::new(display.heading.as_str()).style(
             Style::default()
@@ -601,13 +633,11 @@ fn render_goal_heading(frame: &mut Frame<'_>, area: Rect, display: &GoalDisplay)
         columns[0],
     );
     frame.render_widget(
-        Paragraph::new(display.percent.as_str())
-            .alignment(Alignment::Right)
-            .style(
-                Style::default()
-                    .fg(display.percent_color)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        Paragraph::new(display.percent.as_str()).style(
+            Style::default()
+                .fg(display.percent_color)
+                .add_modifier(Modifier::BOLD),
+        ),
         columns[1],
     );
 }
@@ -804,6 +834,19 @@ mod tests {
         }
     }
 
+    fn rendered_lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let area = terminal.backend().buffer().area;
+        (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
     #[test]
     fn progress_bar_is_measured_against_the_configured_standing_goal() {
         let progress = goal_progress(Some(summary(24 * 60)), 60).unwrap();
@@ -859,6 +902,106 @@ mod tests {
         assert!(rendered.contains("40%"));
         assert!(rendered.contains("36m left"));
         assert!(rendered.contains("▰▰▰▰▱▱▱▱▱▱"));
+    }
+
+    #[test]
+    fn wide_goal_bar_fills_the_column_and_percentage_aligns_with_metrics() {
+        let backend = TestBackend::new(120, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let today = DailySummary {
+            sitting_seconds: 3_600,
+            standing_seconds: 24 * 60,
+            ..summary(24 * 60)
+        };
+        terminal
+            .draw(|frame| {
+                render_with_history_status(
+                    frame,
+                    frame.area(),
+                    &MonitorState::default(),
+                    Some(today),
+                    crate::domain::MotionStatus::Observing,
+                    60,
+                    RenderOptions {
+                        footer_hint: None,
+                        history_status: None,
+                        goal_achievement: None,
+                        goal_celebration_started_at: None,
+                    },
+                );
+            })
+            .unwrap();
+
+        let lines = rendered_lines(&terminal);
+        let metric_line = lines.iter().find(|line| line.contains("24m")).unwrap();
+        let goal_line = lines.iter().find(|line| line.contains("40%")).unwrap();
+        assert_eq!(metric_line.find("24m"), goal_line.find("40%"));
+
+        let bar_length = lines
+            .iter()
+            .find(|line| line.contains('▰'))
+            .unwrap()
+            .chars()
+            .filter(|character| matches!(character, '▰' | '▱'))
+            .count();
+        assert!(bar_length > 10, "goal bar was only {bar_length} segments");
+    }
+
+    #[test]
+    fn dashboard_sections_have_breathing_room_in_wide_and_compact_layouts() {
+        for (width, height) in [(120, 30), (80, 24)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_with_history_status(
+                        frame,
+                        frame.area(),
+                        &MonitorState::default(),
+                        Some(summary(24 * 60)),
+                        crate::domain::MotionStatus::Observing,
+                        60,
+                        RenderOptions {
+                            footer_hint: None,
+                            history_status: None,
+                            goal_achievement: None,
+                            goal_celebration_started_at: None,
+                        },
+                    );
+                })
+                .unwrap();
+
+            let lines = rendered_lines(&terminal);
+            let today = lines
+                .iter()
+                .position(|line| line.contains("TODAY"))
+                .unwrap();
+            let goal = lines
+                .iter()
+                .position(|line| line.contains("DAILY STANDING GOAL"))
+                .unwrap();
+            let averages = lines
+                .iter()
+                .position(|line| line.contains("SESSION AVERAGES") || line.contains("AVG"))
+                .unwrap();
+            let live = lines
+                .iter()
+                .position(|line| line.contains("LIVE STATUS"))
+                .unwrap();
+
+            assert!(
+                goal >= today + 3,
+                "goal heading is too close to today at {width}x{height}: {today} -> {goal}"
+            );
+            assert!(
+                averages >= goal + 3,
+                "averages are too close to the goal at {width}x{height}: {goal} -> {averages}"
+            );
+            assert!(
+                live >= averages + 2,
+                "live status is too close to averages at {width}x{height}: {averages} -> {live}"
+            );
+        }
     }
 
     #[test]
