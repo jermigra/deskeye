@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Standing desk eye</title>
+  <desc id="desc">A fiery watchful eye supported by a simple fixture above an adjustable standing desk.</desc>
+
+  <!-- No background: this mark works in a README on light or dark themes. -->
+  <g stroke="#201722" stroke-linejoin="round" stroke-linecap="round">
+    <!-- The desk is the tower: tall telescoping legs and simple feet. -->
+    <path d="M157 299 V424 M355 299 V424" fill="none" stroke="#201722" stroke-width="32"/>
+    <path d="M157 300 V420 M355 300 V420" fill="none" stroke="#FFF1D8" stroke-width="25"/>
+    <path d="M140 433 H176 M337 433 H373" fill="none" stroke="#201722" stroke-width="20"/>
+    <path d="M140 433 H176 M337 433 H373" fill="none" stroke="#FFF1D8" stroke-width="13"/>
+    <path d="M149 352 H165 M347 352 H363 M149 391 H165 M347 391 H363" fill="none" stroke="#201722" stroke-width="5"/>
+
+    <!-- Forked sensor mount rising out of the desk. -->
+    <path d="M232 280 L225 254 L187 222 Q179 215 179 203 V190
+             M280 280 L287 254 L325 222 Q333 215 333 203 V190" 
+          fill="none" stroke="#201722" stroke-width="26"/>
+    <path d="M232 280 L225 254 L187 222 Q179 215 179 203 V190
+             M280 280 L287 254 L325 222 Q333 215 333 203 V190" 
+          fill="none" stroke="#FFF1D8" stroke-width="17"/>
+    <path d="M247 280 V233 H265 V280" fill="#FFF1D8" stroke-width="7"/>
+
+    <!-- An exaggerated, Sauron-inspired flame silhouette. -->
+    <path d="M90 160
+      C115 154 127 138 135 116
+      Q144 134 158 122
+      C174 108 178 83 176 70
+      Q197 91 213 67
+      Q228 45 220 28
+      Q249 48 256 72
+      Q278 48 286 28
+      Q290 53 307 67
+      Q323 83 336 70
+      Q334 103 353 122
+      Q370 135 378 116
+      C389 139 404 154 422 160
+      Q391 168 376 186
+      Q359 207 337 214
+      L331 236 Q314 219 289 218
+      Q267 228 256 250
+      Q246 228 223 218
+      Q197 219 181 236 L175 214
+      Q151 206 136 186
+      Q119 168 90 160 Z"
+      fill="#FF5A23" stroke-width="6"/>
+
+    <!-- The glowing almond eye, built entirely from vector shapes. -->
+    <path d="M114 160 C167 148 199 103 256 103
+             C314 103 348 148 398 160
+             C345 172 315 214 256 214
+             C198 214 167 172 114 160 Z"
+          fill="#FFB323" stroke-width="6"/>
+    <path d="M145 160 C191 150 216 126 256 125
+             C297 126 325 150 367 160
+             C322 171 300 192 256 192
+             C211 192 189 171 145 160 Z"
+          fill="#F15A24" stroke="none"/>
+    <path d="M256 120 C240 142 237 179 256 203
+             C275 179 272 142 256 120 Z"
+          fill="#201722" stroke="none"/>
+    <path d="M209 142 l-14 8 16 7 -12 10 20 5
+             M303 142 l14 8 -16 7 12 10 -20 5" 
+          fill="none" stroke="#FFC947" stroke-width="5"/>
+
+    <!-- Unadorned desktop and small height adjustment buttons. -->
+    <rect x="95" y="279" width="322" height="24" rx="6" fill="#FFF1D8" stroke-width="6"/>
+    <rect x="347" y="302" width="57" height="23" rx="6" fill="#201722" stroke="none"/>
+    <path d="M361 315 l6 -7 6 7 Z M379 310 h12 l-6 7 Z" fill="#FFF1D8" stroke="none"/>
+  </g>
+</svg>

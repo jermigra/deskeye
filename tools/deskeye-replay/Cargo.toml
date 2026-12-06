@@ -1,0 +1,14 @@
+[package]
+name = "deskeye-replay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+clap.workspace = true
+csv.workspace = true
+deskeye = { path = "../.." }
+opencv = { workspace = true, features = ["videoio"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
