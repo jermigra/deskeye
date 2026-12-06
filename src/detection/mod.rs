@@ -1,21 +1,23 @@
 //! Adapter between engine-level optical flow and application transition rules.
 
+mod evidence;
+
+#[cfg(test)]
+use deskeye_engine::MotionEstimate;
+#[cfg(test)]
+use evidence::{MIN_DIRECTIONAL_REGIONS, MIN_DIRECTIONAL_TRACKS};
+
 use std::time::{Duration, Instant};
 
-use deskeye_engine::{MotionEstimate, MotionSource, SparseMotionTracker, TrackRejections};
+use deskeye_engine::{MotionSource, SparseMotionTracker, TrackRejections};
 use opencv::{core::Mat, prelude::MatTraitConst};
 
+#[cfg(test)]
+use crate::domain::MotionDirection;
 use crate::domain::{
-    DeskPosition, MAX_INTER_FRAME_GAP, MotionDirection, MotionObservation, MotionStatus,
-    Transition, TransitionDetector, TransitionProgress,
+    DeskPosition, MAX_INTER_FRAME_GAP, MotionObservation, MotionStatus, Transition,
+    TransitionDetector, TransitionProgress,
 };
-
-const MIN_DIRECTIONAL_TRACKS: usize = 8;
-const MIN_DIRECTIONAL_REGIONS: usize = 3;
-const MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX: f64 = 0.30;
-const MIN_DIRECTIONAL_SPEED_PX_PER_SEC: f64 = 0.45;
-const STATIONARY_SPEED_THRESHOLD_PX_PER_SEC: f64 = 0.20;
-const MIN_DIRECTIONAL_PHASE_AGREEMENT: f64 = 2.0 / 3.0;
 
 /// Stateful motion and transition pipeline shared by live capture and video replay.
 pub struct DetectionSession {
@@ -125,138 +127,6 @@ pub enum MotionReason {
     TooFewRegions,
     AmbiguousFlow,
     PhaseCorrelation,
-}
-
-impl From<MotionEstimate> for MotionEvidence {
-    fn from(estimate: MotionEstimate) -> Self {
-        let phase_supported = matches!(
-            estimate.source,
-            MotionSource::PhaseCorrelation | MotionSource::Combined
-        ) && estimate.phase_consensus_regions >= MIN_DIRECTIONAL_REGIONS
-            && estimate
-                .phase_agreement
-                .is_some_and(|agreement| agreement >= MIN_DIRECTIONAL_PHASE_AGREEMENT);
-        let sparse_supported = matches!(
-            estimate.source,
-            MotionSource::SparseFlow | MotionSource::Combined
-        ) && estimate.valid_tracks >= MIN_DIRECTIONAL_TRACKS
-            && estimate.supporting_regions >= MIN_DIRECTIONAL_REGIONS
-            && estimate
-                .sparse_direction_agreement
-                .is_some_and(|agreement| agreement >= 0.60);
-        let temporally_confirmed_shift = estimate
-            .phase_accumulated_dy
-            .zip(estimate.phase_accumulated_duration)
-            .filter(|(dy, duration)| {
-                dy.is_finite()
-                    && dy.abs()
-                        >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX
-                            .max(MIN_DIRECTIONAL_SPEED_PX_PER_SEC * duration.as_secs_f64())
-            })
-            .map(|(dy, _)| dy);
-        let current_shift = estimate
-            .dy
-            .filter(|dy| dy.is_finite() && dy.abs() >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX);
-        let direction = if estimate.moving == Some(true) {
-            current_shift
-                .or_else(|| {
-                    sparse_supported
-                        .then_some(estimate.sparse_dy)
-                        .flatten()
-                        .filter(|dy| {
-                            dy.is_finite() && dy.abs() >= MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX
-                        })
-                })
-                .or_else(|| {
-                    phase_supported
-                        .then_some(temporally_confirmed_shift)
-                        .flatten()
-                })
-        } else {
-            None
-        };
-        let (observation, reason) = match (direction, estimate.moving, estimate.source) {
-            (Some(dy), _, MotionSource::PhaseCorrelation) => {
-                (direction_observation(dy), MotionReason::PhaseCorrelation)
-            }
-            (Some(dy), _, MotionSource::SparseFlow) => {
-                (direction_observation(dy), MotionReason::EngineMoving)
-            }
-            (Some(dy), _, MotionSource::Combined) => (
-                direction_observation(dy),
-                MotionReason::SupportedDirectionalShift,
-            ),
-            (Some(_), _, MotionSource::Unavailable) => {
-                (MotionObservation::Insufficient, MotionReason::AmbiguousFlow)
-            }
-            (None, Some(false), source)
-                if source != MotionSource::Unavailable
-                    && estimate.dy.is_none_or(|dy| {
-                        dy.abs() <= stationary_displacement_threshold(estimate.measurement_duration)
-                    }) =>
-            {
-                (MotionObservation::Stable, MotionReason::EngineStationary)
-            }
-            (None, Some(false), _) => {
-                (MotionObservation::Insufficient, MotionReason::AmbiguousFlow)
-            }
-            (None, _, _)
-                if estimate.valid_tracks < MIN_DIRECTIONAL_TRACKS
-                    && estimate.phase_consensus_regions < MIN_DIRECTIONAL_REGIONS =>
-            {
-                (MotionObservation::Insufficient, MotionReason::TooFewTracks)
-            }
-            (None, _, _)
-                if estimate.supporting_regions < MIN_DIRECTIONAL_REGIONS
-                    && estimate.phase_consensus_regions < MIN_DIRECTIONAL_REGIONS =>
-            {
-                (MotionObservation::Insufficient, MotionReason::TooFewRegions)
-            }
-            (None, _, _) => (MotionObservation::Insufficient, MotionReason::AmbiguousFlow),
-        };
-        Self {
-            observation,
-            reason,
-            raw_moving: estimate.moving,
-            source: estimate.source,
-            sparse_moving: estimate.sparse_moving,
-            phase_moving: estimate.phase_moving,
-            vertical_shift: estimate.dy,
-            sparse_vertical_shift: estimate.sparse_dy,
-            phase_vertical_shift: estimate.phase_dy,
-            phase_response: estimate.phase_response,
-            phase_frame_span: estimate.phase_frame_span,
-            adjacent_duration: estimate.adjacent_duration,
-            phase_duration: estimate.phase_duration,
-            measurement_duration: estimate.measurement_duration,
-            phase_accumulated_duration: estimate.phase_accumulated_duration,
-            phase_regions: estimate.phase_regions,
-            phase_consensus_regions: estimate.phase_consensus_regions,
-            phase_agreement: estimate.phase_agreement,
-            sparse_moving_fraction: estimate.sparse_moving_fraction,
-            sparse_stationary_fraction: estimate.sparse_stationary_fraction,
-            sparse_direction_agreement: estimate.sparse_direction_agreement,
-            valid_tracks: estimate.valid_tracks,
-            supporting_regions: estimate.supporting_regions,
-            spatial_coverage: estimate.spatial_coverage,
-            rejected: estimate.rejected,
-        }
-    }
-}
-
-fn stationary_displacement_threshold(duration: Option<Duration>) -> f64 {
-    MIN_MEASURABLE_DIRECTIONAL_SHIFT_PX.max(
-        STATIONARY_SPEED_THRESHOLD_PX_PER_SEC
-            * duration.unwrap_or(Duration::from_secs(1)).as_secs_f64(),
-    )
-}
-
-fn direction_observation(dy: f64) -> MotionObservation {
-    if dy.is_sign_positive() {
-        MotionObservation::Direction(MotionDirection::Down)
-    } else {
-        MotionObservation::Direction(MotionDirection::Up)
-    }
 }
 
 #[cfg(test)]
