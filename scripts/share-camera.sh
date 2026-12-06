@@ -11,7 +11,7 @@ Usage: share-camera.sh [options]
   --output DEVICE        Virtual camera (default: /dev/video10; must be /dev/videoN)
   --input-format FORMAT  mjpeg or yuyv422 (default: mjpeg)
   --size WIDTHxHEIGHT    Supported camera resolution (default: 1280x720)
-  --fps RATE             Positive integer frame rate (default: 30)
+  --fps RATE             Positive integer frame rate (default: 15)
   --dry-run              Print the FFmpeg command without checking devices or running it
   -h, --help             Show this help
 
@@ -33,7 +33,7 @@ input=/dev/video0
 output=/dev/video10
 input_format=mjpeg
 size=1280x720
-fps=30
+fps=15
 dry_run=false
 module_managed=false
 ffmpeg_pid=

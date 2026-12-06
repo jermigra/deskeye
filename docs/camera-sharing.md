@@ -39,7 +39,7 @@ v4l2-ctl --device=/dev/video0 --list-formats-ext
 ```
 
 From the repository root, run the helper with a mode your camera supports. It
-uses MJPEG (`MJPG`), 1280×720, at 30 FPS by default:
+uses MJPEG (`MJPG`), 1280×720, at 15 FPS by default:
 
 ```sh
 bash scripts/share-camera.sh --input /dev/video0 --output /dev/video10

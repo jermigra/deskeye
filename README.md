@@ -56,6 +56,18 @@ correct the position with `f`. Feedback and bug reports are welcome through
 - [Sharing a webcam with other apps](docs/camera-sharing.md)
 - [Development and video replay](docs/reference.md#development)
 
+To test motion detection without a live camera, replay a scenario:
+
+```sh
+cargo run --locked -p deskeye-replay -- \
+  --scenario tests/fixtures/public/synthetic/medium-semi-close.toml \
+  --processing-fps 2 --output-dir tests/fixtures/local/replay-report
+```
+
+You can also replay your own videos from the ignored `tests/fixtures/local/`
+directory with `--video PATH --initial-position sitting`, or use a local scenario
+file with `--scenario PATH`.
+
 ## License
 
 [MIT](LICENSE).

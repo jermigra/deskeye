@@ -3,24 +3,14 @@ name: deskeye-replay
 description: Use whenever checking DeskEye behavior, testing detection changes, investigating regressions, or experimenting with replay settings.
 ---
 
-Run from the repository root:
+Replay the detection algorithm without a live camera:
 
 ```sh
-cargo run --locked -p deskeye-replay -- \
+nix develop -c cargo run --locked -p deskeye-replay -- \
   --scenario tests/fixtures/public/synthetic/medium-semi-close.toml \
-  --output-dir tests/fixtures/local/report
+  --processing-fps 2 --output-dir tests/fixtures/local/replay-report
 ```
 
-Check the exit status and `summary.json`; report the evaluation, transitions,
-and failures. Exit codes: 0 = completed, 1 = expectation mismatch, 2 = error.
-This committed scenario is available in a fresh checkout; unevaluated runs are
-not a pass.
-
-When requested, vary `--processing-fps` (1–2, default 2),
-`--minimum-motion-duration` (1–6 seconds, default 4),
-`--stability-duration` (1–3 seconds, default 3), or `--source-fps` (FPS
-override). Keep the baseline command unchanged and use a separate output
-directory for experiments. Never adjust expectations just to make a check pass.
-
-Replay tests detection, not the UI or live camera. Consult `--help` for other
-supported options.
+For a local video, use `--video PATH --initial-position sitting`; use
+`--scenario PATH` when you have expected transitions to check. Review the exit
+status and `summary.json` and don't change expectations just to make a check pass.
