@@ -1,0 +1,7 @@
+target/
+.direnv/
+/.pre-commit-config.yaml
+tests/fixtures/local/
+/deskeye-replay-report/
+/tools/deskeye-replay/fixtures/__pycache__/
+__pycache__/

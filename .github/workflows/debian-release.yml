@@ -1,0 +1,122 @@
+name: Debian package
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debian-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Ubuntu 24.04 / amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify package version
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          args=()
+          if [[ "$REF_TYPE" == tag ]]; then
+            args+=(--tag "$REF_NAME")
+            git merge-base --is-ancestor HEAD origin/main
+          fi
+          version=$(python3 scripts/release-version.py "${args[@]}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libclang-dev libopencv-dev pkg-config dpkg-dev liblzma-dev
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action
+        with:
+          toolchain: 1.100.1
+          components: clippy, rustfmt
+
+      - name: Check workspace
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          bash tests/share-camera.sh
+          python3 -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Build Debian package and checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          cargo install cargo-deb --version 3.8.0 --locked
+          mkdir -p dist
+          cargo deb --locked -p deskeye \
+            --output "dist/deskeye_${VERSION}_ubuntu24.04_amd64.deb"
+          cd dist
+          sha256sum ./*.deb > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
+      - name: Test installation without development tools
+        run: |
+          docker run --rm --pull always \
+            --mount "type=bind,source=$PWD/dist,target=/packages,readonly" \
+            --mount "type=bind,source=$PWD/scripts/test-deb.sh,target=/test-deb.sh,readonly" \
+            ubuntu:24.04 bash -euc 'bash /test-deb.sh /packages/*.deb'
+
+      - name: Save verified release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deskeye-ubuntu24.04-amd64
+          path: |
+            dist/*.deb
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Prepare draft release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: deskeye-ubuntu24.04-amd64
+          path: dist
+
+      - name: Verify downloaded assets
+        working-directory: dist
+        run: sha256sum --check SHA256SUMS
+
+      - name: Create draft with tested downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.deb dist/SHA256SUMS \
+            --draft --verify-tag --title "DeskEye $TAG" --generate-notes \
+            --notes-file - <<'NOTES'
+          For Ubuntu 24.04 on x86-64 (amd64), with an X11 session and a desk-mounted camera.
+
+          Install the downloaded package with `sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb`, then run `deskeye`.
+
+          Before publishing: verify SHA256SUMS and manually test camera detection, X11 idle tracking, and notifications. Replace this checklist with your release highlights.
+          NOTES
