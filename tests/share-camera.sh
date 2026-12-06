@@ -153,13 +153,14 @@ reset_logs() {
 run_path=$temp/empty-bin
 run_helper --dry-run
 expect_status 0
-expect_text '-input_format mjpeg -framerate 30 -video_size 1280x720 -i /dev/video0'
+expect_text '-input_format mjpeg -framerate 15 -video_size 1280x720 -i /dev/video0'
 expect_text '-vf format=yuyv422 -c:v rawvideo -f v4l2 /dev/video10'
 [[ ! -e $SHARE_CAMERA_TEST_MODPROBE_LOG ]]
 run_path=$temp/bin:$PATH
 run_helper --help
 expect_status 0
 expect_text 'unloads it on exit'
+expect_text 'default: 15'
 run_helper --dry-run --input '/dev/camera with spaces' --output /dev/video20
 expect_status 0
 expect_text '/dev/camera\ with\ spaces'
@@ -225,7 +226,7 @@ reset_logs
 run_helper --input /dev/null --output /dev/video10
 expect_status 0
 expect_args -hide_banner -nostdin -f v4l2 -input_format mjpeg \
-    -framerate 30 -video_size 1280x720 -i /dev/null -an \
+    -framerate 15 -video_size 1280x720 -i /dev/null -an \
     -vf format=yuyv422 -c:v rawvideo -f v4l2 /dev/video10
 expect_modprobe 'v4l2loopback devices=1 video_nr=10 card_label=Shared Webcam exclusive_caps=1' \
     '-r v4l2loopback'
