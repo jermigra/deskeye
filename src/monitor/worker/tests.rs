@@ -417,6 +417,7 @@ fn runtime_shutdown_completes_with_an_unread_event_backlog() {
         commands,
         events: event_rx,
         worker: Some(worker),
+        instance_lock: None,
     };
 
     monitor.stop();

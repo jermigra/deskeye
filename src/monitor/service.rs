@@ -5,12 +5,16 @@ use std::{
     time::Duration,
 };
 
-use crate::config::{AppConfig, ConfigStore};
+use crate::{
+    config::{AppConfig, ConfigStore},
+    osal,
+};
 
 use super::{
     RuntimeEvent,
     channel::{RuntimeEventReceiver, event_channel},
     commands::RuntimeCommand,
+    instance_lock::InstanceLock,
     worker::Worker,
 };
 
@@ -19,6 +23,7 @@ pub struct MonitorService {
     pub(super) commands: Sender<RuntimeCommand>,
     pub(super) events: RuntimeEventReceiver,
     pub(super) worker: Option<JoinHandle<()>>,
+    pub(super) instance_lock: Option<InstanceLock>,
 }
 
 impl MonitorService {
@@ -26,15 +31,18 @@ impl MonitorService {
         config
             .validate()
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        let history_path = osal::default_history_path()?;
+        let instance_lock = InstanceLock::acquire(&history_path)?;
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = event_channel();
         let worker = thread::Builder::new()
             .name("deskeye-monitor".into())
-            .spawn(move || Worker::new(config, store, command_rx, event_tx).run())?;
+            .spawn(move || Worker::new(config, store, history_path, command_rx, event_tx).run())?;
         Ok(Self {
             commands: command_tx,
             events: event_rx,
             worker: Some(worker),
+            instance_lock: Some(instance_lock),
         })
     }
 
@@ -59,6 +67,7 @@ impl MonitorService {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        self.instance_lock.take();
     }
 }
 

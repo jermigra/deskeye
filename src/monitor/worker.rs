@@ -60,12 +60,12 @@ impl Worker {
     pub(super) fn new(
         config: AppConfig,
         store: ConfigStore,
+        history_path: std::path::PathBuf,
         commands: Receiver<RuntimeCommand>,
         events: RuntimeEventSender,
     ) -> Self {
-        let history = osal::default_history_path().and_then(|path| {
-            HistoryStore::open(path).map_err(|error| io::Error::other(error.to_string()))
-        });
+        let history =
+            HistoryStore::open(history_path).map_err(|error| io::Error::other(error.to_string()));
         Self::with_sources(
             config,
             store,

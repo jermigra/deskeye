@@ -4,6 +4,7 @@ mod activity;
 mod capture;
 mod channel;
 mod events;
+mod instance_lock;
 mod recording;
 mod reminder;
 mod service;
