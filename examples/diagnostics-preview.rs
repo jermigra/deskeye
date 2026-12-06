@@ -48,6 +48,7 @@ fn main() -> io::Result<()> {
                 RenderOptions {
                     display_time: fixture.display_time,
                     frozen: fixture.frozen,
+                    details: false,
                     scroll: 0,
                     motion_target: Duration::from_secs(4),
                     stable_target: Duration::from_secs(3),
