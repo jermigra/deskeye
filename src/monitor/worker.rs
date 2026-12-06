@@ -22,6 +22,7 @@ use super::{
     recording::HistoryRecorder,
     reminder::SittingReminder,
     state::{MonitorState, ObservationSample, append_observation},
+    timing::PositionTimer,
 };
 
 #[cfg(test)]
@@ -127,7 +128,7 @@ impl Worker {
         if let Some(error) = activity_error {
             worker.handle_activity_failure(error, now, unix_now());
         } else {
-            worker.update_timer_pause(now);
+            PositionTimer::update_pause(&mut worker.state, worker.capture.unavailable_since(), now);
         }
         worker
     }
@@ -194,11 +195,9 @@ impl Worker {
             RuntimeCommand::SetInitialPosition(position) => {
                 self.end_history_session(unix_now());
                 self.history.set_last_input(unix_now());
-                self.state.position = Some(position);
-                self.state.paused_position_elapsed = None;
+                PositionTimer::set_position(&mut self.state, position, Instant::now());
                 self.acknowledge_capture_recovery_warning();
                 self.clear_sitting_reminder();
-                self.state.position_since = (!self.state.timer_paused).then(Instant::now);
                 self.start_history_session(position, unix_now());
                 self.reset_motion();
                 self.publish_state();
@@ -207,12 +206,11 @@ impl Worker {
                 if let Some(position) = self.state.position {
                     self.end_history_session(unix_now());
                     self.history.set_last_input(unix_now());
-                    self.state.position = Some(position.opposite());
-                    self.state.paused_position_elapsed = None;
+                    let position = position.opposite();
+                    PositionTimer::set_position(&mut self.state, position, Instant::now());
                     self.acknowledge_capture_recovery_warning();
                     self.clear_sitting_reminder();
-                    self.state.position_since = (!self.state.timer_paused).then(Instant::now);
-                    self.start_history_session(position.opposite(), unix_now());
+                    self.start_history_session(position, unix_now());
                     self.reset_motion();
                     self.publish_state();
                 }
@@ -281,9 +279,7 @@ impl Worker {
                 .prepare_reconfiguration(camera_changed, was_available);
             if camera_changed {
                 self.end_history_session(unix_now());
-                self.state.position = None;
-                self.state.position_since = None;
-                self.state.paused_position_elapsed = None;
+                PositionTimer::clear_position(&mut self.state);
                 self.set_warning(super::WarningCategory::Camera, None);
                 self.set_camera_missed_movement(false);
             }
@@ -294,7 +290,7 @@ impl Worker {
                 now,
             );
             self.state.camera_index = self.config.camera.device_index;
-            self.update_timer_pause(now);
+            PositionTimer::update_pause(&mut self.state, self.capture.unavailable_since(), now);
             self.reset_motion();
         }
         let _ = self.events.send(RuntimeEvent::ConfigurationApplied {
@@ -438,9 +434,7 @@ impl Worker {
         self.state.latest_motion = Some(evidence);
         if let Some(transition) = observation.transition {
             self.end_history_session(unix_now());
-            self.state.position = Some(transition.to);
-            self.state.paused_position_elapsed = None;
-            self.state.position_since = (!self.state.timer_paused).then_some(at);
+            PositionTimer::set_position(&mut self.state, transition.to, at);
             if transition.to == crate::domain::DeskPosition::Standing {
                 self.clear_sitting_reminder();
             }
@@ -501,8 +495,9 @@ impl Worker {
         if self.state.activity == status {
             return false;
         }
+        let previous = self.state.activity.clone();
         let was_active = self.activity_is_eligible();
-        let was_unavailable = matches!(self.state.activity, super::ActivityStatus::Unavailable(_));
+        let was_unavailable = matches!(&previous, super::ActivityStatus::Unavailable(_));
         let is_unavailable = matches!(status, super::ActivityStatus::Unavailable(_));
         let is_inactive = status == super::ActivityStatus::Inactive;
         let is_active = status == super::ActivityStatus::Active;
@@ -510,12 +505,12 @@ impl Worker {
         if is_inactive || is_unavailable || was_unavailable && is_active {
             self.clear_sitting_reminder();
         }
-        if was_unavailable && is_active {
-            // Activity outages freeze the visible timer, but recovery starts
-            // a fresh position interval rather than restoring old elapsed time.
-            self.state.paused_position_elapsed = None;
-        }
-        self.update_timer_pause(at);
+        PositionTimer::activity_changed(
+            &mut self.state,
+            &previous,
+            self.capture.unavailable_since(),
+            at,
+        );
         if is_active && !was_active {
             self.start_sitting_reminder_countdown(at);
         }
@@ -524,49 +519,6 @@ impl Worker {
 
     fn activity_is_eligible(&self) -> bool {
         self.state.activity == super::ActivityStatus::Active
-    }
-
-    fn update_timer_pause(&mut self, now: Instant) -> bool {
-        let activity_paused = !self.activity_is_eligible();
-        let inactive = self.state.activity == super::ActivityStatus::Inactive;
-        let capture_paused = self.capture.unavailable_since().is_some();
-        let paused = capture_paused || activity_paused;
-        if paused == self.state.timer_paused {
-            if paused && inactive {
-                let reset = self.state.paused_position_elapsed.take().is_some()
-                    || self.state.position_since.take().is_some();
-                return reset;
-            }
-            return false;
-        }
-        self.state.timer_paused = paused;
-        if paused {
-            let paused_at = if capture_paused && !activity_paused {
-                self.capture.unavailable_since().unwrap_or(now)
-            } else {
-                now
-            };
-            let preserve_elapsed = !inactive
-                && (matches!(self.state.activity, super::ActivityStatus::Unavailable(_))
-                    || (capture_paused && !activity_paused));
-            self.state.paused_position_elapsed = if preserve_elapsed {
-                self.state
-                    .position_since
-                    .map(|since| paused_at.saturating_duration_since(since))
-                    .or(self.state.paused_position_elapsed)
-            } else {
-                None
-            };
-            self.state.position_since = None;
-        } else {
-            let paused_elapsed = self.state.paused_position_elapsed.take();
-            self.state.position_since = self.state.position.map(|_| {
-                paused_elapsed
-                    .and_then(|elapsed| now.checked_sub(elapsed))
-                    .unwrap_or(now)
-            });
-        }
-        true
     }
 
     fn handle_activity_failure(&mut self, error: io::Error, failed_at: Instant, failed_wall: i64) {
@@ -612,7 +564,9 @@ impl Worker {
             if !available {
                 self.capture.mark_unavailable(now);
             }
-            if self.update_timer_pause(now) {
+            let timer_changed =
+                PositionTimer::update_pause(&mut self.state, self.capture.unavailable_since(), now);
+            if timer_changed {
                 self.publish_state();
             }
             return;
@@ -628,7 +582,7 @@ impl Worker {
                 self.set_camera_missed_movement(true);
             }
             self.set_warning(super::WarningCategory::Camera, None);
-            self.update_timer_pause(now);
+            PositionTimer::update_pause(&mut self.state, self.capture.unavailable_since(), now);
             if let Some(position) = self.state.position {
                 self.start_history_session(position, unix_now());
             }
@@ -637,7 +591,7 @@ impl Worker {
                 .mark_disconnected(self.state.camera_connected, now);
             self.end_history_session(history_end);
             self.state.camera_connected = false;
-            self.update_timer_pause(now);
+            PositionTimer::update_pause(&mut self.state, self.capture.unavailable_since(), now);
         }
         self.publish_state();
     }

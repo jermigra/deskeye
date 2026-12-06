@@ -9,6 +9,7 @@ mod recording;
 mod reminder;
 mod service;
 mod state;
+mod timing;
 mod worker;
 
 pub mod commands;
