@@ -8,11 +8,13 @@ It does not save the frames.
 ## How monitoring works
 
 Choose a camera and set the desk's current position on first launch. DeskEye
-checks the scene at 2 FPS by default and confirms a position change after at
-least four seconds of vertical motion followed by three seconds of stability.
-The camera should be upright and move with the desk: downward image motion means
-the desk is rising. Short adjustments may be ignored; use `f` to correct the
-position if needed. These timing thresholds can be changed in settings.
+checks the scene at 2 FPS by default. By default, a position change requires at
+least four seconds of vertical motion followed by three seconds of confirmation.
+Confirmation can come from continued motion in the same direction or from
+stability. The camera should be upright and move with the desk: downward image
+motion means the desk is rising. Short adjustments may be ignored; use `f` to
+correct the position if needed. These timing thresholds can be changed in
+settings.
 
 Weak visual evidence does not count toward a transition. Longer gaps or camera
 interruptions cancel it; camera monitoring reconnects automatically. Diagnostics
@@ -130,10 +132,9 @@ For repeatable checks, pass a TOML scenario with `--scenario`, for example
 instead of `--video` and `--initial-position`. Nine three-minute synthetic videos
 cross three background feature levels with three person distances; each includes
 a round trip and independent foreground activity, supporting replay at 1–4 FPS.
-See [the fixture guide](../tests/fixtures/README.md)
-for generation and batch-check commands. Keep personal recordings and reports
-in ignored `tests/fixtures/local/`. Real-camera behavior still needs testing on
-a Linux host with a camera.
+Keep personal recordings and reports in ignored `tests/fixtures/local/`. These
+controlled scenarios do not model every real-world camera condition; real-camera
+behavior still needs testing on a Linux host with a camera.
 
 ## License
 

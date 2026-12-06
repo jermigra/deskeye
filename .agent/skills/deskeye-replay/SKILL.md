@@ -7,13 +7,14 @@ Run from the repository root:
 
 ```sh
 cargo run --locked -p deskeye-replay -- \
-  --scenario tests/fixtures/local/videos/up-down.toml \
+  --scenario tests/fixtures/public/synthetic/medium-semi-close.toml \
   --output-dir tests/fixtures/local/report
 ```
 
 Check the exit status and `summary.json`; report the evaluation, transitions,
 and failures. Exit codes: 0 = completed, 1 = expectation mismatch, 2 = error.
-Missing local fixtures are a blocker; unevaluated runs are not a pass.
+This committed scenario is available in a fresh checkout; unevaluated runs are
+not a pass.
 
 When requested, vary `--processing-fps` (1–2, default 2),
 `--minimum-motion-duration` (1–6 seconds, default 4),
