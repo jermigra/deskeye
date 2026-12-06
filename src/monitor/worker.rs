@@ -9,7 +9,7 @@ use crate::{
     config::{AppConfig, ConfigStore},
     detection::DetectionSession,
     domain::MotionStatus,
-    history::{HistoryStore, StandingGoalAchievement},
+    history::HistoryStore,
     osal::{self, camera::CameraBackend, suspend::SuspendDetector},
 };
 
@@ -756,27 +756,8 @@ impl Worker {
 
     fn check_standing_goal(&mut self) {
         let goal_minutes = self.config.user.daily_standing_goal_minutes;
-        if goal_minutes == 0 {
-            return;
-        }
         let date = chrono::Local::now().date_naive();
-        let result = match self.history.store_mut() {
-            Some(history) => match history.standing_goal_achieved_at(date, goal_minutes) {
-                Ok(Some(achieved_at)) => history
-                    .record_goal_achievement(date, goal_minutes, achieved_at)
-                    .map(|inserted| {
-                        inserted.then_some(StandingGoalAchievement {
-                            date,
-                            goal_minutes,
-                            achieved_at_unix: achieved_at,
-                        })
-                    }),
-                Ok(None) => return,
-                Err(error) => Err(error),
-            },
-            None => return,
-        };
-        match result {
+        match self.history.record_standing_goal(date, goal_minutes) {
             Ok(Some(achievement)) => {
                 let _ = self.events.send(RuntimeEvent::GoalAchieved(achievement));
             }
@@ -813,42 +794,16 @@ impl Worker {
     }
 
     fn publish_history(&mut self, selected_date: Option<chrono::NaiveDate>) {
-        let today = chrono::Local::now().date_naive();
-        let Some(history) = self.history.store() else {
+        let Some(loaded) = self.history.snapshot(selected_date) else {
             self.publish_history_error(super::HistoryLoadError::Unavailable(
                 "statistics history is unavailable".into(),
             ));
             return;
         };
-        let loaded = (|| -> rusqlite::Result<_> {
-            let dates = history.dates(365)?;
-            let summaries = dates
-                .iter()
-                .map(|date| history.summary(*date))
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let achievements = history.goal_achievements()?;
-            Ok((
-                history.summary(today)?,
-                dates,
-                summaries,
-                achievements,
-                selected_date
-                    .map(|date| history.summary(date))
-                    .transpose()?,
-            ))
-        })();
         match loaded {
-            Ok((today, dates, summaries, achievements, selected)) => {
+            Ok(snapshot) => {
                 self.clear_warning(super::WarningCategory::History);
-                let _ = self
-                    .events
-                    .send(RuntimeEvent::HistoryLoaded(Ok(super::HistorySnapshot {
-                        today,
-                        dates,
-                        summaries,
-                        achievements,
-                        selected,
-                    })));
+                let _ = self.events.send(RuntimeEvent::HistoryLoaded(Ok(snapshot)));
             }
             Err(error) => {
                 self.publish_history_error(super::HistoryLoadError::Failed(error.to_string()))

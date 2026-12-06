@@ -87,3 +87,35 @@ fn reached_standing_goal_is_persisted_and_announced_only_once() {
         .collect::<Vec<_>>();
     assert_eq!(goal_events, achievements);
 }
+
+#[test]
+fn history_recorder_builds_a_consistent_selected_day_snapshot() {
+    let (_commands, command_rx) = mpsc::channel();
+    let (events, _received) = event_channel();
+    let mut worker = test_worker(
+        AppConfig::default(),
+        ConfigStore::new("unused.toml".into()),
+        command_rx,
+        events,
+    );
+    let local_now = chrono::Local::now();
+    let date = local_now.date_naive();
+    let now = local_now.timestamp();
+    worker
+        .history
+        .set_store_for_test(HistoryStore::open(":memory:".into()).unwrap());
+    worker
+        .history
+        .store_mut()
+        .unwrap()
+        .record_interval(crate::domain::DeskPosition::Sitting, now - 60, now)
+        .unwrap();
+
+    let snapshot = worker.history.snapshot(Some(date)).unwrap().unwrap();
+
+    assert_eq!(snapshot.today.date, date);
+    assert_eq!(snapshot.today.sitting_seconds, 60);
+    assert_eq!(snapshot.selected, Some(snapshot.today));
+    assert!(snapshot.dates.contains(&date));
+    assert_eq!(snapshot.summaries.len(), snapshot.dates.len());
+}
