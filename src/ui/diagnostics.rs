@@ -20,6 +20,7 @@ use super::theme;
 pub struct RenderOptions<'a> {
     pub display_time: Instant,
     pub frozen: bool,
+    pub details: bool,
     pub scroll: usize,
     pub motion_target: Duration,
     pub stable_target: Duration,
@@ -33,6 +34,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, options: 
     let RenderOptions {
         display_time,
         frozen,
+        details,
         scroll,
         motion_target,
         stable_target,
@@ -48,58 +50,59 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, options: 
     render_header(frame, chunks[0], frozen);
 
     let content = chunks[1];
-    let compact = content.width < 96;
-    let transition_height = if content.width >= 72 { 4 } else { 5 };
-    let desired_summary_height = if compact {
-        if content.height >= 18 {
-            12
-        } else if content.height >= 12 {
-            8
-        } else {
-            5
-        }
-    } else {
-        6
-    };
-    let minimum_summary_height = if compact { 5 } else { 6 };
+    let stacked_gauges = content.width < 84;
+    let summary_height = 1 + if stacked_gauges { 2 } else { 1 };
+    let history_reserve = content.height.saturating_sub(summary_height).min(3);
     let warning_height = (state.warnings.entries().len() as u16).min(
         content
             .height
-            .saturating_sub(transition_height + minimum_summary_height + 1),
+            .saturating_sub(summary_height + history_reserve),
     );
-    let summary_height = desired_summary_height.min(
-        content
-            .height
-            .saturating_sub(transition_height + warning_height + 1),
-    );
+    let detail_height = if details {
+        let desired = if content.width >= 96 { 9 } else { 14 };
+        desired.min(
+            content
+                .height
+                .saturating_sub(summary_height + history_reserve + warning_height),
+        )
+    } else {
+        0
+    };
     let sections = Layout::vertical([
         Constraint::Length(summary_height),
+        Constraint::Length(detail_height),
         Constraint::Length(warning_height),
-        Constraint::Length(transition_height),
         Constraint::Min(1),
     ])
     .split(content);
 
-    if compact {
-        let capture_height = summary_height.min(6);
-        let evidence_height = summary_height.saturating_sub(capture_height);
-        let summaries = Layout::vertical([
-            Constraint::Length(capture_height),
-            Constraint::Length(evidence_height),
-        ])
-        .split(sections[0]);
-        render_capture(frame, summaries[0], state, display_time);
-        render_evidence(frame, summaries[1], state);
-    } else {
-        let summaries =
-            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(sections[0]);
-        render_capture(frame, inset(summaries[0], 1), state, display_time);
-        render_evidence(frame, inset(summaries[1], 1), state);
+    render_status(
+        frame,
+        Rect::new(
+            sections[0].x,
+            sections[0].y,
+            sections[0].width,
+            sections[0].height.min(1),
+        ),
+        state,
+    );
+    render_gauges(
+        frame,
+        Rect::new(
+            sections[0].x,
+            sections[0].y.saturating_add(1),
+            sections[0].width,
+            sections[0].height.saturating_sub(1),
+        ),
+        state,
+        motion_target,
+        stable_target,
+        stacked_gauges,
+    );
+    if details {
+        render_details(frame, sections[1], state, display_time);
     }
-
-    render_warnings(frame, sections[1], state);
-    render_transition(frame, sections[2], state, motion_target, stable_target);
+    render_warnings(frame, sections[2], state);
     render_history(frame, sections[3], state, display_time, scroll);
     render_footer(frame, chunks[2], footer_hint);
 }
@@ -215,6 +218,112 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, now: 
         ),
         theme::MUTED,
     );
+}
+
+fn render_status(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
+    if area.is_empty() {
+        return;
+    }
+    let (connection, color) = match (state.camera_index, state.camera_connected) {
+        (None, _) => ("Camera not selected", theme::MUTED),
+        (Some(_), true) => ("Camera connected", theme::TEXT),
+        (Some(_), false) => ("Camera disconnected", theme::AMBER),
+    };
+    let fps = state
+        .capture
+        .measured_frame_interval
+        .filter(|interval| !interval.is_zero())
+        .map(|interval| format!("{:.1} FPS", 1.0 / interval.as_secs_f64()))
+        .unwrap_or_else(|| "— FPS".to_owned());
+    let activity = if let Some(direction) = state.transition_progress.candidate_direction {
+        if !state.transition_progress.stability_elapsed.is_zero() {
+            format!("Confirming {}", candidate_verb(direction))
+        } else {
+            candidate_label(direction).to_owned()
+        }
+    } else {
+        match state.latest_motion.map(|evidence| evidence.observation) {
+            None => "Waiting for sample".to_owned(),
+            Some(MotionObservation::Direction(_)) => "Motion detected".to_owned(),
+            Some(MotionObservation::Stable) => "Scene stable".to_owned(),
+            Some(MotionObservation::Insufficient) => "Evidence uncertain".to_owned(),
+        }
+    };
+    render_plain(
+        frame,
+        area,
+        &format!("{connection}  ·  {fps}  ·  {activity}"),
+        color,
+    );
+}
+
+fn render_gauges(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &MonitorState,
+    motion_target: Duration,
+    stable_target: Duration,
+    stacked: bool,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let progress = state.transition_progress;
+    let motion_label = format!(
+        "Motion  {:.1} / {:.0}s",
+        progress.motion_elapsed.as_secs_f64(),
+        motion_target.as_secs_f64()
+    );
+    let stable_label = format!(
+        "Confirm  {:.1} / {:.0}s",
+        progress.stability_elapsed.as_secs_f64(),
+        stable_target.as_secs_f64()
+    );
+    let gauge_areas = if stacked {
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area)
+    } else {
+        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).split(area)
+    };
+    frame.render_widget(
+        Gauge::default()
+            .ratio(duration_ratio(progress.motion_elapsed, motion_target))
+            .label(motion_label)
+            .gauge_style(Style::default().fg(theme::CYAN).bg(theme::RULE))
+            .use_unicode(true),
+        gauge_areas[0],
+    );
+    frame.render_widget(
+        Gauge::default()
+            .ratio(duration_ratio(progress.stability_elapsed, stable_target))
+            .label(stable_label)
+            .gauge_style(Style::default().fg(theme::GREEN).bg(theme::RULE))
+            .use_unicode(true),
+        gauge_areas[1],
+    );
+}
+
+fn render_details(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, now: Instant) {
+    if area.is_empty() {
+        return;
+    }
+    if area.width >= 96 {
+        let sections = Layout::vertical([Constraint::Length(6), Constraint::Min(0)]).split(area);
+        let columns = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(sections[0]);
+        render_capture(frame, inset(columns[0], 1), state, now);
+        render_evidence(frame, inset(columns[1], 1), state);
+        render_transition(frame, sections[1], state);
+    } else {
+        let sections = Layout::vertical([
+            Constraint::Length(5),
+            Constraint::Length(6),
+            Constraint::Min(0),
+        ])
+        .split(area);
+        render_capture(frame, sections[0], state, now);
+        render_evidence(frame, sections[1], state);
+        render_transition(frame, sections[2], state);
+    }
 }
 
 fn render_warnings(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
@@ -352,85 +461,42 @@ fn render_evidence(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
     );
 }
 
-fn render_transition(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    state: &MonitorState,
-    motion_target: Duration,
-    stable_target: Duration,
-) {
+fn render_transition(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
     if area.is_empty() {
         return;
     }
-    let stacked = area.width < 72;
-    let gauge_height = if stacked { 2 } else { 1 };
-    let rows = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(gauge_height),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .split(area);
-    theme::heading(frame, rows[0], "TRANSITION");
+    let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     let progress = state.transition_progress;
-    let motion_label = format!(
-        "Motion  {:.1} / {:.0}s",
-        progress.motion_elapsed.as_secs_f64(),
-        motion_target.as_secs_f64()
-    );
-    let stable_label = format!(
-        "Confirm  {:.1} / {:.0}s",
-        progress.stability_elapsed.as_secs_f64(),
-        stable_target.as_secs_f64()
-    );
-    let (motion_area, stable_area) = if stacked {
-        let gauges =
-            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[1]);
-        (gauges[0], gauges[1])
-    } else {
-        let gauges = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(rows[1]);
-        (gauges[0], gauges[1])
-    };
-    frame.render_widget(
-        Gauge::default()
-            .ratio(duration_ratio(progress.motion_elapsed, motion_target))
-            .label(motion_label)
-            .gauge_style(Style::default().fg(theme::CYAN).bg(theme::RULE))
-            .use_unicode(true),
-        motion_area,
-    );
-    frame.render_widget(
-        Gauge::default()
-            .ratio(duration_ratio(progress.stability_elapsed, stable_target))
-            .label(stable_label)
-            .gauge_style(Style::default().fg(theme::GREEN).bg(theme::RULE))
-            .use_unicode(true),
-        stable_area,
-    );
-
     let candidate = progress
         .candidate_direction
         .map(candidate_label)
         .unwrap_or("No candidate");
-    render_plain(
+    render_line(
         frame,
-        rows[2],
-        &format!(
-            "{candidate}  ·  {}",
-            transition_reason_label(progress.last_reason)
-        ),
-        theme::TEXT,
+        rows[0],
+        vec![
+            Span::styled(
+                "TRANSITION",
+                Style::default()
+                    .fg(theme::MUTED)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  {candidate}"),
+                Style::default().fg(theme::TEXT),
+            ),
+        ],
     );
     render_plain(
         frame,
-        rows[3],
+        rows[1],
         &format!(
-            "Uncertain evidence  ·  {:.1}s",
-            progress.uncertain_elapsed.as_secs_f64()
+            "{}  ·  uncertain {:.1}s",
+            transition_reason_label(progress.last_reason),
+            progress.uncertain_elapsed.as_secs_f64(),
         ),
-        theme::MUTED,
+        theme::TEXT,
     );
 }
 
@@ -537,9 +603,9 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, footer_hint: Option<&str>) {
     }
     theme::rule(frame, Rect::new(area.x, area.y, area.width, 1));
     let hint = footer_hint.unwrap_or(if area.width >= 96 {
-        "p freeze (monitor keeps running)  ·  ↑/↓ scroll  ·  PgUp/PgDn page  ·  d/Esc back  ·  q quit"
+        "p freeze  ·  i details  ·  ↑/↓ scroll  ·  PgUp/PgDn page  ·  d/Esc back  ·  q quit"
     } else {
-        "p freeze · monitoring live · arrows/PgUp/PgDn · d/Esc back · q quit"
+        "p freeze · i details · arrows/PgUp/PgDn · d/Esc back · q quit"
     });
     theme::text(
         frame,
@@ -598,6 +664,13 @@ fn candidate_label(direction: MotionDirection) -> &'static str {
     match direction {
         MotionDirection::Up => "Lowering candidate",
         MotionDirection::Down => "Rising candidate",
+    }
+}
+
+fn candidate_verb(direction: MotionDirection) -> &'static str {
+    match direction {
+        MotionDirection::Up => "lowering",
+        MotionDirection::Down => "rising",
     }
 }
 
@@ -801,7 +874,7 @@ mod tests {
         }
     }
 
-    fn draw(state: &MonitorState, width: u16, height: u16, frozen: bool) -> String {
+    fn draw(state: &MonitorState, width: u16, height: u16, frozen: bool, details: bool) -> String {
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let display_time = Instant::now();
@@ -814,6 +887,7 @@ mod tests {
                     RenderOptions {
                         display_time,
                         frozen,
+                        details,
                         scroll: 0,
                         motion_target: Duration::from_secs(4),
                         stable_target: Duration::from_secs(3),
@@ -834,14 +908,39 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_show_capture_motion_transition_and_recent_samples() {
-        let rendered = draw(&state(), 120, 32, false);
+    fn diagnostics_default_to_status_gauges_and_recent_samples() {
+        let rendered = draw(&state(), 120, 32, false, false);
         for expected in [
             "DIAGNOSTICS",
             "LIVE",
+            "Camera connected",
+            "2.0 FPS",
+            "Confirming rising",
+            "Motion  2.0 / 4s",
+            "Confirm  0.5 / 3s",
+            "RECENT CAPTURES",
+            "Downward motion",
+            "i details",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?}:\n{rendered}"
+            );
+        }
+        for hidden in ["CAPTURE HEALTH", "MOTION EVIDENCE", "Rejected FB 2"] {
+            assert!(
+                !rendered.contains(hidden),
+                "unexpected {hidden:?}:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_details_reveal_capture_motion_and_transition_data() {
+        let rendered = draw(&state(), 120, 32, false, true);
+        for expected in [
             "CAPTURE HEALTH",
             "Connected",
-            "2.0/2 FPS",
             "1280×720",
             "Frames 9 in",
             "MOTION EVIDENCE",
@@ -850,10 +949,7 @@ mod tests {
             "Phase 6 regions / 5 consensus",
             "Rejected FB 2",
             "TRANSITION",
-            "Rising candidate",
-            "RECENT CAPTURES",
-            "Downward motion",
-            "monitor keeps running",
+            "uncertain 0.3s",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -867,12 +963,12 @@ mod tests {
         let mut state = state();
         state.camera_connected = false;
         state.warnings.camera = Some("Reconnecting to desk camera".into());
-        let rendered = draw(&state, 80, 24, true);
+        let rendered = draw(&state, 80, 24, true, false);
         for expected in [
             "FROZEN",
-            "Disconnected",
+            "Camera disconnected",
             "Reconnecting to desk camera",
-            "monitoring live",
+            "i details",
         ] {
             assert!(
                 rendered.contains(expected),
@@ -884,9 +980,10 @@ mod tests {
     #[test]
     fn diagnostics_render_without_panicking_at_small_terminal_sizes() {
         let state = MonitorState::default();
-        assert!(draw(&state, 100, 30, false).contains("Not selected"));
+        assert!(draw(&state, 100, 30, false, false).contains("Camera not selected"));
         for (width, height) in [(100, 30), (80, 24), (60, 18), (40, 12), (1, 1)] {
-            let _ = draw(&state, width, height, false);
+            let _ = draw(&state, width, height, false, false);
+            let _ = draw(&state, width, height, false, true);
         }
     }
 }

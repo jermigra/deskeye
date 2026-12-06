@@ -155,6 +155,7 @@ struct App {
     discard_confirmation: bool,
     diagnostic_scroll: usize,
     diagnostics_frozen: Option<(MonitorState, Instant)>,
+    diagnostics_details: bool,
     quit: bool,
     today_summary: Option<DailySummary>,
     goal_achievements: Vec<StandingGoalAchievement>,
@@ -199,6 +200,7 @@ impl App {
             discard_confirmation: false,
             diagnostic_scroll: 0,
             diagnostics_frozen: None,
+            diagnostics_details: false,
             quit: false,
             today_summary: None,
             goal_achievements: Vec::new(),
@@ -494,6 +496,7 @@ impl App {
             KeyCode::Char('d') => {
                 self.diagnostic_scroll = 0;
                 self.diagnostics_frozen = None;
+                self.diagnostics_details = false;
                 self.screen = Screen::Diagnostics;
             }
             KeyCode::Char('f') => {
@@ -559,6 +562,7 @@ impl App {
         let maximum_scroll = history_len.saturating_add(12);
         match key.code {
             KeyCode::Char('d') => self.screen = Screen::Dashboard,
+            KeyCode::Char('i') => self.diagnostics_details = !self.diagnostics_details,
             KeyCode::Char('p') => {
                 if self.diagnostics_frozen.is_some() {
                     self.diagnostics_frozen = None;
@@ -986,6 +990,7 @@ impl App {
             super::diagnostics::RenderOptions {
                 display_time,
                 frozen: self.diagnostics_frozen.is_some(),
+                details: self.diagnostics_details,
                 scroll: self.diagnostic_scroll,
                 motion_target: Duration::from_secs(self.config.detection.minimum_motion_duration),
                 stable_target: Duration::from_secs(self.config.detection.stability_duration),
@@ -1651,6 +1656,19 @@ mod tests {
         assert_eq!(app.state.capture.frames_received, 8);
         app.handle_diagnostics_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
         assert!(app.diagnostics_frozen.is_none());
+    }
+
+    #[test]
+    fn diagnostics_details_toggle_on_and_off_with_i() {
+        let mut app = App::new(AppConfig::default());
+        app.screen = Screen::Diagnostics;
+        assert!(!app.diagnostics_details);
+
+        app.handle_diagnostics_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(app.diagnostics_details);
+
+        app.handle_diagnostics_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert!(!app.diagnostics_details);
     }
 
     #[test]
