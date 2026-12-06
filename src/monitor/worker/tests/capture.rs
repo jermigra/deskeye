@@ -1,4 +1,5 @@
 use super::*;
+use crate::monitor::capture::{CAMERA_NO_FRAME_TIMEOUT, capture_has_timed_out};
 
 #[test]
 fn capture_watchdog_times_out_at_five_seconds_from_start_or_last_frame() {
@@ -53,7 +54,7 @@ fn capture_outage_pauses_position_history_and_reminder_time_then_recovers_with_w
     worker.sitting_reminder.notified = true;
 
     let outage_at = base + Duration::from_secs(10);
-    worker.capture.recovery_warning_pending = true;
+    worker.capture.set_recovery_warning_pending_for_test(true);
     worker.set_capture_available(false, outage_at, history_start + 10);
     assert!(worker.state.timer_paused);
     assert_eq!(
@@ -132,14 +133,18 @@ fn startup_stall_is_reported_and_same_worker_recovers_when_read_resumes() {
     );
     let gates = Arc::new((Mutex::new(vec![false, false]), Condvar::new()));
     let _release_reads_on_drop = ReleaseGatedReads(Arc::clone(&gates));
-    worker.capture.backend = Arc::new(GatedCamera(Arc::clone(&gates)));
+    worker
+        .capture
+        .set_backend_for_test(Arc::new(GatedCamera(Arc::clone(&gates))));
     worker.config.camera.device_index = Some(4);
     worker.start_camera_worker();
     wait_for_capture(&worker, |status| status.connected);
 
     worker.state.position = Some(crate::domain::DeskPosition::Sitting);
-    worker.capture.started_at = Some(Instant::now() - CAMERA_NO_FRAME_TIMEOUT);
-    worker.capture.next_frame_at = Instant::now();
+    worker
+        .capture
+        .set_started_at_for_test(Instant::now() - CAMERA_NO_FRAME_TIMEOUT);
+    worker.capture.make_frame_due_for_test();
     worker.process_due_camera();
     assert!(!worker.state.camera_connected);
     assert!(worker.state.timer_paused);
@@ -156,7 +161,7 @@ fn startup_stall_is_reported_and_same_worker_recovers_when_read_resumes() {
     wait_for_capture(&worker, |status| {
         status.received_frames > 0 && status.running
     });
-    worker.capture.next_frame_at = Instant::now();
+    worker.capture.make_frame_due_for_test();
     worker.process_due_camera();
     assert!(worker.state.camera_connected);
     assert!(!worker.state.timer_paused);
@@ -181,10 +186,12 @@ fn camera_discovery_uses_injected_backend_and_reports_errors() {
             commands,
             events,
         );
-        worker.capture.backend = Arc::new(RecoveringCamera {
-            opens: Arc::new(AtomicUsize::new(0)),
-            discovery_fails: fails,
-        });
+        worker
+            .capture
+            .set_backend_for_test(Arc::new(RecoveringCamera {
+                opens: Arc::new(AtomicUsize::new(0)),
+                discovery_fails: fails,
+            }));
         worker.handle_command(RuntimeCommand::DiscoverCameras);
         let discovery = std::iter::from_fn(|| received.try_recv().ok())
             .find_map(|event| match event {
@@ -245,16 +252,18 @@ fn runtime_reconnects_camera_after_backend_open_failure() {
         events,
     );
     let opens = Arc::new(AtomicUsize::new(0));
-    worker.capture.backend = Arc::new(RecoveringCamera {
-        opens: Arc::clone(&opens),
-        discovery_fails: false,
-    });
+    worker
+        .capture
+        .set_backend_for_test(Arc::new(RecoveringCamera {
+            opens: Arc::clone(&opens),
+            discovery_fails: false,
+        }));
     worker.config.camera.device_index = Some(4);
     worker.start_camera_worker();
     wait_for_capture(&worker, |status| !status.running);
-    worker.capture.next_frame_at = Instant::now();
+    worker.capture.make_frame_due_for_test();
     worker.process_due_camera();
-    assert!(worker.capture.worker.is_none());
+    assert!(!worker.capture.has_worker());
     assert!(!worker.state.camera_connected);
     assert!(
         worker
@@ -265,20 +274,20 @@ fn runtime_reconnects_camera_after_backend_open_failure() {
             .unwrap()
             .contains("fake camera disconnected")
     );
-    assert!(worker.capture.next_reconnect_at > Instant::now());
+    assert!(worker.capture.reconnect_is_scheduled());
     worker.process_due_camera();
     assert_eq!(opens.load(Ordering::SeqCst), 1);
 
-    worker.capture.next_reconnect_at = Instant::now();
+    worker.capture.make_reconnect_due_for_test();
     worker.process_due_camera();
     wait_for_capture(&worker, |status| status.received_frames > 0);
-    worker.capture.next_frame_at = Instant::now();
+    worker.capture.make_frame_due_for_test();
     worker.process_due_camera();
     assert!(worker.state.camera_connected);
     assert!(worker.state.warnings.camera_missed_movement);
     assert_eq!(worker.state.capture.reconnects, 1);
     assert_eq!(opens.load(Ordering::SeqCst), 2);
-    worker.capture.next_frame_at = Instant::now();
+    worker.capture.make_frame_due_for_test();
     worker.process_due_camera();
     assert!(worker.state.warnings.camera_missed_movement);
 }

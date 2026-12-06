@@ -78,7 +78,7 @@ fn changing_camera_clears_only_the_previous_camera_recovery_warnings() {
     worker.state.position = Some(crate::domain::DeskPosition::Sitting);
     worker.state.warnings.camera = Some("old camera failed".into());
     worker.state.warnings.camera_missed_movement = true;
-    worker.capture.recovery_warning_active = true;
+    worker.capture.set_recovery_warning_active_for_test(true);
     worker.state.warnings.activity = Some("activity unavailable".into());
     worker.state.warnings.history = Some("history unavailable".into());
     worker.state.warnings.motion = Some("motion analysis failed".into());
@@ -90,7 +90,7 @@ fn changing_camera_clears_only_the_previous_camera_recovery_warnings() {
     assert!(worker.state.position.is_none());
     assert!(worker.state.warnings.camera.is_none());
     assert!(!worker.state.warnings.camera_missed_movement);
-    assert!(!worker.capture.recovery_warning_active);
+    assert!(!worker.capture.recovery_warning_active());
     assert_eq!(
         worker.state.warnings.activity.as_deref(),
         Some("activity unavailable")
@@ -117,8 +117,10 @@ fn camera_recovery_preserves_independent_typed_warnings() {
         events,
     );
     let unavailable_since = Instant::now();
-    worker.capture.unavailable_since = Some(unavailable_since);
-    worker.capture.recovery_warning_pending = true;
+    worker
+        .capture
+        .set_unavailable_since_for_test(unavailable_since);
+    worker.capture.set_recovery_warning_pending_for_test(true);
     worker.set_warning(
         crate::monitor::WarningCategory::Camera,
         Some("camera capture failed: device read error".into()),
@@ -170,7 +172,7 @@ fn manual_position_correction_acknowledges_only_the_recovery_warning() {
     worker.state.camera_connected = true;
     worker.state.position = Some(crate::domain::DeskPosition::Sitting);
     worker.state.position_since = Some(Instant::now());
-    worker.capture.recovery_warning_active = true;
+    worker.capture.set_recovery_warning_active_for_test(true);
     worker.state.warnings.camera_missed_movement = true;
     worker.state.warnings.activity = Some("activity detection unavailable".into());
     worker.state.warnings.motion = Some("motion analysis failed".into());
@@ -189,9 +191,9 @@ fn manual_position_correction_acknowledges_only_the_recovery_warning() {
         worker.state.warnings.motion.as_deref(),
         Some("motion analysis failed")
     );
-    assert!(!worker.capture.recovery_warning_active);
+    assert!(!worker.capture.recovery_warning_active());
 
-    worker.capture.recovery_warning_active = true;
+    worker.capture.set_recovery_warning_active_for_test(true);
     worker.state.warnings.camera_missed_movement = true;
     worker.handle_command(RuntimeCommand::SetInitialPosition(
         crate::domain::DeskPosition::Sitting,
@@ -201,7 +203,7 @@ fn manual_position_correction_acknowledges_only_the_recovery_warning() {
         Some(crate::domain::DeskPosition::Sitting)
     );
     assert!(!worker.state.warnings.camera_missed_movement);
-    assert!(!worker.capture.recovery_warning_active);
+    assert!(!worker.capture.recovery_warning_active());
 
     worker.state.warnings.activity = Some("activity detection unavailable".into());
     worker.handle_command(RuntimeCommand::FlipPosition);

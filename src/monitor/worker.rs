@@ -16,10 +16,7 @@ use crate::{
 use super::{
     RuntimeEvent,
     activity::{ActivityFailure, ActivityMonitor, ActivityPoll, ActivitySourceFactory},
-    capture::{
-        CAMERA_NO_FRAME_TIMEOUT, CAMERA_STALE_WARNING, CaptureSupervisor, capture_has_timed_out,
-        capture_loss_unix_time,
-    },
+    capture::{CAMERA_STALE_WARNING, CapturePoll, CaptureSupervisor},
     channel::RuntimeEventSender,
     commands::RuntimeCommand,
     recording::HistoryRecorder,
@@ -159,11 +156,7 @@ impl Worker {
         let mut deadline = self.activity.deadline();
         deadline = deadline.min(self.next_goal_check_at);
         if self.state.camera_index.is_some() {
-            deadline = deadline.min(if self.capture.worker.is_some() {
-                self.capture.next_frame_at
-            } else {
-                self.capture.next_reconnect_at
-            });
+            deadline = deadline.min(self.capture.deadline());
         }
         deadline = deadline.min(now + Duration::from_millis(250));
         let timeout = deadline.saturating_duration_since(now);
@@ -187,7 +180,7 @@ impl Worker {
     fn handle_command(&mut self, command: RuntimeCommand) {
         match command {
             RuntimeCommand::DiscoverCameras => {
-                let (devices, error) = match self.capture.backend.available_devices() {
+                let (devices, error) = match self.capture.available_devices() {
                     Ok(devices) => (devices, None),
                     Err(error) => (Vec::new(), Some(error.to_string())),
                 };
@@ -281,9 +274,11 @@ impl Worker {
             Duration::from_secs(self.config.detection.minimum_motion_duration),
             Duration::from_secs(self.config.detection.stability_duration),
         );
-        if camera_changed || processing_rate_changed || self.capture.worker.is_none() {
+        if camera_changed || processing_rate_changed || !self.capture.has_worker() {
             let now = Instant::now();
             let was_available = self.state.camera_connected;
+            self.capture
+                .prepare_reconfiguration(camera_changed, was_available);
             if camera_changed {
                 self.end_history_session(unix_now());
                 self.state.position = None;
@@ -291,30 +286,17 @@ impl Worker {
                 self.state.paused_position_elapsed = None;
                 self.set_warning(super::WarningCategory::Camera, None);
                 self.set_camera_missed_movement(false);
-                self.capture.recovery_warning_active = false;
-                self.capture.recovery_warning_pending = false;
-                self.capture.unavailable_since = None;
-                self.capture.stale_reported = false;
-            } else if was_available {
-                self.capture.recovery_warning_pending = true;
             }
             self.set_capture_available(false, now, unix_now());
-            if camera_changed {
-                self.capture.recovery_warning_pending = false;
-            }
-            self.capture.started_at = None;
-            // Dropping the worker joins its thread; a stuck OpenCV read can
-            // therefore block reconfiguration here despite the watchdog.
-            self.capture.worker.take();
+            self.capture.finish_reconfiguration(
+                camera_changed,
+                self.config.camera.device_index,
+                now,
+            );
             self.state.camera_index = self.config.camera.device_index;
-            if self.config.camera.device_index.is_none() {
-                self.capture.unavailable_since = None;
-            }
             self.update_timer_pause(now);
             self.reset_motion();
-            self.capture.next_reconnect_at = now;
         }
-        self.capture.next_frame_at = Instant::now();
         let _ = self.events.send(RuntimeEvent::ConfigurationApplied {
             request_id,
             config: submitted_config,
@@ -334,30 +316,28 @@ impl Worker {
         let Some(index) = self.config.camera.device_index else {
             return;
         };
-        if self.state.warnings.camera.is_some() {
-            self.state.capture.reconnects = self.state.capture.reconnects.saturating_add(1);
-        }
         let started_at = Instant::now();
-        self.capture.started_at = Some(started_at);
         self.set_capture_available(false, started_at, unix_now());
-        match self.capture.start(index, self.config.camera.processing_fps) {
+        let reconnect = self.state.warnings.camera.is_some();
+        match self.capture.start(
+            index,
+            self.config.camera.processing_fps,
+            started_at,
+            reconnect,
+            &mut self.state.capture,
+        ) {
             Ok(()) => {
                 self.state.camera_index = Some(index);
                 self.state.camera_connected = false;
-                self.capture.next_frame_at = Instant::now() + Duration::from_millis(50);
                 self.publish_state();
             }
             Err(error) => {
-                self.capture.worker = None;
-                self.capture.started_at = None;
-                self.capture.recovery_warning_pending = true;
                 self.state.camera_index = Some(index);
                 self.state.camera_connected = false;
                 self.set_warning(
                     super::WarningCategory::Camera,
                     Some(format!("could not start camera {index}: {error}")),
                 );
-                self.capture.next_reconnect_at = Instant::now() + Duration::from_secs(5);
                 self.publish_state();
             }
         }
@@ -368,103 +348,59 @@ impl Worker {
             return;
         }
         let now = Instant::now();
-        if self.capture.worker.is_none() {
-            if now >= self.capture.next_reconnect_at {
+        let update = self.capture.poll(
+            now,
+            self.config.camera.processing_fps,
+            &mut self.state.capture,
+        );
+        let frame = match update {
+            CapturePoll::NotDue => return,
+            CapturePoll::ReconnectDue => {
                 self.start_camera_worker();
+                return;
             }
-            return;
-        }
-        if now < self.capture.next_frame_at {
-            return;
-        }
-        let capture_status = self.capture.status().expect("camera checked");
-        self.state.capture.frames_received = capture_status.received_frames;
-        self.state.capture.dropped_frame_updates = capture_status.replaced_frames;
-        self.state.capture.last_frame_received_at = capture_status.last_received_at;
-        self.state.capture.measured_frame_interval = capture_status.measured_interval;
-        self.state.capture.frame_dimensions = capture_status.dimensions;
-        self.state.capture.last_read_duration = capture_status.last_read_duration;
-        if let Some(error) = capture_status.error
-            && !capture_status.running
-        {
-            self.capture.started_at = None;
-            self.capture.recovery_warning_pending = true;
-            let unavailable_at = capture_status
-                .last_received_at
-                .filter(|received_at| {
-                    now.saturating_duration_since(*received_at) >= CAMERA_NO_FRAME_TIMEOUT
-                })
-                .unwrap_or(now);
-            self.capture.unavailable_since.get_or_insert(unavailable_at);
-            self.set_capture_available(
-                false,
-                now,
-                capture_loss_unix_time(now, capture_status.last_received_at),
-            );
-            self.capture.worker.take();
-            self.state.camera_connected = false;
-            self.set_warning(
-                super::WarningCategory::Camera,
-                Some(format!("camera capture failed: {error}")),
-            );
-            self.capture.next_reconnect_at = now + Duration::from_secs(5);
-            self.reset_motion();
-            self.publish_state();
-            return;
-        }
-        let capture_started_at = self.capture.started_at.unwrap_or(now);
-        let capture_stale =
-            capture_has_timed_out(capture_started_at, capture_status.last_received_at, now);
-        let stale_warning_new = capture_stale && !self.capture.stale_reported;
-        if capture_stale {
-            self.capture.recovery_warning_pending = true;
-            if stale_warning_new {
-                self.capture.stale_reported = true;
+            CapturePoll::Failed { error, history_end } => {
+                self.set_capture_available(false, now, history_end);
+                self.state.camera_connected = false;
                 self.set_warning(
                     super::WarningCategory::Camera,
-                    Some(CAMERA_STALE_WARNING.into()),
+                    Some(format!("camera capture failed: {error}")),
                 );
+                self.reset_motion();
+                self.publish_state();
+                return;
             }
-        } else if capture_status.last_received_at.is_some() {
-            self.capture.stale_reported = false;
-        }
-        let capture_available =
-            capture_status.connected && capture_status.last_received_at.is_some() && !capture_stale;
-        if !capture_available {
-            let unavailable_at = if capture_stale {
-                capture_status
-                    .last_received_at
-                    .unwrap_or(capture_started_at)
-            } else {
-                now
-            };
-            self.capture.unavailable_since.get_or_insert(unavailable_at);
-        }
-        self.set_capture_available(
-            capture_available,
-            now,
-            capture_loss_unix_time(now, capture_status.last_received_at),
-        );
-        if stale_warning_new {
-            self.publish_state();
-        }
-        if capture_stale {
-            // This only pauses accounting and reports stale capture. Do not
-            // replace the worker: joining one blocked in OpenCV may itself
-            // block indefinitely, so recovery is limited to that same worker.
-            self.capture.next_frame_at = now + Duration::from_millis(50);
-            return;
-        }
-        let Some(frame) = self.capture.take_latest() else {
-            self.capture.next_frame_at = now + Duration::from_millis(50);
-            return;
+            CapturePoll::Sample {
+                available,
+                stale,
+                stale_warning_new,
+                history_end,
+                frame,
+            } => {
+                self.set_capture_available(available, now, history_end);
+                if stale_warning_new {
+                    self.set_warning(
+                        super::WarningCategory::Camera,
+                        Some(CAMERA_STALE_WARNING.into()),
+                    );
+                    self.publish_state();
+                }
+                if stale {
+                    // Do not replace a worker blocked inside OpenCV: dropping
+                    // it joins the thread and may itself block indefinitely.
+                    return;
+                }
+                let Some(frame) = frame else {
+                    return;
+                };
+                frame
+            }
         };
-        self.capture.next_frame_at =
-            now + Duration::from_secs_f64(1.0 / f64::from(self.config.camera.processing_fps));
         if self.state.position.is_none() {
             return;
         }
         let analysis_started = Instant::now();
+        let frame_interval = self.capture.frame_processed_at(frame.received_at);
         match self.detection.process(
             &frame.image,
             frame.received_at,
@@ -474,11 +410,6 @@ impl Worker {
                 self.state.capture.last_analysis_duration = Some(analysis_started.elapsed());
                 self.state.capture.frames_processed =
                     self.state.capture.frames_processed.saturating_add(1);
-                let frame_interval = self
-                    .capture
-                    .last_processed_frame_at
-                    .map(|previous| frame.received_at.saturating_duration_since(previous));
-                self.capture.last_processed_frame_at = Some(frame.received_at);
                 self.apply_motion(observation, frame.received_at, frame_interval);
             }
             Err(error) => {
@@ -598,7 +529,7 @@ impl Worker {
     fn update_timer_pause(&mut self, now: Instant) -> bool {
         let activity_paused = !self.activity_is_eligible();
         let inactive = self.state.activity == super::ActivityStatus::Inactive;
-        let capture_paused = self.capture.unavailable_since.is_some();
+        let capture_paused = self.capture.unavailable_since().is_some();
         let paused = capture_paused || activity_paused;
         if paused == self.state.timer_paused {
             if paused && inactive {
@@ -611,7 +542,7 @@ impl Worker {
         self.state.timer_paused = paused;
         if paused {
             let paused_at = if capture_paused && !activity_paused {
-                self.capture.unavailable_since.unwrap_or(now)
+                self.capture.unavailable_since().unwrap_or(now)
             } else {
                 now
             };
@@ -679,7 +610,7 @@ impl Worker {
     fn set_capture_available(&mut self, available: bool, now: Instant, history_end: i64) {
         if self.state.camera_connected == available {
             if !available {
-                self.capture.unavailable_since.get_or_insert(now);
+                self.capture.mark_unavailable(now);
             }
             if self.update_timer_pause(now) {
                 self.publish_state();
@@ -688,15 +619,13 @@ impl Worker {
         }
 
         if available {
-            if let Some(unavailable_since) = self.capture.unavailable_since.take() {
-                let unavailable_for = now.saturating_duration_since(unavailable_since);
+            let recovery = self.capture.mark_available(now);
+            if let Some(unavailable_for) = recovery.unavailable_for {
                 self.sitting_reminder.pause_for(unavailable_for);
             }
             self.state.camera_connected = true;
-            if self.capture.recovery_warning_pending {
-                self.capture.recovery_warning_active = true;
+            if recovery.missed_movement {
                 self.set_camera_missed_movement(true);
-                self.capture.recovery_warning_pending = false;
             }
             self.set_warning(super::WarningCategory::Camera, None);
             self.update_timer_pause(now);
@@ -704,22 +633,19 @@ impl Worker {
                 self.start_history_session(position, unix_now());
             }
         } else {
-            if self.state.camera_connected {
-                self.capture.recovery_warning_pending = true;
-            }
+            self.capture
+                .mark_disconnected(self.state.camera_connected, now);
             self.end_history_session(history_end);
             self.state.camera_connected = false;
-            self.capture.unavailable_since.get_or_insert(now);
             self.update_timer_pause(now);
         }
         self.publish_state();
     }
 
     fn acknowledge_capture_recovery_warning(&mut self) {
-        if !self.capture.recovery_warning_active {
+        if !self.capture.acknowledge_recovery_warning() {
             return;
         }
-        self.capture.recovery_warning_active = false;
         self.set_camera_missed_movement(false);
     }
 
@@ -945,7 +871,7 @@ impl Worker {
         self.state.latest_motion = None;
         self.state.motion_status = MotionStatus::Observing;
         self.state.transition_progress = crate::domain::TransitionProgress::default();
-        self.capture.last_processed_frame_at = None;
+        self.capture.reset_frame_baseline();
     }
 
     fn clear_sitting_reminder(&mut self) -> bool {
@@ -956,7 +882,7 @@ impl Worker {
         let update = self.sitting_reminder.update(
             &mut self.state,
             now,
-            self.capture.unavailable_since.is_some(),
+            self.capture.unavailable_since().is_some(),
             self.config.user.sitting_reminder_minutes,
             self.config.user.sitting_reminder_snooze_minutes,
         );
