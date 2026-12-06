@@ -24,16 +24,16 @@ use crate::{
     config::AppConfig,
     domain::{DeskPosition, MotionStatus},
     history::{DailySummary, StandingGoalAchievement},
-    osal::camera::CameraDevice,
-    runtime::{
-        HistoryLoadError, HistorySnapshot, MonitorRuntime, MonitorState, RuntimeEvent,
+    monitor::{
+        HistoryLoadError, HistorySnapshot, MonitorService, MonitorState, RuntimeEvent,
         WarningCategory, commands::RuntimeCommand,
     },
+    osal::camera::CameraDevice,
 };
 
 use super::history::HistoryStatus;
 
-pub fn run(mut runtime: MonitorRuntime, config: AppConfig) -> io::Result<()> {
+pub fn run(mut runtime: MonitorService, config: AppConfig) -> io::Result<()> {
     let mut terminal = TerminalSession::enter()?;
     let mut app = App::new(config);
     runtime
@@ -214,7 +214,7 @@ impl App {
         }
     }
 
-    fn handle_runtime_event(&mut self, event: RuntimeEvent, runtime: &MonitorRuntime) {
+    fn handle_runtime_event(&mut self, event: RuntimeEvent, runtime: &MonitorService) {
         match event {
             RuntimeEvent::CamerasDiscovered(discovery) => {
                 self.cameras = discovery.devices;
@@ -378,7 +378,7 @@ impl App {
     fn handle_goal_achieved(
         &mut self,
         achievement: StandingGoalAchievement,
-        runtime: &MonitorRuntime,
+        runtime: &MonitorService,
     ) {
         self.goal_achievements.retain(|existing| {
             existing.date != achievement.date || existing.goal_minutes != achievement.goal_minutes
@@ -413,7 +413,7 @@ impl App {
         })
     }
 
-    fn handle_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
+    fn handle_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
         if (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
             || key.code == KeyCode::Char('q')
         {
@@ -451,7 +451,7 @@ impl App {
         }
     }
 
-    fn handle_camera_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
+    fn handle_camera_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
         match key.code {
             KeyCode::Up if !self.cameras.is_empty() => {
                 self.selected_camera = self.selected_camera.saturating_sub(1);
@@ -472,7 +472,7 @@ impl App {
         }
     }
 
-    fn handle_position_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
+    fn handle_position_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
         match key.code {
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
                 self.selected_position = self.selected_position.opposite();
@@ -485,7 +485,7 @@ impl App {
         }
     }
 
-    fn handle_dashboard_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
+    fn handle_dashboard_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
         match key.code {
             KeyCode::Char('h') => {
                 self.screen = Screen::History;
@@ -507,7 +507,7 @@ impl App {
         }
     }
 
-    fn handle_history_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
+    fn handle_history_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
         if self.clear_history_confirmation {
             match key.code {
                 KeyCode::Char('y') => {
@@ -536,7 +536,7 @@ impl App {
         }
     }
 
-    fn request_history(&mut self, runtime: &MonitorRuntime) {
+    fn request_history(&mut self, runtime: &MonitorService) {
         let selected = (self.screen == Screen::History)
             .then(|| self.history_dates.get(self.history_selected).copied())
             .flatten();
@@ -544,7 +544,7 @@ impl App {
         self.last_history_request = Instant::now();
     }
 
-    fn load_selected_history(&mut self, runtime: &MonitorRuntime) {
+    fn load_selected_history(&mut self, runtime: &MonitorService) {
         let selected = self.history_dates.get(self.history_selected).copied();
         let _ = runtime.send(RuntimeCommand::LoadHistory(selected));
         self.last_history_request = Instant::now();
@@ -595,7 +595,7 @@ impl App {
         self.screen = Screen::Config;
     }
 
-    fn handle_config_key(&mut self, key: KeyEvent, runtime: &MonitorRuntime) {
+    fn handle_config_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
         if self.pending_config.is_some() {
             return;
         }
@@ -789,7 +789,7 @@ impl App {
         }
     }
 
-    fn save_config(&mut self, runtime: &MonitorRuntime) {
+    fn save_config(&mut self, runtime: &MonitorService) {
         if self.pending_config.is_some() {
             return;
         }
@@ -806,7 +806,7 @@ impl App {
 
     fn send_config_request(
         &mut self,
-        runtime: &MonitorRuntime,
+        runtime: &MonitorService,
         submitted: AppConfig,
         purpose: ConfigRequestPurpose,
     ) -> bool {
@@ -851,7 +851,7 @@ impl App {
         self.screen = Screen::Dashboard;
     }
 
-    fn select_camera(&mut self, index: i32, runtime: &MonitorRuntime) {
+    fn select_camera(&mut self, index: i32, runtime: &MonitorService) {
         if self.pending_config.is_some() {
             return;
         }
@@ -1271,7 +1271,7 @@ mod tests {
     fn settings_edits_cancellation_and_repeat_saves_are_locked_while_pending() {
         let path =
             std::env::temp_dir().join(format!("deskeye-settings-lock-{}.toml", std::process::id()));
-        let mut runtime = MonitorRuntime::start(
+        let mut runtime = MonitorService::start(
             AppConfig::default(),
             crate::config::ConfigStore::new(path.clone()),
         )

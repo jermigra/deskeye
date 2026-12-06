@@ -12,7 +12,7 @@ use ratatui::{
 use crate::{
     detection::MotionReason,
     domain::{MotionDirection, MotionObservation, MotionStatus, TransitionReason},
-    runtime::{MonitorState, OBSERVATION_HISTORY_WINDOW},
+    monitor::{MonitorState, OBSERVATION_HISTORY_WINDOW},
 };
 
 use super::theme;
@@ -726,7 +726,7 @@ mod tests {
         domain::{
             MotionDirection, MotionObservation, MotionStatus, TransitionProgress, TransitionReason,
         },
-        runtime::{CaptureDiagnostics, MonitorState, ObservationSample},
+        monitor::{CaptureDiagnostics, MonitorState, ObservationSample},
     };
 
     fn state() -> MonitorState {

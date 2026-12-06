@@ -2,8 +2,8 @@
 
 use std::{io, sync::mpsc::Sender};
 
+use crate::monitor::commands::RuntimeCommand;
 use crate::osal::notifications::{NotificationAction, Notifier, ReminderNotification};
-use crate::runtime::commands::RuntimeCommand;
 
 pub fn default_notifier() -> Box<dyn Notifier> {
     crate::osal::notifier()
