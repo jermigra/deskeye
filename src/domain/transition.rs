@@ -75,6 +75,14 @@ enum EvidenceKind {
     Insufficient,
 }
 
+#[derive(Clone, Copy)]
+struct ObservationContext {
+    previous_evidence: Option<EvidenceKind>,
+    elapsed: Duration,
+    uncertain_started_at: Option<Instant>,
+    uncertain_duration: Option<Duration>,
+}
+
 /// Requires sustained directional motion followed by further confirmation.
 /// Confirmation can come from continued motion in the same direction or from
 /// stability. Instants are injected so the state machine is deterministic in tests.
@@ -167,13 +175,18 @@ impl TransitionDetector {
             self.reset();
         }
         let previous_at = self.last_observation_at;
-        let mut previous_evidence = self.last_evidence;
         let elapsed = previous_at
             .map(|previous| at.saturating_duration_since(previous))
             .unwrap_or_default();
         let uncertain_started_at = self.uncertain_started_at;
         let uncertain_duration =
             uncertain_started_at.map(|started| at.saturating_duration_since(started));
+        let mut context = ObservationContext {
+            previous_evidence: self.last_evidence,
+            elapsed,
+            uncertain_started_at,
+            uncertain_duration,
+        };
         self.last_reason = None;
         // Opposing direction must persist in real time before it reverses the
         // candidate. Uncertain or same-direction evidence cancels that timer.
@@ -182,135 +195,158 @@ impl TransitionDetector {
         {
             self.opposite_direction = None;
             self.opposite_elapsed = Duration::ZERO;
-            previous_evidence = Some(EvidenceKind::Insufficient);
+            context.previous_evidence = Some(EvidenceKind::Insufficient);
         }
         match observation {
             MotionObservation::Direction(direction) => {
-                if self.uncertain_started_at.is_some_and(|started| {
-                    at.saturating_duration_since(started) > UNCERTAIN_GRACE_PERIOD
-                }) {
-                    self.reset();
-                    self.last_reason = Some(TransitionReason::UncertainGapReset);
+                self.observe_direction(direction, at, current, context)
+            }
+            MotionObservation::Stable => self.observe_stable(at, current, context),
+            MotionObservation::Insufficient => self.observe_insufficient(at),
+        }
+    }
+
+    fn observe_direction(
+        &mut self,
+        direction: MotionDirection,
+        at: Instant,
+        current: DeskPosition,
+        mut context: ObservationContext,
+    ) -> Option<Transition> {
+        if self
+            .uncertain_started_at
+            .is_some_and(|started| at.saturating_duration_since(started) > UNCERTAIN_GRACE_PERIOD)
+        {
+            self.reset();
+            self.last_reason = Some(TransitionReason::UncertainGapReset);
+        }
+        self.uncertain_started_at = None;
+
+        if self.direction == Some(direction) && self.opposite_direction.is_some() {
+            self.opposite_direction = None;
+            self.opposite_elapsed = Duration::ZERO;
+            context.previous_evidence = Some(EvidenceKind::Insufficient);
+        } else if self.direction.is_some_and(|current| current != direction) {
+            if self.opposite_direction == Some(direction) {
+                if context.previous_evidence == Some(EvidenceKind::OppositeDirection) {
+                    self.opposite_elapsed = self.opposite_elapsed.saturating_add(context.elapsed);
                 }
-                self.uncertain_started_at = None;
-                if self.direction == Some(direction) && self.opposite_direction.is_some() {
+                if self.opposite_elapsed >= DIRECTION_REVERSAL_CONFIRMATION {
+                    self.last_reason = Some(TransitionReason::DirectionReversed);
+                    self.direction = Some(direction);
                     self.opposite_direction = None;
                     self.opposite_elapsed = Duration::ZERO;
-                    previous_evidence = Some(EvidenceKind::Insufficient);
-                } else if self.direction.is_some_and(|current| current != direction) {
-                    if self.opposite_direction == Some(direction) {
-                        if previous_evidence == Some(EvidenceKind::OppositeDirection) {
-                            self.opposite_elapsed = self.opposite_elapsed.saturating_add(elapsed);
-                        }
-                        if self.opposite_elapsed >= DIRECTION_REVERSAL_CONFIRMATION {
-                            self.last_reason = Some(TransitionReason::DirectionReversed);
-                            self.direction = Some(direction);
-                            self.opposite_direction = None;
-                            self.opposite_elapsed = Duration::ZERO;
-                            self.motion_elapsed = Duration::ZERO;
-                            self.stability_elapsed = Duration::ZERO;
-                            self.stable_elapsed = Duration::ZERO;
-                            self.last_stable_at = None;
-                            previous_evidence = Some(EvidenceKind::Insufficient);
-                        } else {
-                            self.last_observation_at = Some(at);
-                            self.last_evidence = Some(EvidenceKind::OppositeDirection);
-                            return None;
-                        }
-                    } else {
-                        self.opposite_direction = Some(direction);
-                        self.opposite_elapsed = Duration::ZERO;
-                        self.last_observation_at = Some(at);
-                        self.last_evidence = Some(EvidenceKind::OppositeDirection);
-                        return None;
-                    }
-                } else if self.direction.is_none() {
-                    self.last_reason = Some(TransitionReason::DirectionStarted);
-                    self.direction = Some(direction);
-                }
-                match previous_evidence {
-                    Some(EvidenceKind::Direction) => self.add_directional_time(elapsed),
-                    Some(EvidenceKind::Stable) => self.add_confirmation_time(elapsed),
-                    _ => {}
-                }
-                self.stability_started_at = None;
-                self.last_stable_at = None;
-                self.stable_elapsed = Duration::ZERO;
-                if self.stability_elapsed > Duration::ZERO {
-                    self.stability_started_at = Some(at);
-                }
-                self.last_observation_at = Some(at);
-                self.last_evidence = Some(EvidenceKind::Direction);
-                self.confirm_if_ready(direction, at, current)
-            }
-            MotionObservation::Stable => {
-                let Some(direction) = self.direction else {
+                    self.motion_elapsed = Duration::ZERO;
+                    self.stability_elapsed = Duration::ZERO;
+                    self.stable_elapsed = Duration::ZERO;
+                    self.last_stable_at = None;
+                    context.previous_evidence = Some(EvidenceKind::Insufficient);
+                } else {
                     self.last_observation_at = Some(at);
-                    self.last_evidence = Some(EvidenceKind::Stable);
+                    self.last_evidence = Some(EvidenceKind::OppositeDirection);
                     return None;
-                };
-                self.uncertain_started_at = None;
-                match previous_evidence {
-                    Some(EvidenceKind::Direction) => {
-                        self.add_directional_time(elapsed);
-                    }
-                    Some(EvidenceKind::Stable) => {
-                        self.stable_elapsed = self.stable_elapsed.saturating_add(elapsed);
-                        self.add_confirmation_time(elapsed);
-                    }
-                    Some(EvidenceKind::Insufficient)
-                        if uncertain_duration
-                            .is_some_and(|duration| duration <= UNCERTAIN_GRACE_PERIOD) =>
-                    {
-                        // Brief weak frames are common at low frame rates. Bridge
-                        // the gap so stability does not need to restart from zero;
-                        // gaps beyond the grace period still discard the candidate.
-                        if let (Some(last_stable_at), Some(uncertain_started_at)) =
-                            (self.last_stable_at, uncertain_started_at)
-                        {
-                            // Preserve only the stable evidence before the gap;
-                            // the uncertain interval itself must not advance the timer.
-                            let bridged =
-                                uncertain_started_at.saturating_duration_since(last_stable_at);
-                            self.stable_elapsed = self.stable_elapsed.saturating_add(bridged);
-                            self.add_confirmation_time(bridged);
-                        }
-                    }
-                    Some(EvidenceKind::Insufficient)
-                    | Some(EvidenceKind::OppositeDirection)
-                    | None => {}
                 }
-                if self.stability_started_at.is_none() {
-                    self.stability_started_at = Some(at);
-                    self.last_reason = Some(TransitionReason::StabilityStarted);
-                }
-                self.last_stable_at = Some(at);
+            } else {
+                self.opposite_direction = Some(direction);
+                self.opposite_elapsed = Duration::ZERO;
                 self.last_observation_at = Some(at);
-                self.last_evidence = Some(EvidenceKind::Stable);
-                if self.stable_elapsed >= self.stability_duration
-                    && self.motion_elapsed < self.minimum_motion
+                self.last_evidence = Some(EvidenceKind::OppositeDirection);
+                return None;
+            }
+        } else if self.direction.is_none() {
+            self.last_reason = Some(TransitionReason::DirectionStarted);
+            self.direction = Some(direction);
+        }
+
+        self.account_previous_evidence(context.previous_evidence, context.elapsed);
+        self.stability_started_at = None;
+        self.last_stable_at = None;
+        self.stable_elapsed = Duration::ZERO;
+        if self.stability_elapsed > Duration::ZERO {
+            self.stability_started_at = Some(at);
+        }
+        self.last_observation_at = Some(at);
+        self.last_evidence = Some(EvidenceKind::Direction);
+        self.confirm_if_ready(direction, at, current)
+    }
+
+    fn observe_stable(
+        &mut self,
+        at: Instant,
+        current: DeskPosition,
+        context: ObservationContext,
+    ) -> Option<Transition> {
+        let Some(direction) = self.direction else {
+            self.last_observation_at = Some(at);
+            self.last_evidence = Some(EvidenceKind::Stable);
+            return None;
+        };
+        self.uncertain_started_at = None;
+        match context.previous_evidence {
+            Some(EvidenceKind::Direction) => self.add_directional_time(context.elapsed),
+            Some(EvidenceKind::Stable) => {
+                self.stable_elapsed = self.stable_elapsed.saturating_add(context.elapsed);
+                self.add_confirmation_time(context.elapsed);
+            }
+            Some(EvidenceKind::Insufficient)
+                if context
+                    .uncertain_duration
+                    .is_some_and(|duration| duration <= UNCERTAIN_GRACE_PERIOD) =>
+            {
+                // Brief weak frames are common at low frame rates. Bridge only
+                // the stable evidence on either side; the gap itself earns none.
+                if let (Some(last_stable_at), Some(uncertain_started_at)) =
+                    (self.last_stable_at, context.uncertain_started_at)
                 {
-                    self.reset();
-                    self.last_reason = Some(TransitionReason::MotionTooShort);
-                    return None;
+                    let bridged = uncertain_started_at.saturating_duration_since(last_stable_at);
+                    self.stable_elapsed = self.stable_elapsed.saturating_add(bridged);
+                    self.add_confirmation_time(bridged);
                 }
-                self.confirm_if_ready(direction, at, current)
             }
-            MotionObservation::Insufficient => {
-                // A weak frame neither counts as motion nor as stability. Retain
-                // a candidate across short gaps but restart stability timing.
-                if self.direction.is_some() {
-                    let started = *self.uncertain_started_at.get_or_insert(at);
-                    self.last_reason = Some(TransitionReason::UncertainEvidence);
-                    if at.saturating_duration_since(started) > UNCERTAIN_GRACE_PERIOD {
-                        self.reset();
-                        self.last_reason = Some(TransitionReason::UncertainGapReset);
-                    }
-                }
-                self.last_observation_at = Some(at);
-                self.last_evidence = Some(EvidenceKind::Insufficient);
-                None
+            Some(EvidenceKind::Insufficient) | Some(EvidenceKind::OppositeDirection) | None => {}
+        }
+        if self.stability_started_at.is_none() {
+            self.stability_started_at = Some(at);
+            self.last_reason = Some(TransitionReason::StabilityStarted);
+        }
+        self.last_stable_at = Some(at);
+        self.last_observation_at = Some(at);
+        self.last_evidence = Some(EvidenceKind::Stable);
+        if self.stable_elapsed >= self.stability_duration
+            && self.motion_elapsed < self.minimum_motion
+        {
+            self.reset();
+            self.last_reason = Some(TransitionReason::MotionTooShort);
+            return None;
+        }
+        self.confirm_if_ready(direction, at, current)
+    }
+
+    fn observe_insufficient(&mut self, at: Instant) -> Option<Transition> {
+        // Weak evidence neither advances motion nor stability. Retain a
+        // candidate across short gaps, then discard it after the grace period.
+        if self.direction.is_some() {
+            let started = *self.uncertain_started_at.get_or_insert(at);
+            self.last_reason = Some(TransitionReason::UncertainEvidence);
+            if at.saturating_duration_since(started) > UNCERTAIN_GRACE_PERIOD {
+                self.reset();
+                self.last_reason = Some(TransitionReason::UncertainGapReset);
             }
+        }
+        self.last_observation_at = Some(at);
+        self.last_evidence = Some(EvidenceKind::Insufficient);
+        None
+    }
+
+    fn account_previous_evidence(
+        &mut self,
+        previous_evidence: Option<EvidenceKind>,
+        elapsed: Duration,
+    ) {
+        match previous_evidence {
+            Some(EvidenceKind::Direction) => self.add_directional_time(elapsed),
+            Some(EvidenceKind::Stable) => self.add_confirmation_time(elapsed),
+            _ => {}
         }
     }
 
