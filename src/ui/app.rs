@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io,
-    sync::mpsc::TryRecvError,
+    sync::mpsc::{Sender, TryRecvError},
     time::{Duration, Instant},
 };
 
@@ -449,7 +449,7 @@ impl App {
             Screen::Dashboard => self.handle_dashboard_key(key, runtime),
             Screen::Diagnostics => self.handle_diagnostics_key(key),
             Screen::History => self.handle_history_key(key, runtime),
-            Screen::Config => self.handle_config_key(key, runtime),
+            Screen::Config => self.handle_config_key(key, &runtime.command_sender()),
         }
     }
 
@@ -599,7 +599,7 @@ impl App {
         self.screen = Screen::Config;
     }
 
-    fn handle_config_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
+    fn handle_config_key(&mut self, key: KeyEvent, commands: &Sender<RuntimeCommand>) {
         if self.pending_config.is_some() {
             return;
         }
@@ -632,7 +632,7 @@ impl App {
                 self.settings_row = (self.settings_row + 1).min(self.settings_tab.count() - 1);
                 self.discard_confirmation = false;
             }
-            KeyCode::Char('s') => self.save_config(runtime),
+            KeyCode::Char('s') => self.save_config(commands),
             KeyCode::Esc => self.cancel_config(),
             KeyCode::Enter => {
                 if self.settings_tab == SettingsTab::Camera && self.settings_row == 0 {
@@ -793,7 +793,7 @@ impl App {
         }
     }
 
-    fn save_config(&mut self, runtime: &MonitorService) {
+    fn save_config(&mut self, commands: &Sender<RuntimeCommand>) {
         if self.pending_config.is_some() {
             return;
         }
@@ -801,7 +801,7 @@ impl App {
             return;
         };
         let submitted = draft.clone();
-        if self.send_config_request(runtime, submitted, ConfigRequestPurpose::Settings) {
+        if self.send_config_request(commands, submitted, ConfigRequestPurpose::Settings) {
             self.message = Some("Saving and applying settings…".into());
         } else {
             self.error = Some("Monitor runtime stopped".into());
@@ -810,7 +810,7 @@ impl App {
 
     fn send_config_request(
         &mut self,
-        runtime: &MonitorService,
+        commands: &Sender<RuntimeCommand>,
         submitted: AppConfig,
         purpose: ConfigRequestPurpose,
     ) -> bool {
@@ -818,7 +818,7 @@ impl App {
             return false;
         }
         let request_id = self.next_config_request_id;
-        if runtime
+        if commands
             .send(RuntimeCommand::ApplyConfig {
                 request_id,
                 config: submitted.clone(),
@@ -861,7 +861,11 @@ impl App {
         }
         let mut submitted = self.config.clone();
         submitted.camera.device_index = Some(index);
-        if self.send_config_request(runtime, submitted, ConfigRequestPurpose::CameraSelection) {
+        if self.send_config_request(
+            &runtime.command_sender(),
+            submitted,
+            ConfigRequestPurpose::CameraSelection,
+        ) {
             self.error = None;
         } else {
             self.error = Some("Monitor runtime stopped".into());
@@ -1258,6 +1262,7 @@ impl Drop for TerminalSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     #[test]
     fn setting_steps_are_clamped_to_valid_ranges() {
@@ -1274,13 +1279,7 @@ mod tests {
 
     #[test]
     fn settings_edits_cancellation_and_repeat_saves_are_locked_while_pending() {
-        let path =
-            std::env::temp_dir().join(format!("deskeye-settings-lock-{}.toml", std::process::id()));
-        let mut runtime = MonitorService::start(
-            AppConfig::default(),
-            crate::config::ConfigStore::new(path.clone()),
-        )
-        .unwrap();
+        let (commands, received) = mpsc::channel();
         let mut app = App::new(AppConfig::default());
         app.screen = Screen::Config;
         let submitted = app.config.clone();
@@ -1296,22 +1295,23 @@ mod tests {
 
         app.handle_config_key(
             KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE),
-            &runtime,
+            &commands,
         );
         app.handle_config_key(
             KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
-            &runtime,
+            &commands,
         );
-        app.save_config(&runtime);
+        app.save_config(&commands);
         app.cancel_config();
 
         assert_eq!(app.settings_draft.as_ref(), Some(&app.config));
         assert_eq!(app.pending_config.as_ref().unwrap().request_id, 8);
         assert_eq!(app.next_config_request_id, 9);
         assert_eq!(app.screen, Screen::Config);
-        runtime.stop();
-        assert!(!path.exists(), "locked repeated save reached the runtime");
-        let _ = std::fs::remove_file(path);
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
     }
 
     #[test]
