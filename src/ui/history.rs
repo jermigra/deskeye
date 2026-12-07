@@ -244,7 +244,7 @@ fn render_day_list(
         return;
     }
 
-    let show_percentage = table_area.width >= 60;
+    let show_percentage = table_area.width >= 83;
     let visible_rows = usize::from(table_area.height.saturating_sub(1));
     let last_first = dates.len().saturating_sub(visible_rows);
     let preferred_first = selected.saturating_sub(visible_rows.saturating_sub(1) / 2);
@@ -267,22 +267,10 @@ fn render_day_list(
             } else {
                 Style::default().fg(COLOR_TEXT)
             };
-            let achieved = goal_achievements
-                .iter()
-                .any(|achievement| achievement.date == *date);
-            let mut date_spans = vec![Span::styled(
+            let date_cell = Cell::from(Line::from(vec![Span::styled(
                 format!("{marker}{}", date.format(date_format)),
                 date_style,
-            )];
-            if achieved {
-                date_spans.push(Span::styled(
-                    " ✓",
-                    Style::default()
-                        .fg(COLOR_GREEN)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            let date_cell = Cell::from(Line::from(date_spans));
+            )]));
             let sitting =
                 summary.map_or_else(|| "—".into(), |item| format_duration(item.sitting_seconds));
             let standing =
@@ -298,6 +286,7 @@ fn render_day_list(
                     .map_or_else(|| "—".into(), |value| format!("{value}%"));
                 cells.push(Cell::from(percentage).style(Style::default().fg(COLOR_MUTED)));
             }
+            cells.push(goal_achievement_cell(goal_achievements, *date));
             Row::new(cells).style(if index == selected {
                 Style::default().bg(SELECTED_ROW_BACKGROUND)
             } else {
@@ -311,18 +300,27 @@ fn render_day_list(
             Constraint::Length(15),
             Constraint::Length(15),
             Constraint::Length(15),
+            Constraint::Length(16),
         ]
-    } else {
+    } else if table_area.width >= 57 {
         vec![
             Constraint::Min(11),
             Constraint::Length(12),
             Constraint::Length(13),
+            Constraint::Length(15),
+        ]
+    } else {
+        vec![
+            Constraint::Min(9),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(12),
         ]
     };
     let headers = if show_percentage {
-        Row::new(["Date", "Sitting", "Standing", "Standing %"])
+        Row::new(["Date", "Sitting", "Standing", "Standing %", "Goal"])
     } else {
-        Row::new(["Date", "Sitting", "Standing"])
+        Row::new(["Date", "Sitting", "Standing", "Goal"])
     }
     .style(
         Style::default()
@@ -333,6 +331,46 @@ fn render_day_list(
         Table::new(rows, widths).header(headers).column_spacing(2),
         table_area,
     );
+}
+
+fn goal_achievement_cell(
+    achievements: &[StandingGoalAchievement],
+    date: NaiveDate,
+) -> Cell<'static> {
+    let mut count = 0usize;
+    let mut highest_goal = 0u64;
+    for achievement in achievements
+        .iter()
+        .filter(|achievement| achievement.date == date)
+    {
+        count = count.saturating_add(1);
+        highest_goal = highest_goal.max(achievement.goal_minutes);
+    }
+    if count == 0 {
+        return Cell::from("—").style(Style::default().fg(COLOR_MUTED));
+    }
+
+    let mut spans = vec![
+        Span::styled(
+            "★ ",
+            Style::default()
+                .fg(COLOR_AMBER)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("{highest_goal}m"),
+            Style::default()
+                .fg(COLOR_GREEN)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if count > 1 {
+        spans.push(Span::styled(
+            format!(" +{}", count - 1),
+            Style::default().fg(COLOR_MUTED),
+        ));
+    }
+    Cell::from(Line::from(spans))
 }
 
 fn render_selected_day(
@@ -496,7 +534,7 @@ fn render_goal_achievements(
     render_text(
         frame,
         area,
-        &format!("✓ GOAL ACHIEVED · {details}"),
+        &format!("★ GOAL ACHIEVED · {details}"),
         Style::default()
             .fg(COLOR_GREEN)
             .add_modifier(Modifier::BOLD),
@@ -525,7 +563,7 @@ fn render_averages_with_achievements(
     );
     let goal = achievements
         .iter()
-        .map(|achievement| format!("✓ {}m goal", achievement.goal_minutes))
+        .map(|achievement| format!("★ {}m goal", achievement.goal_minutes))
         .collect::<Vec<_>>()
         .join(" · ");
     frame.render_widget(
@@ -631,14 +669,8 @@ mod tests {
     use crate::monitor::SubsystemWarnings;
     use ratatui::{Terminal, backend::TestBackend};
 
-    #[test]
-    fn history_marks_days_with_saved_goal_achievements_and_shows_the_target() {
+    fn render_history(width: u16, goal_achievements: &[StandingGoalAchievement]) -> Vec<String> {
         let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
-        let achievement = StandingGoalAchievement {
-            date,
-            goal_minutes: 60,
-            achieved_at_unix: 1_767_360_000,
-        };
         let summary = DailySummary {
             date,
             standing_seconds: 3_600,
@@ -646,7 +678,7 @@ mod tests {
         };
         let status = HistoryStatus::Available;
         let warnings = SubsystemWarnings::default();
-        let backend = TestBackend::new(100, 24);
+        let backend = TestBackend::new(width, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
@@ -661,21 +693,91 @@ mod tests {
                         clear_confirmation: false,
                         status: &status,
                         warnings: &warnings,
-                        goal_achievements: &[achievement],
+                        goal_achievements,
                     },
                 );
             })
             .unwrap();
         let area = terminal.backend().buffer().area;
-        let rendered = (area.top()..area.bottom())
+        (area.top()..area.bottom())
             .map(|y| {
                 (area.left()..area.right())
                     .map(|x| terminal.backend().buffer()[(x, y)].symbol())
                     .collect::<String>()
             })
-            .collect::<String>();
-        assert!(rendered.contains("✓"));
-        assert!(rendered.contains("GOAL ACHIEVED"));
-        assert!(rendered.contains("60m"));
+            .collect()
+    }
+
+    #[test]
+    fn history_renders_goal_achievements_in_their_own_column() {
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let achievement = StandingGoalAchievement {
+            date,
+            goal_minutes: 60,
+            achieved_at_unix: 1_767_360_000,
+        };
+        let lines = render_history(100, &[achievement]);
+        let header = lines
+            .iter()
+            .find(|line| line.contains("Date") && line.contains("Standing"))
+            .unwrap();
+        let day = lines
+            .iter()
+            .find(|line| line.contains("Fri, Jan 2") && line.contains("60m"))
+            .unwrap();
+        assert!(header.contains("Goal"));
+        assert!(header.contains("Standing %"));
+        assert!(day.contains("★ 60m"));
+        assert!(!day.contains("✓"));
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("★ GOAL ACHIEVED"));
+    }
+
+    #[test]
+    fn history_keeps_goal_column_visible_without_percentage_on_narrow_terminals() {
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let achievement = StandingGoalAchievement {
+            date,
+            goal_minutes: 60,
+            achieved_at_unix: 1_767_360_000,
+        };
+        let lines = render_history(52, &[achievement]);
+        let header = lines
+            .iter()
+            .find(|line| line.contains("Date") && line.contains("Standing"))
+            .unwrap();
+        let day = lines
+            .iter()
+            .find(|line| line.contains("Fri, Jan 2") && line.contains("60m"))
+            .unwrap();
+        assert!(header.contains("Goal"));
+        assert!(!header.contains("Standing %"));
+        assert!(day.contains("★ 60m"));
+    }
+
+    #[test]
+    fn history_shows_the_highest_target_and_count_for_multiple_achievements() {
+        let date = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        let achievements = [
+            StandingGoalAchievement {
+                date,
+                goal_minutes: 60,
+                achieved_at_unix: 1_767_360_000,
+            },
+            StandingGoalAchievement {
+                date,
+                goal_minutes: 90,
+                achieved_at_unix: 1_767_361_800,
+            },
+        ];
+        let lines = render_history(100, &achievements);
+        let day = lines
+            .iter()
+            .find(|line| line.contains("Fri, Jan 2") && line.contains("90m"))
+            .unwrap();
+        assert!(day.contains("★ 90m +1"));
+        let rendered = lines.join("\n");
+        assert!(rendered.contains("60m ·"));
+        assert!(rendered.contains("90m ·"));
     }
 }
