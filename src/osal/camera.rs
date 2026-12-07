@@ -46,6 +46,7 @@ pub struct CameraCaptureStatus {
     pub received_frames: u64,
     pub replaced_frames: u64,
     pub last_received_at: Option<Instant>,
-    pub measured_interval: Option<Duration>,
+    /// Frame receipts per second over a recent time window.
+    pub measured_fps: Option<f64>,
     pub last_read_duration: Option<Duration>,
 }

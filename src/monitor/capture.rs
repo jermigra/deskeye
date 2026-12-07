@@ -204,7 +204,7 @@ impl CaptureSupervisor {
         diagnostics.frames_received = status.received_frames;
         diagnostics.dropped_frame_updates = status.replaced_frames;
         diagnostics.last_frame_received_at = status.last_received_at;
-        diagnostics.measured_frame_interval = status.measured_interval;
+        diagnostics.measured_fps = status.measured_fps;
         diagnostics.frame_dimensions = status.dimensions;
         diagnostics.last_read_duration = status.last_read_duration;
     }

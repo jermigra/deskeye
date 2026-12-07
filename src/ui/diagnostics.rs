@@ -167,9 +167,8 @@ fn render_capture(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, now: 
         .map(|(width, height)| format!("{width}×{height}"))
         .unwrap_or_else(|| "—".to_owned());
     let measured_fps = capture
-        .measured_frame_interval
-        .filter(|interval| !interval.is_zero())
-        .map(|interval| format!("{:.1}", 1.0 / interval.as_secs_f64()))
+        .measured_fps
+        .map(|fps| format!("{fps:.1}"))
         .unwrap_or_else(|| "—".to_owned());
     render_line(
         frame,
@@ -231,9 +230,8 @@ fn render_status(frame: &mut Frame<'_>, area: Rect, state: &MonitorState) {
     };
     let fps = state
         .capture
-        .measured_frame_interval
-        .filter(|interval| !interval.is_zero())
-        .map(|interval| format!("{:.1} FPS", 1.0 / interval.as_secs_f64()))
+        .measured_fps
+        .map(|fps| format!("{fps:.1} FPS"))
         .unwrap_or_else(|| "— FPS".to_owned());
     let activity = if let Some(direction) = state.transition_progress.candidate_direction {
         if !state.transition_progress.stability_elapsed.is_zero() {
@@ -850,7 +848,7 @@ mod tests {
             latest_motion: Some(evidence),
             capture: CaptureDiagnostics {
                 configured_fps: 2,
-                measured_frame_interval: Some(Duration::from_millis(500)),
+                measured_fps: Some(2.0),
                 last_frame_received_at: Some(now - Duration::from_millis(500)),
                 frame_dimensions: Some((1280, 720)),
                 last_read_duration: Some(Duration::from_millis(4)),
