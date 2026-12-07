@@ -73,7 +73,7 @@ fn state_with_samples(now: Instant) -> MonitorState {
         camera_connected: true,
         capture: deskeye::monitor::CaptureDiagnostics {
             configured_fps: 2,
-            measured_frame_interval: Some(Duration::from_millis(500)),
+            measured_fps: Some(2.0),
             last_frame_received_at: Some(now - Duration::from_millis(400)),
             frame_dimensions: Some((1280, 720)),
             last_read_duration: Some(Duration::from_millis(4)),

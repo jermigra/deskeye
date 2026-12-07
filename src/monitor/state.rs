@@ -106,8 +106,8 @@ pub struct MonitorState {
 #[derive(Clone, Debug)]
 pub struct CaptureDiagnostics {
     pub configured_fps: u32,
-    /// Interval between frames received by DeskEye, not sensor exposure times.
-    pub measured_frame_interval: Option<Duration>,
+    /// Recent frame receipts per second, not sensor exposure rate.
+    pub measured_fps: Option<f64>,
     pub last_frame_received_at: Option<Instant>,
     pub frame_dimensions: Option<(i32, i32)>,
     pub last_read_duration: Option<Duration>,
@@ -124,7 +124,7 @@ impl Default for CaptureDiagnostics {
     fn default() -> Self {
         Self {
             configured_fps: 2,
-            measured_frame_interval: None,
+            measured_fps: None,
             last_frame_received_at: None,
             frame_dimensions: None,
             last_read_duration: None,

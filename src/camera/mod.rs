@@ -1,15 +1,20 @@
 //! Shared camera capture orchestration.
 
 use std::{
+    collections::VecDeque,
     io,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use crate::osal::camera::{CameraBackend, CameraCaptureStatus, CapturedFrame};
+
+const FPS_MEASUREMENT_WINDOW: Duration = Duration::from_secs(2);
+const FPS_MEASUREMENT_MIN_SPAN: Duration = Duration::from_secs(1);
 
 /// Continuously drains the camera and keeps only its newest frame.
 /// The camera is opened and owned entirely by the capture thread.
@@ -104,6 +109,7 @@ fn capture_loop(
         status.dimensions = Some(stream.dimensions());
     }
     let mut sequence = 0_u64;
+    let mut frame_rate = FrameRateEstimator::default();
     while !stop.load(Ordering::Acquire) {
         match stream.read() {
             Ok(mut frame) => {
@@ -113,10 +119,7 @@ fn capture_loop(
                 let read_duration = frame.read_duration;
                 let replaced = replace_latest(&latest, frame);
                 let mut status = lock(&status);
-                if let Some(previous) = status.last_received_at {
-                    status.measured_interval =
-                        Some(received_at.saturating_duration_since(previous));
-                }
+                status.measured_fps = frame_rate.record(received_at);
                 status.last_received_at = Some(received_at);
                 status.last_read_duration = Some(read_duration);
                 status.received_frames = status.received_frames.saturating_add(1);
@@ -134,6 +137,31 @@ fn capture_loop(
         }
     }
     lock(&status).running = false;
+}
+
+#[derive(Default)]
+struct FrameRateEstimator {
+    received_at: VecDeque<Instant>,
+}
+
+impl FrameRateEstimator {
+    fn record(&mut self, received_at: Instant) -> Option<f64> {
+        self.received_at.push_back(received_at);
+        while self.received_at.front().is_some_and(|oldest| {
+            received_at.saturating_duration_since(*oldest) > FPS_MEASUREMENT_WINDOW
+        }) {
+            self.received_at.pop_front();
+        }
+
+        let oldest = *self.received_at.front()?;
+        let elapsed = received_at.saturating_duration_since(oldest);
+        let intervals = self.received_at.len().saturating_sub(1);
+        if elapsed < FPS_MEASUREMENT_MIN_SPAN || intervals == 0 {
+            return None;
+        }
+
+        Some(intervals as f64 / elapsed.as_secs_f64())
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -257,13 +285,38 @@ mod tests {
         assert_eq!(status.dimensions, Some((640, 480)));
         assert_eq!(status.received_frames, 3);
         assert_eq!(status.replaced_frames, 2);
-        assert!(status.measured_interval.is_some());
+        assert_eq!(status.measured_fps, None);
         assert_eq!(status.last_read_duration, Some(Duration::from_millis(1)));
         assert_eq!(status.error.as_deref(), Some("fake read failure"));
         let frame = worker.take_latest().unwrap();
         assert_eq!(frame.sequence, 3);
         assert_eq!(Some(frame.received_at), status.last_received_at);
         assert!(worker.take_latest().is_none());
+    }
+
+    #[test]
+    fn frame_rate_estimator_smooths_bursty_receipts_over_its_window() {
+        let start = Instant::now();
+        let mut estimator = FrameRateEstimator::default();
+
+        for offset in [
+            Duration::ZERO,
+            Duration::from_micros(100),
+            Duration::from_micros(200),
+        ] {
+            assert_eq!(estimator.record(start + offset), None);
+        }
+        assert_eq!(estimator.record(start + Duration::from_secs(1)), Some(3.0));
+
+        for offset in [
+            Duration::from_millis(1500),
+            Duration::from_secs(2),
+            Duration::from_millis(2500),
+        ] {
+            let fps = estimator.record(start + offset).unwrap();
+            assert!(fps <= 3.0, "bursty samples inflated the rate to {fps}");
+        }
+        assert_eq!(estimator.record(start + Duration::from_secs(3)), Some(2.0));
     }
 
     #[test]
