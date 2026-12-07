@@ -52,9 +52,6 @@ impl HistoryStore {
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.execute_batch(
             "PRAGMA foreign_keys = ON;
-             CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
-             INSERT INTO schema_version(version)
-                 SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version);
              CREATE TABLE IF NOT EXISTS intervals (
                  id INTEGER PRIMARY KEY,
                  start_unix INTEGER NOT NULL,
@@ -63,27 +60,14 @@ impl HistoryStore {
                  is_open INTEGER NOT NULL DEFAULT 0,
                  CHECK(end_unix >= start_unix)
              );
-             CREATE INDEX IF NOT EXISTS intervals_by_start ON intervals(start_unix);",
+             CREATE INDEX IF NOT EXISTS intervals_by_start ON intervals(start_unix);
+             CREATE TABLE IF NOT EXISTS goal_achievements (
+                 date TEXT NOT NULL,
+                 goal_minutes INTEGER NOT NULL CHECK(goal_minutes > 0),
+                 achieved_at_unix INTEGER NOT NULL,
+                 PRIMARY KEY(date, goal_minutes)
+             );",
         )?;
-        let version: i64 =
-            connection.query_row("SELECT version FROM schema_version LIMIT 1", [], |row| {
-                row.get(0)
-            })?;
-        if version == 1 {
-            connection.execute_batch(
-                "BEGIN IMMEDIATE;
-                 CREATE TABLE goal_achievements (
-                     date TEXT NOT NULL,
-                     goal_minutes INTEGER NOT NULL CHECK(goal_minutes > 0),
-                     achieved_at_unix INTEGER NOT NULL,
-                     PRIMARY KEY(date, goal_minutes)
-                 );
-                 UPDATE schema_version SET version = 2;
-                 COMMIT;",
-            )?;
-        } else if version != 2 {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
         // An open row is bounded by its last checkpoint. It is never extended
         // across a process restart, so downtime and suspension are excluded.
         connection.execute("UPDATE intervals SET is_open = 0", [])?;
@@ -481,50 +465,19 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_version_one_database_migrates_without_losing_intervals() {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "deskeye-history-migration-{}-{}-{}.sqlite3",
-            std::process::id(),
-            unix_now(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        {
-            let legacy = Connection::open(&path).unwrap();
-            legacy
-                .execute_batch(
-                    "CREATE TABLE schema_version (version INTEGER NOT NULL);
-                     INSERT INTO schema_version VALUES (1);
-                     CREATE TABLE intervals (
-                         id INTEGER PRIMARY KEY,
-                         start_unix INTEGER NOT NULL,
-                         end_unix INTEGER NOT NULL,
-                         position TEXT NOT NULL CHECK(position IN ('sitting', 'standing')),
-                         is_open INTEGER NOT NULL DEFAULT 0,
-                         CHECK(end_unix >= start_unix)
-                     );
-                     INSERT INTO intervals(start_unix, end_unix, position)
-                         VALUES (100, 160, 'standing');",
-                )
-                .unwrap();
-        }
-
-        let migrated = HistoryStore::open(path.clone()).unwrap();
-        let version: i64 = migrated
+    fn opening_database_creates_current_schema_without_version_table() {
+        let store = HistoryStore::open(":memory:".into()).unwrap();
+        let tables = store
             .connection
-            .query_row("SELECT version FROM schema_version", [], |row| row.get(0))
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(version, 2);
-        assert_eq!(
-            migrated
-                .connection
-                .query_row::<i64, _, _>(
-                    "SELECT COUNT(*) FROM intervals WHERE start_unix = 100",
-                    [],
-                    |row| row.get(0),
-                )
-                .unwrap(),
-            1
-        );
+
+        assert!(tables.iter().any(|table| table == "intervals"));
+        assert!(tables.iter().any(|table| table == "goal_achievements"));
+        assert!(!tables.iter().any(|table| table == "schema_version"));
     }
 }
