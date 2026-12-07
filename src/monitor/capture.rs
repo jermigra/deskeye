@@ -14,6 +14,7 @@ use super::state::CaptureDiagnostics;
 pub(super) const CAMERA_NO_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const CAMERA_STALE_WARNING: &str =
     "Camera capture has stopped delivering frames; desk position may be out of date.";
+pub(super) const CAMERA_RECOVERY_WARNING_TIMEOUT: Duration = Duration::from_secs(10);
 
 const CAPTURE_RETRY_DELAY: Duration = Duration::from_secs(5);
 const CAPTURE_POLL_DELAY: Duration = Duration::from_millis(50);
@@ -29,6 +30,7 @@ pub(super) struct CaptureSupervisor {
     stale_reported: bool,
     recovery_warning_pending: bool,
     recovery_warning_active: bool,
+    recovery_warning_expires_at: Option<Instant>,
     last_processed_frame_at: Option<Instant>,
 }
 
@@ -66,6 +68,7 @@ impl CaptureSupervisor {
             stale_reported: false,
             recovery_warning_pending: false,
             recovery_warning_active: false,
+            recovery_warning_expires_at: None,
             last_processed_frame_at: None,
         }
     }
@@ -237,6 +240,7 @@ impl CaptureSupervisor {
         let missed_movement = self.recovery_warning_pending;
         if missed_movement {
             self.recovery_warning_active = true;
+            self.recovery_warning_expires_at = Some(now + CAMERA_RECOVERY_WARNING_TIMEOUT);
             self.recovery_warning_pending = false;
         }
         CaptureRecovery {
@@ -255,6 +259,7 @@ impl CaptureSupervisor {
     pub fn prepare_reconfiguration(&mut self, camera_changed: bool, was_available: bool) {
         if camera_changed {
             self.recovery_warning_active = false;
+            self.recovery_warning_expires_at = None;
             self.recovery_warning_pending = false;
             self.unavailable_since = None;
             self.stale_reported = false;
@@ -284,7 +289,22 @@ impl CaptureSupervisor {
     }
 
     pub fn acknowledge_recovery_warning(&mut self) -> bool {
+        self.recovery_warning_expires_at = None;
         std::mem::take(&mut self.recovery_warning_active)
+    }
+
+    pub fn expire_recovery_warning(&mut self, now: Instant) -> bool {
+        if self.recovery_warning_active
+            && self
+                .recovery_warning_expires_at
+                .is_some_and(|expires_at| now >= expires_at)
+        {
+            self.recovery_warning_active = false;
+            self.recovery_warning_expires_at = None;
+            true
+        } else {
+            false
+        }
     }
 
     #[cfg(test)]
@@ -325,6 +345,7 @@ impl CaptureSupervisor {
     #[cfg(test)]
     pub fn set_recovery_warning_active_for_test(&mut self, active: bool) {
         self.recovery_warning_active = active;
+        self.recovery_warning_expires_at = active.then_some(Instant::now());
     }
 
     #[cfg(test)]

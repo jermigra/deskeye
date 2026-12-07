@@ -340,10 +340,11 @@ impl Worker {
     }
 
     fn process_due_camera(&mut self) {
+        let now = Instant::now();
+        self.expire_camera_recovery_warning(now);
         if self.config.camera.device_index.is_none() {
             return;
         }
-        let now = Instant::now();
         let update = self.capture.poll(
             now,
             self.config.camera.processing_fps,
@@ -601,6 +602,12 @@ impl Worker {
             return;
         }
         self.set_camera_missed_movement(false);
+    }
+
+    fn expire_camera_recovery_warning(&mut self, now: Instant) {
+        if self.capture.expire_recovery_warning(now) {
+            self.set_camera_missed_movement(false);
+        }
     }
 
     fn set_warning(&mut self, category: super::WarningCategory, message: Option<String>) {
