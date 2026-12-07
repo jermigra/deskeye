@@ -212,3 +212,32 @@ fn manual_position_correction_acknowledges_only_the_recovery_warning() {
         Some("activity detection unavailable")
     );
 }
+
+#[test]
+fn camera_recovery_warning_expires_after_ten_seconds() {
+    let (_tx, commands) = mpsc::channel();
+    let (events, _received) = event_channel();
+    let mut worker = test_worker(
+        AppConfig::default(),
+        ConfigStore::new("unused.toml".into()),
+        commands,
+        events,
+    );
+    worker.capture.set_recovery_warning_pending_for_test(true);
+
+    let recovered_at = Instant::now();
+    worker.set_capture_available(true, recovered_at, unix_now());
+    assert!(worker.state.warnings.camera_missed_movement);
+
+    worker.expire_camera_recovery_warning(
+        recovered_at + super::super::super::capture::CAMERA_RECOVERY_WARNING_TIMEOUT
+            - Duration::from_millis(1),
+    );
+    assert!(worker.state.warnings.camera_missed_movement);
+
+    worker.expire_camera_recovery_warning(
+        recovered_at + super::super::super::capture::CAMERA_RECOVERY_WARNING_TIMEOUT,
+    );
+    assert!(!worker.state.warnings.camera_missed_movement);
+    assert!(!worker.capture.recovery_warning_active());
+}
