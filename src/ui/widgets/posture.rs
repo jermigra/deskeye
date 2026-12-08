@@ -475,8 +475,8 @@ mod tests {
                         let top = desk_top(position, compact);
                         let pupil = top - if compact { 5 } else { 6 };
                         assert_eq!(sprite.pixels[pupil][center], Some(EYE_PUPIL));
-                        for row in top - 3..top {
-                            assert_eq!(sprite.pixels[row][center], Some(BRASS));
+                        for pixel_row in &sprite.pixels[top - 3..top] {
+                            assert_eq!(pixel_row[center], Some(BRASS));
                         }
                         for column in center - 1..=center + 1 {
                             assert_eq!(sprite.pixels[top - 1][column], Some(BRASS));
