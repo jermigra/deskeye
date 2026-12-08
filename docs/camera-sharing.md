@@ -58,36 +58,3 @@ is running. It never installs packages or stops apps. It relays video only.
 Before stopping the helper with **Ctrl+C**, close DeskEye and your video-call
 app. The helper unloads the module on exit; if an app still has the camera open,
 the unload fails and the helper explains how to clean up manually.
-
-### Options and lower CPU usage
-
-```sh
-bash scripts/share-camera.sh --help
-bash scripts/share-camera.sh --dry-run
-```
-
-`--dry-run` prints the command without checking hardware or requiring FFmpeg.
-
-MJPEG input requires decoding and conversion. If your camera supports YUYV
-(`YUYV` in the mode listing) at 640×480/30, use raw passthrough to reduce CPU:
-
-```sh
-bash scripts/share-camera.sh --input /dev/video0 --output /dev/video10 \
-  --input-format yuyv422 --size 640x480 --fps 30
-```
-
-This uses less CPU but more USB bandwidth. Choose a mode listed by your camera;
-`--input-format`, `--size`, and `--fps` select the format and capture mode.
-
-## Troubleshooting
-
-- **Device busy:** close apps using the physical camera. Use
-  `fuser -v /dev/video0 /dev/video10` to find users.
-- **Permission denied:** check access to both devices. Use your normal user, not
-  root.
-- **Virtual camera missing:** confirm the module loaded and start the relay before
-  opening the app's camera selector.
-
-If cleanup says the module is still in use, close apps using virtual cameras and
-run `sudo modprobe -r v4l2loopback`. This removes every virtual camera provided
-by the module; don't run it if other virtual cameras are in use.
