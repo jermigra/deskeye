@@ -997,7 +997,7 @@ mod tests {
         assert!(rendered.contains("SESSION AVERAGES"));
         assert!(rendered.contains("LIVE STATUS"));
         assert!(rendered.contains("Activity: Active · Motion: Observing"));
-        assert!(!rendered.contains('┏'));
+        assert!(!rendered.contains(['▀', '▄', '█']));
         let bar_length = rendered
             .lines()
             .find(|line| line.contains('▰'))
@@ -1037,7 +1037,7 @@ mod tests {
 
             let rendered = rendered_lines(&terminal).join("\n");
             assert_eq!(
-                rendered.contains('┏'),
+                rendered.contains(['▀', '▄', '█']),
                 expect_art,
                 "unexpected workstation art at {width}x{height}"
             );
