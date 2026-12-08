@@ -1,6 +1,6 @@
 [package]
 name = "deskeye"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Terminal-based sit/stand desk motion monitor"
 license = "MIT"
