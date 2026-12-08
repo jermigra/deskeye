@@ -8,7 +8,7 @@
 If you bought a standing desk to move more but still find yourself sitting most of the day, DeskEye is for you. It uses your camera to track how long your desk stays in sitting and standing positions, and reminds you when you have been sitting for a while. It also checks for recent keyboard or mouse activity, pausing the timer when your computer has been idle for a while. Everything runs locally in your terminal.
 
 <p align="center">
-  <img src="assets/deskeye-tui.png" alt="DeskEye's terminal dashboard showing desk position and standing goal" width="850">
+  <img src="assets/deskeye-tui.png" alt="DeskEye's terminal dashboard showing desk position and standing goal" width="550">
 </p>
 
 ## Installation
