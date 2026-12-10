@@ -19,9 +19,11 @@ settings.
 Weak visual evidence does not count toward a transition. Longer gaps or camera
 interruptions cancel it; camera monitoring reconnects automatically. Diagnostics
 show the evidence DeskEye used. Keyboard and pointer inactivity tracking uses
-X11 on Linux and the window server's idle time on macOS; after five idle
-minutes, the activity timer pauses and resets. Desk monitoring continues, even
-if activity detection is unavailable.
+the X11 Screen Saver API in Linux X11 sessions, Mutter's D-Bus idle monitor on
+GNOME Wayland, the `ext-idle-notify-v1` protocol on compatible Wayland compositors
+such as KDE Plasma and many wlroots-based desktops, or the window server's idle
+time on macOS. After five idle minutes, the activity timer pauses and resets.
+Desk monitoring continues if activity detection is unavailable.
 
 On macOS, cameras are listed by name. The first time DeskEye opens one, macOS
 asks whether your terminal app may use the camera; if access was denied, allow
@@ -126,7 +128,7 @@ bash tests/share-camera.sh
 The camera-sharing tests use mocked tools, so they need no camera or kernel
 module. You can also lint the scripts with ShellCheck.
 
-Replay a local video without a camera or X11:
+Replay a local video without a camera or graphical session:
 
 ```sh
 cargo run --locked -p deskeye-replay -- \

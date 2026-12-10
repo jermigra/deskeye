@@ -114,9 +114,9 @@ jobs:
           gh release create "$TAG" dist/*.deb dist/SHA256SUMS \
             --draft --verify-tag --title "DeskEye $TAG" --generate-notes \
             --notes-file - <<'NOTES'
-          For Ubuntu 24.04 on x86-64 (amd64), with an X11 session and a desk-mounted camera.
+          For Ubuntu 24.04 on x86-64 (amd64), with an X11 or Wayland session and a desk-mounted camera.
 
           Install the downloaded package with `sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb`, then run `deskeye`.
 
-          Before publishing: verify SHA256SUMS and manually test camera detection, X11 idle tracking, and notifications. Replace this checklist with your release highlights.
+          Before publishing: verify SHA256SUMS and manually test camera detection, X11 idle tracking, GNOME Wayland idle tracking, ext-idle-notify Wayland tracking, and notifications. Replace this checklist with your release highlights.
           NOTES
