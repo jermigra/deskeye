@@ -19,8 +19,10 @@ settings.
 Weak visual evidence does not count toward a transition. Longer gaps or camera
 interruptions cancel it; camera monitoring reconnects automatically. Diagnostics
 show the evidence DeskEye used. Keyboard and pointer inactivity tracking uses
-X11; after five idle minutes, the activity timer pauses and resets. Desk
-monitoring continues, even if X11 activity detection is unavailable.
+X11 on X11 sessions, Mutter's D-Bus idle monitor on GNOME Wayland, or the
+`ext-idle-notify-v1` protocol on compatible Wayland compositors such as KDE Plasma
+and many wlroots-based desktops. After five idle minutes, the activity timer
+pauses and resets. Desk monitoring continues if idle detection is unavailable.
 
 ## Run
 
@@ -119,7 +121,7 @@ bash tests/share-camera.sh
 The camera-sharing tests use mocked tools, so they need no camera or kernel
 module. You can also lint the scripts with ShellCheck.
 
-Replay a local video without a camera or X11:
+Replay a local video without a camera or graphical session:
 
 ```sh
 cargo run --locked -p deskeye-replay -- \
