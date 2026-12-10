@@ -17,8 +17,7 @@ use std::{io, path::PathBuf, sync::Arc};
 
 #[cfg(target_os = "linux")]
 pub fn activity_source() -> io::Result<Box<dyn activity::ActivitySource>> {
-    activity::x11::X11ActivitySource::connect()
-        .map(|source| Box::new(source) as Box<dyn activity::ActivitySource>)
+    activity::connect()
 }
 
 #[cfg(target_os = "macos")]
