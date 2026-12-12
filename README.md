@@ -24,19 +24,11 @@ sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
 
 ### From source
 
-With [Nix](https://nixos.org/download/) installed, run from a clone of this repo
-(the provided macOS shell supports Apple Silicon):
+With [Nix](https://nixos.org/download/) installed, run from a clone of this repo:
 
 ```sh
 nix develop
 cargo build --release --locked --bin deskeye
-```
-
-If Nix reports that `nix-command` is disabled, enable flakes once:
-
-```sh
-mkdir -p ~/.config/nix
-echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
 ```
 
 Without Nix, install Rust, OpenCV, pkg-config, and Clang/libclang first.
