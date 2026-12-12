@@ -24,11 +24,19 @@ sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
 
 ### From source
 
-With [Nix](https://nixos.org/download/) installed, run from a clone of this repo:
+With [Nix](https://nixos.org/download/) installed, run from a clone of this repo
+(the provided macOS shell supports Apple Silicon):
 
 ```sh
 nix develop
 cargo build --release --locked --bin deskeye
+```
+
+If Nix reports that `nix-command` is disabled, enable flakes once:
+
+```sh
+mkdir -p ~/.config/nix
+echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
 ```
 
 Without Nix, install Rust, OpenCV, pkg-config, and Clang/libclang first.
@@ -36,7 +44,8 @@ See the [technical reference](docs/reference.md#development) for development det
 
 ## Get started
 
-You'll need **Linux, an X11 session, and a camera that moves with your desk**.
+You'll need **Linux with an X11 session or macOS, and a camera that moves with
+your desk**. On macOS, allow your terminal app to use the camera when asked.
 Aim it at a stationary, detailed background—plants, pictures, or shelves give
 the camera something to track, and make an excellent excuse for more decorations.
 
@@ -60,7 +69,7 @@ actually sitting or standing.
 
 ## Project status
 
-A personal project under active development, currently targeting Linux/X11.
+A personal project under active development, currently targeting Linux/X11 and macOS.
 Detection isn't perfect; short desk adjustments may be ignored, and you can
 correct the position with `f`. Feedback and bug reports are welcome through
 [GitHub issues](https://github.com/jermigra/deskeye/issues).
@@ -68,7 +77,7 @@ correct the position with `f`. Feedback and bug reports are welcome through
 ## More details
 
 - [Configuration, history, and detection](docs/reference.md)
-- [Sharing a webcam with other apps](docs/camera-sharing.md)
+- [Sharing a webcam with other apps on Linux](docs/camera-sharing.md)
 - [Development and video replay](docs/reference.md#development)
 
 To test motion detection without a live camera, replay a scenario:

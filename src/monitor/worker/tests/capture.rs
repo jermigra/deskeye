@@ -203,7 +203,13 @@ fn camera_discovery_uses_injected_backend_and_reports_errors() {
             assert!(discovery.devices.is_empty());
             assert_eq!(discovery.error.as_deref(), Some("fake discovery failure"));
         } else {
-            assert_eq!(discovery.devices, vec![camera::CameraDevice { index: 4 }]);
+            assert_eq!(
+                discovery.devices,
+                vec![camera::CameraDevice {
+                    index: 4,
+                    name: None,
+                }]
+            );
             assert!(discovery.error.is_none());
         }
     }

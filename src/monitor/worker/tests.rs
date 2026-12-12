@@ -93,7 +93,10 @@ fn wait_for_read(gates: &Arc<(Mutex<Vec<bool>>, Condvar)>, index: usize) {
 
 impl CameraBackend for GatedCamera {
     fn available_devices(&self) -> io::Result<Vec<camera::CameraDevice>> {
-        Ok(vec![camera::CameraDevice { index: 4 }])
+        Ok(vec![camera::CameraDevice {
+            index: 4,
+            name: None,
+        }])
     }
 
     fn open(&self, _: i32, _: u32) -> io::Result<Box<dyn camera::FrameSource>> {
@@ -152,7 +155,10 @@ impl CameraBackend for RecoveringCamera {
         if self.discovery_fails {
             Err(io::Error::other("fake discovery failure"))
         } else {
-            Ok(vec![camera::CameraDevice { index: 4 }])
+            Ok(vec![camera::CameraDevice {
+                index: 4,
+                name: None,
+            }])
         }
     }
 

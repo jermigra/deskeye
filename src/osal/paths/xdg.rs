@@ -1,10 +1,13 @@
+//! XDG base-directory locations, used on Linux and macOS alike so terminal
+//! users find DeskEye's files in the same place on both.
+
 use std::{env, ffi::OsStr, io, path::PathBuf};
 
 use super::PathProvider;
 
-pub(crate) struct LinuxPathProvider;
+pub(crate) struct XdgPathProvider;
 
-impl PathProvider for LinuxPathProvider {
+impl PathProvider for XdgPathProvider {
     fn config_path(&self) -> io::Result<PathBuf> {
         resolve(
             env::var_os("XDG_CONFIG_HOME").as_deref(),

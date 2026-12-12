@@ -19,8 +19,13 @@ settings.
 Weak visual evidence does not count toward a transition. Longer gaps or camera
 interruptions cancel it; camera monitoring reconnects automatically. Diagnostics
 show the evidence DeskEye used. Keyboard and pointer inactivity tracking uses
-X11; after five idle minutes, the activity timer pauses and resets. Desk
-monitoring continues, even if X11 activity detection is unavailable.
+X11 on Linux and the window server's idle time on macOS; after five idle
+minutes, the activity timer pauses and resets. Desk monitoring continues, even
+if activity detection is unavailable.
+
+On macOS, cameras are listed by name. The first time DeskEye opens one, macOS
+asks whether your terminal app may use the camera; if access was denied, allow
+the terminal app in System Settings > Privacy & Security > Camera.
 
 ## Run
 
@@ -42,8 +47,9 @@ recent motion evidence. Monitoring continues while settings are open; save
 changes to apply them. Changing cameras asks you to set the desk position again.
 
 Settings include an optional sitting reminder. When it triggers, DeskEye shows
-an on-screen reminder and can send a desktop notification. Snoozing delays the
-next notification, not the on-screen reminder.
+an on-screen reminder and can send a desktop notification. On Linux, snoozing
+from the notification delays the next notification, not the on-screen reminder;
+macOS notifications have no Snooze action.
 
 ## Local activity history
 
@@ -54,7 +60,7 @@ and timestamps, plus achieved daily standing goals with their target and time.
 DeskEye does not detect a person's posture; totals pause when monitoring or
 activity tracking is unavailable and exclude time while the app is closed or the
 computer is suspended. History stays until cleared in the app. Configuration is
-stored separately under `$XDG_CONFIG_HOME`.
+stored separately under `$XDG_CONFIG_HOME`. macOS uses the same locations.
 
 ## Configuration
 
@@ -97,7 +103,8 @@ snooze duration must be 1–1440 minutes.
 ## Sharing a camera
 
 See the [Linux camera-sharing guide](camera-sharing.md) for setting up and
-running the optional relay.
+running the optional relay. On macOS, several apps can use a camera at the same
+time, so no relay is needed.
 
 ## Development
 
@@ -134,7 +141,7 @@ cross three background feature levels with three person distances; each includes
 a round trip and independent foreground activity, supporting replay at 1–4 FPS.
 Keep personal recordings and reports in ignored `tests/fixtures/local/`. These
 controlled scenarios do not model every real-world camera condition; real-camera
-behavior still needs testing on a Linux host with a camera.
+behavior still needs testing on a Linux or macOS host with a camera.
 
 ## License
 

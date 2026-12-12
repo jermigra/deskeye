@@ -186,7 +186,7 @@ impl App {
             error: saved_camera.map(|index| {
                 format!(
                     "Looking for saved camera {}…",
-                    CameraDevice { index }.label()
+                    CameraDevice { index, name: None }.label()
                 )
             }),
             message: None,
@@ -776,6 +776,15 @@ impl App {
         self.discard_confirmation = false;
     }
 
+    /// Prefer the discovered device, which may carry a name, over the index.
+    fn camera_label(&self, index: i32) -> String {
+        self.cameras
+            .iter()
+            .find(|camera| camera.index == index)
+            .map(CameraDevice::label)
+            .unwrap_or_else(|| CameraDevice { index, name: None }.label())
+    }
+
     fn adjust_camera(&mut self, delta: isize) {
         if self.cameras.is_empty() {
             self.message = Some("No cameras are available to select".into());
@@ -1036,7 +1045,7 @@ impl App {
                     draft
                         .camera
                         .device_index
-                        .map(|index| CameraDevice { index }.label())
+                        .map(|index| self.camera_label(index))
                         .unwrap_or_else(|| "not selected".into()),
                 ),
                 (

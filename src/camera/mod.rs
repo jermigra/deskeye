@@ -189,7 +189,10 @@ mod tests {
 
     impl CameraBackend for FakeBackend {
         fn available_devices(&self) -> io::Result<Vec<CameraDevice>> {
-            Ok(vec![CameraDevice { index: 7 }])
+            Ok(vec![CameraDevice {
+                index: 7,
+                name: None,
+            }])
         }
 
         fn open(&self, index: i32, fps: u32) -> io::Result<Box<dyn FrameSource>> {
@@ -257,7 +260,10 @@ mod tests {
         });
         assert_eq!(
             backend.available_devices().unwrap(),
-            vec![CameraDevice { index: 7 }]
+            vec![CameraDevice {
+                index: 7,
+                name: None,
+            }]
         );
         let worker = CameraCaptureWorker::start_with_backend(7, 2, backend).unwrap();
         wait_for(&worker, |status| !status.running);

@@ -1,6 +1,12 @@
 use std::io;
 
+#[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+
+const REMINDER_SUMMARY: &str = "Time to stand up";
+const REMINDER_BODY: &str = "You have been sitting for a while. Raise your desk and stretch.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReminderNotification {

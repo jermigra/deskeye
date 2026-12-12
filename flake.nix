@@ -9,7 +9,7 @@
 
   outputs = { nixpkgs, git-hooks, ... }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       forEachSystem = nixpkgs.lib.genAttrs systems;
     in
     {
@@ -48,10 +48,11 @@
             PKG_CONFIG_PATH = "${pkgs.opencv}/lib/pkgconfig";
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
 
-            shellHook = ''
-              export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.opencv ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-              ${preCommit.shellHook}
-            '';
+            shellHook =
+              (pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+                export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.opencv ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+              '')
+              + preCommit.shellHook;
           };
         });
     };
