@@ -1,5 +1,8 @@
 use std::{io, time::Duration};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "linux")]
 pub(crate) mod x11;
 
 pub trait ActivitySource: Send {

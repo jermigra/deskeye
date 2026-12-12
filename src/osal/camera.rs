@@ -5,6 +5,9 @@ use std::{
 
 use opencv::core::Mat;
 
+#[cfg(target_os = "macos")]
+pub(crate) mod avfoundation;
+#[cfg(target_os = "linux")]
 pub(crate) mod v4l2;
 
 pub trait CameraBackend: Send + Sync {
@@ -17,14 +20,19 @@ pub trait FrameSource {
     fn dimensions(&self) -> (i32, i32);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CameraDevice {
     pub index: i32,
+    /// Human-readable device name, when the platform reports one.
+    pub name: Option<String>,
 }
 
 impl CameraDevice {
-    pub fn label(self) -> String {
-        format!("Camera {}", self.index)
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) => format!("Camera {}: {name}", self.index),
+            None => format!("Camera {}", self.index),
+        }
     }
 }
 

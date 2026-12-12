@@ -4,7 +4,10 @@ use std::{io, thread};
 
 use notify_rust::{Notification, Timeout};
 
-use super::{ActionHandler, NotificationAction, Notifier, ReminderNotification};
+use super::{
+    ActionHandler, NotificationAction, Notifier, REMINDER_BODY, REMINDER_SUMMARY,
+    ReminderNotification,
+};
 
 pub(crate) struct LinuxNotifier;
 
@@ -16,8 +19,8 @@ impl Notifier for LinuxNotifier {
                 let snooze_label = format!("Snooze for {} minutes", request.snooze_minutes);
                 let Ok(handle) = Notification::new()
                     .appname("DeskEye")
-                    .summary("Time to stand up")
-                    .body("You have been sitting for a while. Raise your desk and stretch.")
+                    .summary(REMINDER_SUMMARY)
+                    .body(REMINDER_BODY)
                     .action("snooze", &snooze_label)
                     .timeout(Timeout::Milliseconds(10_000))
                     .show()

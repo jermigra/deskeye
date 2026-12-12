@@ -2,14 +2,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use super::SuspendDetector;
 
-/// Linux CLOCK_MONOTONIC excludes suspend time. A wall-clock jump can also
+/// `Instant` excludes suspend time on both supported platforms (Linux
+/// CLOCK_MONOTONIC, macOS CLOCK_UPTIME_RAW). A wall-clock jump can also
 /// trigger this heuristic; it is not a native suspend/resume event source.
 #[derive(Default)]
-pub(crate) struct LinuxSuspendDetector {
+pub(crate) struct WallClockSuspendDetector {
     previous: Option<(Instant, SystemTime)>,
 }
 
-impl SuspendDetector for LinuxSuspendDetector {
+impl SuspendDetector for WallClockSuspendDetector {
     fn observe(&mut self, monotonic: Instant, wall: SystemTime) -> bool {
         let previous = self.previous.replace((monotonic, wall));
         if let Some((previous_mono, previous_wall)) = previous
@@ -32,7 +33,7 @@ mod tests {
 
     #[test]
     fn first_and_normal_samples_do_not_report_suspend() {
-        let mut detector = LinuxSuspendDetector::default();
+        let mut detector = WallClockSuspendDetector::default();
         let mono = Instant::now();
         assert!(!detector.observe(mono, UNIX_EPOCH));
         assert!(!detector.observe(
@@ -44,7 +45,7 @@ mod tests {
     #[test]
     fn gap_must_exceed_ten_seconds_and_samples_advance() {
         for (wall_elapsed, expected) in [(10, false), (11, false), (12, true)] {
-            let mut detector = LinuxSuspendDetector::default();
+            let mut detector = WallClockSuspendDetector::default();
             let mono = Instant::now();
             let wall = UNIX_EPOCH;
             assert!(!detector.observe(mono, wall));
@@ -61,7 +62,7 @@ mod tests {
     fn backwards_wall_or_monotonic_samples_do_not_report_suspend() {
         let mono = Instant::now();
         let wall = UNIX_EPOCH + Duration::from_secs(100);
-        let mut detector = LinuxSuspendDetector::default();
+        let mut detector = WallClockSuspendDetector::default();
         assert!(!detector.observe(mono + Duration::from_secs(2), wall));
         assert!(!detector.observe(mono + Duration::from_secs(3), wall - Duration::from_secs(1)));
         assert!(!detector.observe(

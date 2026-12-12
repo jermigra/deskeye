@@ -24,7 +24,7 @@ impl CameraBackend for V4l2Backend {
             let mut capture =
                 videoio::VideoCapture::new(index, videoio::CAP_V4L2).map_err(camera_error)?;
             if capture.is_opened().map_err(camera_error)? {
-                devices.push(CameraDevice { index });
+                devices.push(CameraDevice { index, name: None });
                 capture.release().map_err(camera_error)?;
             }
         }
