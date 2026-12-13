@@ -36,8 +36,9 @@ See the [technical reference](docs/reference.md#development) for development det
 
 ## Get started
 
-You'll need **Linux with an X11 session or macOS, and a camera that moves with
-your desk**. On macOS, allow your terminal app to use the camera when asked.
+DeskEye supports **Linux (X11 or Wayland) and macOS**; you'll need a camera that
+moves with your desk. On macOS, allow your terminal app to use the camera when
+asked.
 Aim it at a stationary, detailed background—plants, pictures, or shelves give
 the camera something to track, and make an excellent excuse for more decorations.
 
@@ -54,14 +55,16 @@ you work and move your desk as usual.
 
 ## Privacy
 
-Camera frames are processed in memory and never saved. Only desk position and
-timestamps are stored in your local activity history—not keyboard contents or
-pointer coordinates. DeskEye detects **desk position**, not whether you're
-actually sitting or standing.
+Camera frames are processed in memory and never saved. Activity tracking queries
+the desktop's idle status; DeskEye does not read keyboard contents or pointer
+coordinates. Only desk position and timestamps are stored in your local activity
+history. DeskEye detects **desk position**, not whether you're actually sitting
+or standing.
 
 ## Project status
 
-A personal project under active development, currently targeting Linux/X11 and macOS.
+A personal project under active development, currently targeting Linux with X11
+and Wayland sessions, and macOS.
 Detection isn't perfect; short desk adjustments may be ignored, and you can
 correct the position with `f`. Feedback and bug reports are welcome through
 [GitHub issues](https://github.com/jermigra/deskeye/issues).

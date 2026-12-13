@@ -73,7 +73,7 @@ pub fn all() -> Vec<DashboardFixture> {
             name: "Activity unavailable",
             state: state(
                 Some(DeskPosition::Sitting),
-                ActivityStatus::Unavailable("X11 activity detection unavailable".into()),
+                ActivityStatus::Unavailable("desktop activity detection unavailable".into()),
             ),
             today: None,
             displayed_motion: MotionStatus::Observing,
