@@ -160,6 +160,32 @@ jobs:
           Invoke-CargoCheck @('test', '--locked', '--workspace')
           Invoke-CargoCheck @('build', '--release', '--locked', '--bin', 'deskeye', '--target', 'x86_64-pc-windows-msvc')
 
+      - name: Read package version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content 'Cargo.toml' -Raw
+          $match = [regex]::Match($manifest, '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$')
+          if (-not $match.Success) { throw 'Could not read package version from Cargo.toml.' }
+          "version=$($match.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+
+      - name: Package and smoke-test Windows ZIP
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/package-windows.ps1 -Version $env:VERSION
+
+      - name: Save verified Windows release asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deskeye-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     name: Prepare draft release
     needs: build
