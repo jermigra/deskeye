@@ -22,6 +22,14 @@ then run from the download directory:
 sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
 ```
 
+### Windows 11 (x64)
+
+Download and extract the Windows ZIP from
+[GitHub Releases](https://github.com/jermigra/deskeye/releases), then run
+`deskeye.exe` in Windows Terminal. The ZIP includes the runtime dependencies;
+no installer or administrator access is needed. Windows desktop notifications
+are not included, but terminal reminders are available.
+
 ### From source
 
 With [Nix](https://nixos.org/download/) installed, run from a clone of this repo:
@@ -36,14 +44,16 @@ See the [technical reference](docs/reference.md#development) for development det
 
 ## Get started
 
-You'll need **Linux with an X11 session or macOS, and a camera that moves with
-your desk**. On macOS, allow your terminal app to use the camera when asked.
+You'll need **Linux with an X11 session, macOS, or Windows 11 x64, and a camera
+that moves with your desk**. On macOS, allow your terminal app to use the camera
+when asked. On Windows, allow desktop apps to access the camera in Windows
+Privacy & security settings.
 Aim it at a stationary, detailed background—plants, pictures, or shelves give
 the camera something to track, and make an excellent excuse for more decorations.
 
-Run `deskeye` (or `./target/release/deskeye` from source). Choose your camera and
-tell DeskEye whether your desk is sitting or standing, then leave it running as
-you work and move your desk as usual.
+Run `deskeye` (`deskeye.exe` on Windows, or `./target/release/deskeye` from
+source). Choose your camera and tell DeskEye whether your desk is sitting or
+standing, then leave it running as you work and move your desk as usual.
 
 | Key | Action |
 | --- | --- |
@@ -61,7 +71,8 @@ actually sitting or standing.
 
 ## Project status
 
-A personal project under active development, currently targeting Linux/X11 and macOS.
+A personal project under active development, currently targeting Linux/X11,
+macOS, and Windows 11 x64.
 Detection isn't perfect; short desk adjustments may be ignored, and you can
 correct the position with `f`. Feedback and bug reports are welcome through
 [GitHub issues](https://github.com/jermigra/deskeye/issues).

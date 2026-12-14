@@ -18,14 +18,16 @@ settings.
 
 Weak visual evidence does not count toward a transition. Longer gaps or camera
 interruptions cancel it; camera monitoring reconnects automatically. Diagnostics
-show the evidence DeskEye used. Keyboard and pointer inactivity tracking uses
-X11 on Linux and the window server's idle time on macOS; after five idle
-minutes, the activity timer pauses and resets. Desk monitoring continues, even
-if activity detection is unavailable.
+show the evidence DeskEye used. Idle time uses X11 on Linux, the window server
+on macOS, and the current Windows login session's keyboard and pointer input on
+Windows. After five idle minutes, the activity timer pauses and resets. Desk
+monitoring continues, even if activity detection is unavailable.
 
 On macOS, cameras are listed by name. The first time DeskEye opens one, macOS
 asks whether your terminal app may use the camera; if access was denied, allow
 the terminal app in System Settings > Privacy & Security > Camera.
+On Windows 11, allow desktop apps to access the camera in Settings > Privacy &
+security > Camera. Organization policy may also restrict camera access.
 
 ## Run
 
@@ -49,25 +51,31 @@ changes to apply them. Changing cameras asks you to set the desk position again.
 Settings include an optional sitting reminder. When it triggers, DeskEye shows
 an on-screen reminder and can send a desktop notification. On Linux, snoozing
 from the notification delays the next notification, not the on-screen reminder;
-macOS notifications have no Snooze action.
+macOS notifications have no Snooze action. Windows desktop notifications are
+not included; reminders appear in the terminal.
 
 ## Local activity history
 
-History is stored in a local SQLite database at
+History is stored in a local SQLite database. Linux and macOS use
 `$XDG_DATA_HOME/deskeye/history.sqlite3`, or
-`~/.local/share/deskeye/history.sqlite3` when unset. It records desk position
+`~/.local/share/deskeye/history.sqlite3` when unset; Windows uses
+`%LOCALAPPDATA%\DeskEye\history.sqlite3`. It records desk position
 and timestamps, plus achieved daily standing goals with their target and time.
 DeskEye does not detect a person's posture; totals pause when monitoring or
 activity tracking is unavailable and exclude time while the app is closed or the
 computer is suspended. History stays until cleared in the app. Configuration is
-stored separately under `$XDG_CONFIG_HOME`. macOS uses the same locations.
+stored separately: Linux and macOS use
+`$XDG_CONFIG_HOME/deskeye/config.toml`, falling back to
+`~/.config/deskeye/config.toml`; Windows uses
+`%LOCALAPPDATA%\DeskEye\config.toml`.
 
 ## Configuration
 
 The default location is `$XDG_CONFIG_HOME/deskeye/config.toml`, falling back to
-`~/.config/deskeye/config.toml`. Missing values use defaults. The schema is new
-and versioned; legacy configuration files are rejected rather than migrated or
-overwritten. The application writes configuration atomically.
+`~/.config/deskeye/config.toml` on Linux and macOS, and
+`%LOCALAPPDATA%\DeskEye\config.toml` on Windows. Missing values use defaults.
+The schema is new and versioned; legacy configuration files are rejected rather
+than migrated or overwritten. The application writes configuration atomically.
 
 Example:
 

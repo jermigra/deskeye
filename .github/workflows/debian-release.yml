@@ -188,7 +188,7 @@ jobs:
 
   release:
     name: Prepare draft release
-    needs: build
+    needs: [build, windows-build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -198,11 +198,19 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: deskeye-ubuntu24.04-amd64
-          path: dist
+          path: dist/debian
 
-      - name: Verify downloaded assets
-        working-directory: dist
-        run: sha256sum --check SHA256SUMS
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: deskeye-windows-x64
+          path: dist/windows
+
+      - name: Create and verify checksums for all platform assets
+        run: |
+          cp dist/debian/*.deb dist/windows/*.zip dist/
+          cd dist
+          sha256sum ./*.deb ./*.zip > SHA256SUMS
+          sha256sum --check SHA256SUMS
 
       - name: Create draft with tested downloads
         env:
@@ -210,12 +218,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/*.deb dist/SHA256SUMS \
+          gh release create "$TAG" dist/*.deb dist/*.zip dist/SHA256SUMS \
             --draft --verify-tag --title "DeskEye $TAG" --generate-notes \
             --notes-file - <<'NOTES'
-          For Ubuntu 24.04 on x86-64 (amd64), with an X11 session and a desk-mounted camera.
+          For Ubuntu 24.04 on x86-64 (amd64), or Windows 11 on x86-64, with a desk-mounted camera.
 
-          Install the downloaded package with `sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb`, then run `deskeye`.
+          On Ubuntu, install with `sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb`, then run `deskeye`. On Windows, extract the ZIP and run `deskeye.exe` from Windows Terminal or another terminal.
 
-          Before publishing: verify SHA256SUMS and manually test camera detection, X11 idle tracking, and notifications. Replace this checklist with your release highlights.
+          Before publishing: verify SHA256SUMS and manually test camera detection and capture on Windows 11 and Ubuntu. Windows desktop notifications are not included; reminders remain in the terminal.
           NOTES
