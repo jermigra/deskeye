@@ -4,6 +4,8 @@ use std::io;
 pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows;
 
 const REMINDER_SUMMARY: &str = "Time to stand up";
 const REMINDER_BODY: &str = "You have been sitting for a while. Raise your desk and stretch.";

@@ -8,6 +8,12 @@ use super::{ActivityStatus, MonitorState};
 pub(super) struct PositionTimer;
 
 impl PositionTimer {
+    pub fn exclude_suspend(state: &mut MonitorState, duration: std::time::Duration) {
+        if let Some(since) = &mut state.position_since {
+            *since += duration;
+        }
+    }
+
     pub fn set_position(state: &mut MonitorState, position: DeskPosition, at: Instant) {
         state.position = Some(position);
         state.paused_position_elapsed = None;

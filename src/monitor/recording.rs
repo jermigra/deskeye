@@ -60,7 +60,11 @@ impl HistoryRecorder {
         self.last_input = Some(at);
     }
 
-    pub fn observe_suspend(&mut self, now: Instant, system_now: SystemTime) -> bool {
+    pub fn observe_suspend(
+        &mut self,
+        now: Instant,
+        system_now: SystemTime,
+    ) -> Option<crate::osal::suspend::SuspendEvent> {
         self.suspend_detector.observe(now, system_now)
     }
 

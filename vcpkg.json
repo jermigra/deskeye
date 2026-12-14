@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "deskeye-windows-build",
+  "version-string": "0.1.2",
+  "builtin-baseline": "b7166029df99aac036d2051d084c681fd313215b",
+  "dependencies": [
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": ["dnn", "dshow", "msmf"]
+    }
+  ]
+}
