@@ -366,6 +366,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "toml",
+ "windows 0.62.2",
  "x11rb",
 ]
 

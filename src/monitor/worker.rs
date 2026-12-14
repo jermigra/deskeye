@@ -646,10 +646,7 @@ impl Worker {
 
     fn sync_history_activity(&mut self, idle: Duration, now: Instant, wall_now: i64) {
         let system_now = SystemTime::now();
-        if self.history.observe_suspend(now, system_now) {
-            // Stop at the last durable checkpoint rather than counting the gap.
-            self.end_history_session(self.history.last_checkpoint());
-        }
+        self.observe_suspend(now, system_now);
         if !self.activity_is_eligible() {
             let last_input = wall_now.saturating_sub(idle.as_secs() as i64);
             self.history.set_last_input(last_input);
@@ -688,9 +685,7 @@ impl Worker {
         if now < self.next_goal_check_at {
             return;
         }
-        if self.history.observe_suspend(now, SystemTime::now()) {
-            self.end_history_session(self.history.last_checkpoint());
-        }
+        self.observe_suspend(now, SystemTime::now());
         let standing_session_open = self.config.user.daily_standing_goal_minutes > 0
             && self.activity_is_eligible()
             && self.state.camera_connected
@@ -728,6 +723,25 @@ impl Worker {
                 Some(format!("could not save standing goal achievement: {error}")),
             ),
         }
+    }
+
+    fn observe_suspend(&mut self, now: Instant, wall: SystemTime) {
+        let Some(event) = self.history.observe_suspend(now, wall) else {
+            return;
+        };
+        // Stop at the last durable checkpoint rather than counting the gap.
+        self.end_history_session(self.history.last_checkpoint());
+        if event.monotonic_includes_suspend {
+            PositionTimer::exclude_suspend(&mut self.state, event.duration);
+            self.sitting_reminder.pause_for(event.duration);
+            let now = Instant::now();
+            if self.state.camera_connected {
+                self.set_capture_available(false, now, self.history.last_checkpoint());
+            }
+            self.capture.stop_after_suspend(now);
+        }
+        self.reset_motion();
+        self.capture.discard_pending_frame();
     }
 
     fn start_history_session(&mut self, position: crate::domain::DeskPosition, at: i64) {

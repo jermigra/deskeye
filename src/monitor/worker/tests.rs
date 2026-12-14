@@ -130,8 +130,8 @@ impl camera::FrameSource for GatedFrames {
 struct NoSuspend;
 
 impl SuspendDetector for NoSuspend {
-    fn observe(&mut self, _: Instant, _: SystemTime) -> bool {
-        false
+    fn observe(&mut self, _: Instant, _: SystemTime) -> Option<crate::osal::suspend::SuspendEvent> {
+        None
     }
 }
 
@@ -203,8 +203,22 @@ fn wait_for_capture(worker: &Worker, condition: impl Fn(&camera::CameraCaptureSt
 struct ReportSuspend;
 
 impl SuspendDetector for ReportSuspend {
-    fn observe(&mut self, _: Instant, _: SystemTime) -> bool {
-        true
+    fn observe(&mut self, _: Instant, _: SystemTime) -> Option<crate::osal::suspend::SuspendEvent> {
+        Some(crate::osal::suspend::SuspendEvent {
+            duration: Duration::from_secs(12),
+            monotonic_includes_suspend: false,
+        })
+    }
+}
+
+struct ReportWindowsSuspend;
+
+impl SuspendDetector for ReportWindowsSuspend {
+    fn observe(&mut self, _: Instant, _: SystemTime) -> Option<crate::osal::suspend::SuspendEvent> {
+        Some(crate::osal::suspend::SuspendEvent {
+            duration: Duration::from_secs(12),
+            monotonic_includes_suspend: true,
+        })
     }
 }
 

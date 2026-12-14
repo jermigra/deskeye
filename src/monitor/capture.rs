@@ -224,6 +224,22 @@ impl CaptureSupervisor {
         self.last_processed_frame_at = None;
     }
 
+    pub fn discard_pending_frame(&self) {
+        if let Some(worker) = &self.worker {
+            worker.discard_latest();
+        }
+    }
+
+    /// Tear down the pre-suspend stream so buffered callbacks cannot be
+    /// mistaken for fresh post-resume camera evidence.
+    pub fn stop_after_suspend(&mut self, now: Instant) {
+        self.worker.take();
+        self.started_at = None;
+        self.next_reconnect_at = now;
+        self.next_frame_at = now;
+        self.last_processed_frame_at = None;
+    }
+
     pub fn unavailable_since(&self) -> Option<Instant> {
         self.unavailable_since
     }
