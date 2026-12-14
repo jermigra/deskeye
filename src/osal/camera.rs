@@ -7,6 +7,8 @@ use opencv::core::Mat;
 
 #[cfg(target_os = "macos")]
 pub(crate) mod avfoundation;
+#[cfg(target_os = "windows")]
+pub(crate) mod media_foundation;
 #[cfg(target_os = "linux")]
 pub(crate) mod v4l2;
 
