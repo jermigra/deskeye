@@ -77,6 +77,18 @@ pub(super) fn render(
     summaries: &[DailySummary],
     options: HistoryRenderOptions<'_>,
 ) {
+    render_at(frame, area, dates, summaries, options, false);
+}
+
+/// Compact mode omits redundant status and keyboard hints, not history data.
+pub(super) fn render_at(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    dates: &[NaiveDate],
+    summaries: &[DailySummary],
+    options: HistoryRenderOptions<'_>,
+    compact: bool,
+) {
     let HistoryRenderOptions {
         selected,
         selected_summary,
@@ -89,27 +101,7 @@ pub(super) fn render(
         return;
     }
 
-    let header_height = area
-        .height
-        .min(3u16.saturating_add(warnings.entries().len() as u16));
-    let footer_height = area.height.saturating_sub(header_height).min(2);
-    let content_height = area.height.saturating_sub(header_height + footer_height);
-    let desired_detail_height = if area.height >= 18 {
-        7
-    } else if area.height >= 12 {
-        4
-    } else {
-        0
-    };
-    let detail_height = desired_detail_height.min(content_height.saturating_sub(1));
-    let list_height = content_height.saturating_sub(detail_height);
-    let chunks = Layout::vertical([
-        Constraint::Length(header_height),
-        Constraint::Length(list_height),
-        Constraint::Length(detail_height),
-        Constraint::Length(footer_height),
-    ])
-    .split(area);
+    let chunks = history_layout(area, warnings.entries().len(), compact, clear_confirmation);
 
     render_header(frame, chunks[0], dates.len(), status, warnings);
     render_day_list(
@@ -139,6 +131,69 @@ pub(super) fn render(
         &selected_achievements,
     );
     render_history_footer(frame, chunks[3], clear_confirmation);
+}
+
+fn history_layout(
+    area: Rect,
+    warning_count: usize,
+    compact: bool,
+    confirmation: bool,
+) -> [Rect; 4] {
+    let header_height = area
+        .height
+        .min((if compact { 2u16 } else { 3u16 }).saturating_add(warning_count as u16));
+    let footer_height = if compact && !confirmation {
+        0
+    } else {
+        area.height.saturating_sub(header_height).min(2)
+    };
+    let content_height = area.height.saturating_sub(header_height + footer_height);
+    let desired_detail_height = if area.height >= 18 {
+        7
+    } else if area.height >= 12 {
+        4
+    } else {
+        0
+    };
+    let detail_height = desired_detail_height.min(content_height.saturating_sub(1));
+    let list_height = content_height.saturating_sub(detail_height);
+    let chunks = Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Length(list_height),
+        Constraint::Length(detail_height),
+        Constraint::Length(footer_height),
+    ])
+    .split(area);
+
+    [chunks[0], chunks[1], chunks[2], chunks[3]]
+}
+
+fn first_visible_day(count: usize, selected: usize, visible: usize) -> usize {
+    selected
+        .saturating_sub(visible.saturating_sub(1) / 2)
+        .min(count.saturating_sub(visible))
+}
+
+pub(super) fn day_regions(
+    area: Rect,
+    count: usize,
+    selected: usize,
+    warning_count: usize,
+) -> Vec<(usize, Rect)> {
+    let list = history_layout(area, warning_count, true, false)[1];
+    // RECENT DAYS and the table's column headings each occupy one row.
+    let visible = usize::from(list.height.saturating_sub(2));
+    let first = first_visible_day(count, selected, visible);
+    (first..count)
+        .take(visible)
+        .enumerate()
+        .map(|(offset, index)| {
+            (
+                index,
+                Rect::new(list.x, list.y + 2 + offset as u16, list.width, 1),
+            )
+        })
+        .collect()
 }
 
 fn render_header(
@@ -246,9 +301,7 @@ fn render_day_list(
 
     let show_percentage = table_area.width >= 83;
     let visible_rows = usize::from(table_area.height.saturating_sub(1));
-    let last_first = dates.len().saturating_sub(visible_rows);
-    let preferred_first = selected.saturating_sub(visible_rows.saturating_sub(1) / 2);
-    let first_day = preferred_first.min(last_first);
+    let first_day = first_visible_day(dates.len(), selected, visible_rows);
     let rows = dates
         .iter()
         .enumerate()

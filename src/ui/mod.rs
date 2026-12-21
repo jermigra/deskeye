@@ -5,4 +5,12 @@ mod history;
 pub(crate) mod theme;
 mod widgets;
 
-pub use app::run;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Page {
+    Dashboard,
+    History,
+    Diagnostics,
+    Settings,
+}
+
+pub use app::terminal::{run, run_with_mouse};

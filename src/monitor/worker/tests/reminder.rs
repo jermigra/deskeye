@@ -32,7 +32,15 @@ fn notification_failure_preserves_banner_and_late_snooze_is_validated() {
         fail: true,
         action: Mutex::new(None),
     };
-    assert!(crate::notifications::show_with_notifier(&failed, commands.clone(), request).is_err());
+    assert!(
+        crate::notifications::show_with_notifier(
+            &failed,
+            commands.clone(),
+            request,
+            Box::new(|_| {}),
+        )
+        .is_err()
+    );
     assert!(worker.state.sitting_reminder_active);
     assert!(worker.commands.try_recv().is_err());
 
@@ -40,7 +48,8 @@ fn notification_failure_preserves_banner_and_late_snooze_is_validated() {
         fail: false,
         action: Mutex::new(None),
     };
-    crate::notifications::show_with_notifier(&notifier, commands, request).unwrap();
+    crate::notifications::show_with_notifier(&notifier, commands, request, Box::new(|_| {}))
+        .unwrap();
     let callback = notifier.action.lock().unwrap().take().unwrap();
     callback(NotificationAction::Snooze);
     let command = worker.commands.try_recv().unwrap();

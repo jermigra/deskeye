@@ -28,6 +28,7 @@ pub(super) struct RenderOptions<'a> {
     pub history_status: Option<&'a HistoryStatus>,
     pub goal_achievement: Option<StandingGoalAchievement>,
     pub goal_celebration_started_at: Option<Instant>,
+    pub show_live_status: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +60,7 @@ pub fn render(
             history_status: None,
             goal_achievement: None,
             goal_celebration_started_at: None,
+            show_live_status: true,
         },
     );
 }
@@ -77,6 +79,7 @@ pub(super) fn render_with_history_status(
         history_status,
         goal_achievement,
         goal_celebration_started_at,
+        show_live_status,
     } = options;
     let goal_options = GoalProgressOptions {
         summary: today_summary,
@@ -94,7 +97,7 @@ pub(super) fn render_with_history_status(
     let chunks = Layout::vertical([
         Constraint::Length(header_height),
         Constraint::Min(1),
-        Constraint::Length(2),
+        Constraint::Length(if footer_hint == Some("") { 0 } else { 2 }),
     ])
     .split(area);
     render_header(frame, chunks[0], state);
@@ -111,6 +114,7 @@ pub(super) fn render_with_history_status(
             displayed_motion_status,
             goal_options,
             history_status,
+            show_live_status,
         );
     } else {
         render_text_dashboard(
@@ -120,6 +124,7 @@ pub(super) fn render_with_history_status(
             displayed_motion_status,
             goal_options,
             history_status,
+            show_live_status,
         );
     }
     render_footer(frame, chunks[2], footer_hint);
@@ -241,6 +246,7 @@ fn render_activity(
     displayed_motion_status: MotionStatus,
     goal_options: GoalProgressOptions,
     history_status: Option<&HistoryStatus>,
+    show_live_status: bool,
 ) {
     if area.is_empty() {
         return;
@@ -308,6 +314,9 @@ fn render_activity(
         summary.and_then(DailySummary::average_standing_seconds),
         COLOR_GREEN,
     );
+    if !show_live_status {
+        return;
+    }
     section_heading(frame, rows[13], "LIVE STATUS");
     render_activity_state(frame, rows[14], &state.activity);
     render_labeled_status(
@@ -326,6 +335,7 @@ fn render_text_dashboard(
     displayed_motion_status: MotionStatus,
     goal_options: GoalProgressOptions,
     history_status: Option<&HistoryStatus>,
+    show_live_status: bool,
 ) {
     if area.is_empty() {
         return;
@@ -392,6 +402,9 @@ fn render_text_dashboard(
         y = y.saturating_add(1);
     }
 
+    if !show_live_status {
+        return;
+    }
     section_heading(frame, row(area, y), "LIVE STATUS");
     y = y.saturating_add(1);
     let live_status = format!(
@@ -980,6 +993,7 @@ mod tests {
                         history_status: None,
                         goal_achievement: None,
                         goal_celebration_started_at: None,
+                        show_live_status: true,
                     },
                 );
             })
@@ -1021,7 +1035,10 @@ mod tests {
                     render_with_history_status(
                         frame,
                         frame.area(),
-                        &MonitorState::default(),
+                        &MonitorState {
+                            position: Some(crate::domain::DeskPosition::Standing),
+                            ..Default::default()
+                        },
                         Some(summary(24 * 60)),
                         crate::domain::MotionStatus::Observing,
                         60,
@@ -1030,6 +1047,7 @@ mod tests {
                             history_status: None,
                             goal_achievement: None,
                             goal_celebration_started_at: None,
+                            show_live_status: true,
                         },
                     );
                 })
@@ -1068,6 +1086,7 @@ mod tests {
                         history_status: None,
                         goal_achievement: None,
                         goal_celebration_started_at: None,
+                        show_live_status: true,
                     },
                 );
             })
@@ -1107,6 +1126,7 @@ mod tests {
                             history_status: None,
                             goal_achievement: None,
                             goal_celebration_started_at: None,
+                            show_live_status: true,
                         },
                     );
                 })
@@ -1146,6 +1166,81 @@ mod tests {
     }
 
     #[test]
+    fn compact_dashboard_keeps_todays_session_averages_without_technical_status() {
+        for (width, height) in [(120, 30), (96, 30), (80, 26), (40, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let today = DailySummary {
+                sitting_seconds: 7_200,
+                standing_seconds: 3_600,
+                sitting_sessions: 4,
+                standing_sessions: 3,
+                ..summary(3_600)
+            };
+            terminal
+                .draw(|frame| {
+                    render_with_history_status(
+                        frame,
+                        frame.area(),
+                        &MonitorState::default(),
+                        Some(today),
+                        crate::domain::MotionStatus::Observing,
+                        60,
+                        RenderOptions {
+                            footer_hint: Some(""),
+                            history_status: None,
+                            goal_achievement: None,
+                            goal_celebration_started_at: None,
+                            show_live_status: false,
+                        },
+                    )
+                })
+                .unwrap();
+            let text = rendered_lines(&terminal).join("\n");
+            let (_, averages) = text.split_once("SESSION AVERAGES").unwrap();
+            assert!(
+                averages.contains("30m"),
+                "missing sitting average at {width}x{height}:\n{text}"
+            );
+            assert!(
+                averages.contains("20m"),
+                "missing standing average at {width}x{height}:\n{text}"
+            );
+            assert!(!text.contains("LIVE STATUS"));
+            assert!(!text.contains("Motion:"));
+        }
+    }
+
+    #[test]
+    fn missing_history_and_zero_sessions_do_not_invent_average_values() {
+        for today in [None, Some(summary(0))] {
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_with_history_status(
+                        frame,
+                        frame.area(),
+                        &MonitorState::default(),
+                        today,
+                        crate::domain::MotionStatus::Observing,
+                        60,
+                        RenderOptions {
+                            footer_hint: Some(""),
+                            history_status: None,
+                            goal_achievement: None,
+                            goal_celebration_started_at: None,
+                            show_live_status: false,
+                        },
+                    )
+                })
+                .unwrap();
+            let text = rendered_lines(&terminal).join("\n");
+            let (_, averages) = text.split_once("SESSION AVERAGES").unwrap();
+            assert_eq!(averages.matches('—').count(), 2);
+            assert!(!averages.contains("0m"));
+        }
+    }
+
+    #[test]
     fn achieved_goal_renders_a_full_bar_and_persistent_success_message() {
         let backend = TestBackend::new(120, 30);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -1169,6 +1264,7 @@ mod tests {
                         history_status: None,
                         goal_achievement: Some(achievement),
                         goal_celebration_started_at: None,
+                        show_live_status: true,
                     },
                 );
             })
