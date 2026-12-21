@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=DeskEye
+Comment=Track sit/stand desk position with your camera
+Exec=deskeye
+Icon=io.github.jermigra.DeskEye
+StartupWMClass=io.github.jermigra.DeskEye
+Terminal=false
+Categories=Utility;

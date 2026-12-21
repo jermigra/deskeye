@@ -21,10 +21,13 @@ required-features = ["terminal-preview"]
 maintainer = "jermigra <71725268+jermigra@users.noreply.github.com>"
 copyright = "2026 jermigra"
 license-file = ["LICENSE", "0"]
-extended-description = "A terminal companion that uses a desk-mounted camera to track sit/stand desk position locally. Supports Linux X11 and Wayland sessions; idle tracking depends on desktop support."
+extended-description = "A terminal application that uses a desk-mounted camera to track sit/stand desk position locally. Activity tracking uses supported Linux desktop sessions when available."
 depends = "$auto"
+default-features = false
 section = "utils"
 priority = "optional"
+conflicts = ["deskeye-desktop"]
+replaces = ["deskeye-desktop"]
 assets = [
     ["target/release/deskeye", "usr/bin/deskeye", "755"],
     ["README.md", "usr/share/doc/deskeye/README.md", "644"],
