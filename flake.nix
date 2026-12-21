@@ -24,7 +24,8 @@
               files = "\\.rs$|(^|/)Cargo\\.(toml|lock)$";
               settings = {
                 offline = false;
-                extraArgs = "--locked --workspace --all-targets";
+                extraArgs = "--locked --workspace --all-targets"
+                  + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux " --features terminal-preview";
                 denyWarnings = true;
               };
             };
@@ -42,15 +43,31 @@
               rustc
               rustfmt
               llvmPackages.libclang
-            ]) ++ preCommit.enabledPackages;
+            ])
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.gtk4
+                pkgs.vte-gtk4
+                pkgs.python3
+              ]
+              ++ preCommit.enabledPackages;
 
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            PKG_CONFIG_PATH = "${pkgs.opencv}/lib/pkgconfig";
+            PKG_CONFIG_PATH = pkgs.lib.makeSearchPath "lib/pkgconfig"
+              ([ pkgs.opencv ]
+                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.gtk4.dev pkgs.vte-gtk4.dev ]);
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
 
             shellHook =
               (pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-                export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [ pkgs.opencv ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+                export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [
+                  pkgs.opencv
+                  pkgs.gtk4
+                  pkgs.vte-gtk4
+                  pkgs.glib
+                  pkgs.pango
+                  pkgs.cairo
+                  pkgs.gdk-pixbuf
+                ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
               '')
               + preCommit.shellHook;
           };

@@ -2,10 +2,15 @@
 name = "deskeye"
 version = "0.1.2"
 edition = "2024"
-description = "Terminal-based sit/stand desk motion monitor"
+description = "Sit/stand desk motion monitor"
 license = "MIT"
 repository = "https://github.com/jermigra/deskeye"
 readme = "README.md"
+
+[features]
+default = []
+linux-desktop = ["dep:gtk4", "dep:ksni", "dep:vte4", "dep:serde_json", "dep:libc"]
+terminal-preview = ["linux-desktop"]
 
 [package.metadata.deb]
 maintainer = "jermigra <71725268+jermigra@users.noreply.github.com>"
@@ -53,6 +58,11 @@ serde.workspace = true
 toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+serde_json = { workspace = true, optional = true }
+gtk4 = { version = "0.10", default-features = false, optional = true }
+vte4 = { version = "0.9", default-features = false, features = ["v0_76"], optional = true }
+ksni = { version = "=0.3.9", default-features = false, features = ["blocking", "async-io"], optional = true }
 futures-lite.workspace = true
 notify-rust = "4.19"
 wayland-client.workspace = true
