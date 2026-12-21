@@ -27,6 +27,10 @@ use crate::{
 
 use super::history::HistoryStatus;
 
+#[cfg(all(feature = "terminal-preview", target_os = "linux"))]
+#[path = "preview.rs"]
+pub mod preview;
+
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 #[path = "embedded.rs"]
 pub(crate) mod embedded;
