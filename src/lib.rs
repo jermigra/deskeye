@@ -10,3 +10,6 @@ pub mod monitor;
 pub mod notifications;
 pub mod osal;
 pub mod ui;
+
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+pub(crate) mod desktop;

@@ -27,6 +27,9 @@ use crate::{
 
 use super::history::HistoryStatus;
 
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+#[path = "embedded.rs"]
+pub(crate) mod embedded;
 #[path = "interactions.rs"]
 mod interactions;
 #[path = "terminal.rs"]

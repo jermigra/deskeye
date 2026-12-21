@@ -6,6 +6,10 @@ pub(crate) mod theme;
 mod widgets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    all(target_os = "linux", feature = "linux-desktop"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
 pub(crate) enum Page {
     Dashboard,
     History,
@@ -13,4 +17,6 @@ pub(crate) enum Page {
     Settings,
 }
 
+#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+pub(crate) use app::embedded::run_embedded;
 pub use app::terminal::{run, run_with_mouse};
