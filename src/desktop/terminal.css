@@ -1,0 +1,18 @@
+window.deskeye { background: #10181e; color: #e6edef; }
+window.deskeye headerbar {
+    background: #17232b;
+    color: #e6edef;
+    border-bottom: 1px solid #2b3b44;
+    box-shadow: none;
+    min-height: 42px;
+}
+window.deskeye .brand { font-size: 14px; font-weight: 700; }
+window.deskeye headerbar button.deskeye-control { color: #bdcdd4; border-radius: 6px; box-shadow: none; }
+window.deskeye headerbar button.deskeye-control:hover { background: #283b46; color: #e6edef; }
+window.deskeye headerbar button.deskeye-control:focus-visible { outline-color: #5fc2d2; }
+/* GTK paints window-control hover discs on the image, not the outer button.
+   Keep native geometry/focus handling and avoid a second rectangular highlight. */
+window.deskeye headerbar windowcontrols button image { color: #bdcdd4; }
+window.deskeye headerbar windowcontrols button:hover image { background: #283b46; color: #e6edef; }
+window.deskeye headerbar windowcontrols button:active image { background: #36515e; color: #e6edef; }
+window.deskeye .notice { padding: 8px 16px; background: #342d23; color: #f2b153; }
