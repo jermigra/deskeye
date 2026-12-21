@@ -156,7 +156,11 @@ pub fn render_posture(
     position: Option<DeskPosition>,
     activity_active: bool,
 ) {
-    if area.is_empty() || area.width < MIN_WIDTH || area.height < COMPACT_HEIGHT as u16 {
+    if position.is_none()
+        || area.is_empty()
+        || area.width < MIN_WIDTH
+        || area.height < COMPACT_HEIGHT as u16
+    {
         return;
     }
 
@@ -176,12 +180,12 @@ pub fn render_posture(
     );
 }
 
-fn desk_top(position: Option<DeskPosition>, compact: bool) -> usize {
+fn desk_top(position: DeskPosition, compact: bool) -> usize {
     match (position, compact) {
-        (Some(DeskPosition::Standing), false) => 14,
-        (Some(DeskPosition::Standing), true) => 8,
-        (Some(DeskPosition::Sitting) | None, false) => 20,
-        (Some(DeskPosition::Sitting) | None, true) => 10,
+        (DeskPosition::Standing, false) => 14,
+        (DeskPosition::Standing, true) => 8,
+        (DeskPosition::Sitting, false) => 20,
+        (DeskPosition::Sitting, true) => 10,
     }
 }
 
@@ -191,19 +195,19 @@ fn paint_workstation(
     activity_active: bool,
     compact: bool,
 ) {
+    let Some(position) = position else {
+        return;
+    };
     let top = desk_top(position, compact);
     draw_desk(sprite, top, compact);
-    if activity_active && let Some(position) = position {
+    if activity_active {
         draw_person(sprite, position == DeskPosition::Standing, compact);
     }
     // The chair and person are in the foreground, hiding the desk behind them.
-    if position == Some(DeskPosition::Sitting) {
+    if position == DeskPosition::Sitting {
         draw_chair(sprite, top, compact);
     }
     draw_eye(sprite, top, compact);
-    if position.is_none() {
-        draw_question(sprite, top, compact);
-    }
 }
 
 fn draw_desk(sprite: &mut Sprite, top: usize, compact: bool) {
@@ -369,19 +373,6 @@ fn draw_eye(sprite: &mut Sprite, desk_top: usize, compact: bool) {
     }
 }
 
-fn draw_question(sprite: &mut Sprite, top: usize, compact: bool) {
-    if compact {
-        sprite.centered_stencil(top - 5, &["ggg", "  g", " gg", "   ", " g "]);
-    } else {
-        sprite.centered_stencil(
-            top - 10,
-            &[
-                " ggg ", "g   g", "    g", "   g ", "  g  ", "     ", "  g  ",
-            ],
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
@@ -464,13 +455,9 @@ mod tests {
     fn eye_stays_above_and_connected_to_the_desktop_in_every_state() {
         for compact in [false, true] {
             for width in MIN_WIDTH as usize..=ART_WIDTH {
-                for position in [
-                    None,
-                    Some(DeskPosition::Sitting),
-                    Some(DeskPosition::Standing),
-                ] {
+                for position in [DeskPosition::Sitting, DeskPosition::Standing] {
                     for active in [false, true] {
-                        let sprite = scene(width, position, active, compact);
+                        let sprite = scene(width, Some(position), active, compact);
                         let center = eye_center(&sprite);
                         let top = desk_top(position, compact);
                         let pupil = top - if compact { 5 } else { 6 };
@@ -498,12 +485,12 @@ mod tests {
             let seated_head = if compact { 2 } else { 6 };
             assert_eq!(sitting.pixels[seated_head][center], Some(HAIR_LIGHT));
             assert_eq!(standing.pixels[0][center], Some(HAIR_LIGHT));
-            let chair_row = desk_top(Some(DeskPosition::Sitting), compact) + 1;
+            let chair_row = desk_top(DeskPosition::Sitting, compact) + 1;
             assert_eq!(sitting.pixels[chair_row][center], Some(CHAIR));
             assert_eq!(standing.pixels[chair_row][center], Some(SWEATER));
             assert!(
-                desk_top(Some(DeskPosition::Standing), compact)
-                    < desk_top(Some(DeskPosition::Sitting), compact)
+                desk_top(DeskPosition::Standing, compact)
+                    < desk_top(DeskPosition::Sitting, compact)
             );
             for sprite in [&sitting, &standing] {
                 let shoe_color = if compact { SHOES } else { SHOE_SOLES };
@@ -534,14 +521,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_position_has_a_pixel_question_mark_above_the_desk() {
-        for compact in [false, true] {
-            let sprite = scene(ART_WIDTH, None, false, compact);
-            let top = desk_top(None, compact) - if compact { 5 } else { 10 };
-            assert_eq!(sprite.pixels[top][sprite.center], Some(EYE_GOLD));
-            let dot = top + if compact { 4 } else { 6 };
-            assert_eq!(sprite.pixels[dot][sprite.center], Some(EYE_GOLD));
-            assert_eq!(sprite.pixels[dot - 1][sprite.center], None);
+    fn unknown_position_omits_art_instead_of_inventing_a_pose_or_symbol() {
+        for height in [COMPACT_HEIGHT, FULL_HEIGHT] {
+            let buffer = render_at(Rect::new(0, 0, 54, height as u16), None, true);
+            assert_eq!(buffer, Buffer::empty(buffer.area));
         }
     }
 

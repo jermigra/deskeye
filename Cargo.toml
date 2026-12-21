@@ -27,6 +27,33 @@ assets = [
     ["docs/camera-sharing.md", "usr/share/doc/deskeye/docs/camera-sharing.md", "644"],
 ]
 
+[package.metadata.deb.variants.desktop]
+name = "deskeye-desktop"
+extended-description = "A Linux desktop app that uses a desk-mounted camera to track sit/stand desk position locally. Supports X11 and Wayland sessions; idle tracking depends on desktop support."
+features = ["linux-desktop"]
+default-features = false
+conflicts = ["deskeye"]
+replaces = ["deskeye"]
+merge-assets.append = [
+    ["packaging/io.github.jermigra.DeskEye.desktop", "usr/share/applications/io.github.jermigra.DeskEye.desktop", "644"],
+    ["assets/icons/source/app.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye.svg", "644"],
+    ["assets/icons/source/sitting.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-sitting.svg", "644"],
+    ["assets/icons/source/standing.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-standing.svg", "644"],
+    ["assets/icons/source/sitting-away.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-sitting-away.svg", "644"],
+    ["assets/icons/source/standing-away.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-standing-away.svg", "644"],
+    ["assets/icons/hicolor/16x16/apps/*.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["assets/icons/hicolor/22x22/apps/*.png", "usr/share/icons/hicolor/22x22/apps/", "644"],
+    ["assets/icons/hicolor/24x24/apps/*.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["assets/icons/hicolor/32x32/apps/*.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["assets/icons/hicolor/48x48/apps/*.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["assets/icons/hicolor/128x128/apps/*.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+]
+merge-assets.by.src = [
+    ["README.md", "usr/share/doc/deskeye-desktop/README.md", "644"],
+    ["docs/reference.md", "usr/share/doc/deskeye-desktop/docs/reference.md", "644"],
+    ["docs/camera-sharing.md", "usr/share/doc/deskeye-desktop/docs/camera-sharing.md", "644"],
+]
+
 [workspace]
 members = [".", "deskeye-engine", "tools/deskeye-replay"]
 resolver = "2"

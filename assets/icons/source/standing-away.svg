@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" role="img" aria-labelledby="title">
+  <title id="title">DeskEye — empty raised desk</title>
+  <!-- Empty workstation from src/ui/widgets/posture.rs; same crop and scale as active poses. -->
+  <g id="terminal-art" transform="translate(-2.5,0.75) scale(1.25)" shape-rendering="crispEdges">
+    <rect x="1" y="8" width="1" height="1" fill="#b0714b"/>
+    <rect x="2" y="8" width="19" height="1" fill="#e1aa6f"/>
+    <rect x="21" y="8" width="1" height="1" fill="#b0714b"/>
+    <rect x="1" y="9" width="1" height="1" fill="#b0714b"/>
+    <rect x="2" y="9" width="19" height="1" fill="#75493e"/>
+    <rect x="21" y="9" width="1" height="1" fill="#b0714b"/>
+    <rect x="4" y="10" width="1" height="1" fill="#788fa4"/>
+    <rect x="5" y="10" width="1" height="1" fill="#4c5b75"/>
+    <rect x="17" y="10" width="1" height="1" fill="#788fa4"/>
+    <rect x="18" y="10" width="1" height="1" fill="#4c5b75"/>
+    <rect x="4" y="11" width="1" height="1" fill="#788fa4"/>
+    <rect x="5" y="11" width="1" height="1" fill="#4c5b75"/>
+    <rect x="17" y="11" width="1" height="1" fill="#788fa4"/>
+    <rect x="18" y="11" width="1" height="1" fill="#4c5b75"/>
+    <rect x="4" y="12" width="1" height="1" fill="#788fa4"/>
+    <rect x="5" y="12" width="1" height="1" fill="#4c5b75"/>
+    <rect x="17" y="12" width="1" height="1" fill="#788fa4"/>
+    <rect x="18" y="12" width="1" height="1" fill="#4c5b75"/>
+    <rect x="4" y="13" width="1" height="1" fill="#788fa4"/>
+    <rect x="5" y="13" width="1" height="1" fill="#4c5b75"/>
+    <rect x="17" y="13" width="1" height="1" fill="#788fa4"/>
+    <rect x="18" y="13" width="1" height="1" fill="#4c5b75"/>
+    <rect x="4" y="14" width="1" height="1" fill="#788fa4"/>
+    <rect x="5" y="14" width="1" height="1" fill="#4c5b75"/>
+    <rect x="17" y="14" width="1" height="1" fill="#788fa4"/>
+    <rect x="18" y="14" width="1" height="1" fill="#4c5b75"/>
+    <rect x="4" y="15" width="1" height="1" fill="#788fa4"/>
+    <rect x="5" y="15" width="1" height="1" fill="#4c5b75"/>
+    <rect x="17" y="15" width="1" height="1" fill="#788fa4"/>
+    <rect x="18" y="15" width="1" height="1" fill="#4c5b75"/>
+    <rect x="4" y="16" width="1" height="1" fill="#788fa4"/>
+    <rect x="5" y="16" width="1" height="1" fill="#4c5b75"/>
+    <rect x="17" y="16" width="1" height="1" fill="#788fa4"/>
+    <rect x="18" y="16" width="1" height="1" fill="#4c5b75"/>
+    <rect x="2" y="17" width="6" height="1" fill="#4c5b75"/>
+    <rect x="15" y="17" width="6" height="1" fill="#4c5b75"/>
+  </g>
+</svg>
