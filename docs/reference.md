@@ -12,8 +12,8 @@ checks the scene at 2 FPS by default. By default, a position change requires at
 least four seconds of vertical motion followed by three seconds of confirmation.
 Confirmation can come from continued motion in the same direction or from
 stability. The camera should be upright and move with the desk: downward image
-motion means the desk is rising. Short adjustments may be ignored; use `f` to
-correct the position if needed. These timing thresholds can be changed in
+motion means the desk is rising. Short adjustments may be ignored; use the
+**Correct position** control if needed. These timing thresholds can be changed in
 settings.
 
 Weak visual evidence does not count toward a transition. Longer gaps or camera
@@ -31,26 +31,63 @@ the terminal app in System Settings > Privacy & Security > Camera.
 
 ## Run
 
+By default, DeskEye runs in the terminal on Linux and macOS:
+
 ```sh
 cargo run --locked --bin deskeye
 ```
 
-An optional explicit configuration path can be supplied:
+To build or run the Linux desktop app, opt in to its feature:
+
+```sh
+cargo run --locked --features linux-desktop --bin deskeye
+```
+
+The desktop app opens a compact embedded-terminal window and panel menu. Closing
+the window, `q`, or Ctrl+C hides controls, leaving monitoring and reminders
+running. Choose **Quit DeskEye** in the header, Ctrl+Shift+Q, or **Quit** in the
+tray menu to stop DeskEye. Unsaved settings can be saved, discarded, or kept by
+cancelling Quit. In a desktop build, add `--tui` to run the terminal interface
+explicitly:
+
+```sh
+cargo run --locked --features linux-desktop --bin deskeye -- --tui
+```
+
+Add `--mouse` to opt into mouse capture in the standalone terminal. The embedded
+interface always enables mouse controls.
+
+An optional explicit configuration path can be supplied in either mode:
 
 ```sh
 cargo run --locked --bin deskeye -- --config /path/to/config.toml
 ```
 
-The dashboard shows motion, desk position, elapsed time, and today's activity.
-Press `h` for history, `c` for settings, `d` for diagnostics, `f` to correct the
-position, or `q`, Escape, or Ctrl+C to quit. History browses recent days; `x`
-clears saved history after confirmation. Diagnostics show camera health and
-recent motion evidence. Monitoring continues while settings are open; save
-changes to apply them. Changing cameras asks you to set the desk position again.
+The tray icon and **Open DeskEye** menu item reopen the controls. The menu also
+opens History, Diagnostics, and Settings directly, and offers a confirmed
+position correction. The reusable window shows daily activity, today's average
+sitting and standing session lengths, standing-goal progress, camera and motion
+diagnostics, and editable settings.
+History browses recent days and clears only after confirmation. Settings are
+validated and saved when you choose **Save**; changing cameras asks you to set
+the desk position again. Vanilla GNOME may require a StatusNotifier indicator
+extension for panel icons; when no indicator host is available, use the
+applications launcher to reopen DeskEye.
 
-Settings include an optional sitting reminder. When it triggers, DeskEye shows
-an on-screen reminder and can send a desktop notification. On Linux, snoozing
-from the notification delays the next notification, not the on-screen reminder;
+Click the bottom navigation or press F1–F4 for Dashboard, History, Diagnostics,
+and Settings. A non-clickable blank row separates navigation from page actions.
+From Dashboard, `h`, `c`, and `d` also open those views; `f` corrects
+the position. The wheel scrolls history and diagnostics. In Diagnostics, `i`
+toggles technical details and `p` freezes the display.
+In Settings, click tabs and fields, use the −/+ controls,
+or press Enter to type a value. Header controls and Ctrl++/Ctrl+−/Ctrl+0 adjust
+the embedded text size. In the standalone terminal, `q` or Ctrl+C exits;
+Escape returns from a secondary view or exits from Dashboard/setup.
+
+Settings include an optional sitting reminder. When it triggers, DeskEye sends a
+desktop notification and shows the active reminder in its tray and window status.
+The terminal interface also shows it on screen. On Linux, snoozing from the
+notification delays the next notification, not the active reminder status;
 macOS notifications have no Snooze action.
 
 ## Local activity history
@@ -122,8 +159,55 @@ Run the project checks with:
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --features terminal-preview -- -D warnings
+cargo test --locked --workspace --all-targets --features terminal-preview
 bash tests/share-camera.sh
 ```
+
+Linux builds are terminal-only by default; enable the optional `linux-desktop`
+feature for the desktop window and tray. The Linux desktop parent owns
+monitoring, history, notifications, and the tray.
+Its TUI-only helper exchanges bounded messages over a private inherited Unix
+socket pair; hiding controls does not stop the parent, and failed controls can
+be reopened without resetting monitoring. Outside Nix, desktop builds require
+GTK4 and GTK4 VTE development files (`libgtk-4-dev` and
+`libvte-2.91-gtk4-dev` on Ubuntu 24.04); terminal-only builds do not.
+
+Tray and application icons use the terminal's pixel artwork, with a cropped
+character and desk eye on the dark app tile. Their SVG masters are in
+`assets/icons/source` and are packaged directly; preserve the crisp pixel edges
+and regenerate the PNGs with
+`nix shell nixpkgs#resvg -c python3 scripts/generate-icons.py`.
+Only 16, 22, 24, 32, and 48-pixel tray PNGs and a 128-pixel application fallback
+are generated. Unknown position uses the application icon, and warnings remain
+text rather than separate artwork.
+Linux desktop builds use
+`glib-compile-resources` (provided by the GTK/GLib development tools) to embed the
+icons for source launches as well as installed builds.
+
+An isolated sample-data preview of the embedded interface remains available:
+
+```sh
+nix develop -c cargo run --locked --features terminal-preview --example terminal-preview
+```
+
+It uses the production UI controller, input mapping, and renderers with an
+in-memory sample backend in a compact window. It does not open a camera, write
+settings/history, start a monitor, or replace the
+normal app. Click the bottom navigation or use F1–F4 to switch screens. Space
+switches the sample desk position outside Settings. The wheel scrolls history
+and diagnostics; Diagnostics starts with technical details hidden (`i` toggles
+details, `p` freezes). In Settings, click tabs and fields, use the −/+ controls,
+or press Enter to type a value. Save and Cancel affect sample state only.
+The header controls and Ctrl++/Ctrl+−/Ctrl+0 change the font size. Closing the window, `q`,
+or Ctrl+C hides it; rerun the command to reopen the same preview. **Quit preview**
+or Ctrl+Shift+Q ends it. Quit any older preview before running a rebuilt one.
+With a graphical session, append `-- --capture-dir target/terminal-preview` to
+run the rendered smoke check and save screenshots. This checks terminal mouse
+reports through the PTY, not real panel-host behavior.
+CI runs this smoke check and the live helper hide/restart integration test under
+Xvfb and an isolated D-Bus session; package variants are installed in separate
+clean Ubuntu containers.
 
 The camera-sharing tests use mocked tools, so they need no camera or kernel
 module. You can also lint the scripts with ShellCheck.

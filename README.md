@@ -3,9 +3,9 @@
 </p>
 
 <h1 align="center">DeskEye</h1>
-<p align="center">A little terminal companion for your standing desk.</p>
+<p align="center">A little companion for your standing desk.</p>
 
-If you bought a standing desk to move more but still find yourself sitting most of the day, DeskEye is for you. It uses your camera to track how long your desk stays in sitting and standing positions, and reminds you when you have been sitting for a while. It also checks for recent keyboard or mouse activity, pausing the timer when your computer has been idle for a while. Everything runs locally in your terminal.
+If you bought a standing desk to move more but still find yourself sitting most of the day, DeskEye is for you. It uses your camera to track how long your desk stays in sitting and standing positions, and reminds you when you have been sitting for a while. When supported by the desktop session, it checks recent keyboard or mouse activity and pauses the timer while your computer is idle. Everything runs locally on your computer.
 
 <p align="center">
   <img src="assets/deskeye-tui.png" alt="DeskEye's terminal dashboard showing desk position and standing goal" width="550">
@@ -15,11 +15,15 @@ If you bought a standing desk to move more but still find yourself sitting most 
 
 ### Ubuntu 24.04 (amd64)
 
-Download the `.deb` from [GitHub Releases](https://github.com/jermigra/deskeye/releases),
-then run from the download directory:
+Choose one package from [GitHub Releases](https://github.com/jermigra/deskeye/releases).
+They provide the same `deskeye` command and cannot be installed together.
 
 ```sh
+# Terminal UI (also suitable for headless Linux):
 sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb
+
+# Desktop window and tray icon:
+sudo apt install ./deskeye-desktop_*_ubuntu24.04_amd64.deb
 ```
 
 ### From source
@@ -31,7 +35,10 @@ nix develop
 cargo build --release --locked --bin deskeye
 ```
 
-Without Nix, install Rust, OpenCV, pkg-config, and Clang/libclang first.
+The default source build opens the terminal UI. On Linux, pass
+`--features linux-desktop` to build the window and tray. Without Nix, install
+Rust, OpenCV, pkg-config, and Clang/libclang first; Linux desktop builds also
+require GTK4 and GTK4 VTE development files.
 See the [technical reference](docs/reference.md#development) for development details.
 
 ## Get started
@@ -42,16 +49,19 @@ asked.
 Aim it at a stationary, detailed background—plants, pictures, or shelves give
 the camera something to track, and make an excellent excuse for more decorations.
 
-Run `deskeye` (or `./target/release/deskeye` from source). Choose your camera and
-tell DeskEye whether your desk is sitting or standing, then leave it running as
-you work and move your desk as usual.
+Run `deskeye` (or `./target/release/deskeye` from source). The terminal package
+and default source build open the terminal UI. The desktop package opens a
+window and tray on Linux; use `deskeye --tui` to open the terminal UI instead.
+macOS always opens the terminal UI. Choose your camera and tell DeskEye whether
+your desk is sitting or standing, then leave it running as you work and move your
+desk as usual.
 
 | Key | Action |
 | --- | --- |
 | `c` | Settings, including sitting reminders |
 | `h` | Daily sitting and standing history |
 | `f` | Correct the detected desk position |
-| `q` | Quit |
+| `q` | Exit the terminal UI or hide the desktop window |
 
 ## Privacy
 
@@ -65,9 +75,9 @@ or standing.
 
 A personal project under active development, currently targeting Linux with X11
 and Wayland sessions, and macOS.
-Detection isn't perfect; short desk adjustments may be ignored, and you can
-correct the position with `f`. Feedback and bug reports are welcome through
-[GitHub issues](https://github.com/jermigra/deskeye/issues).
+Detection isn't perfect; short desk adjustments may be ignored. Correct the
+position with `f` in the terminal UI or from the desktop menu. Feedback and bug
+reports are welcome through [GitHub issues](https://github.com/jermigra/deskeye/issues).
 
 ## More details
 
