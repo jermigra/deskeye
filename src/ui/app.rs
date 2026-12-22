@@ -80,6 +80,12 @@ enum ConfigRequestPurpose {
     CameraSelection,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfigLayout {
+    Keyboard,
+    Interactive,
+}
+
 #[derive(Clone, Debug)]
 struct PendingConfigRequest {
     request_id: u64,
@@ -1024,10 +1030,10 @@ impl App {
 
     fn render_config(&self, frame: &mut ratatui::Frame<'_>) {
         let area = centered(frame.area(), 88, 24);
-        self.render_config_at(frame, area, true);
+        self.render_config_at(frame, area, ConfigLayout::Keyboard);
     }
 
-    fn render_config_at(&self, frame: &mut ratatui::Frame<'_>, area: Rect, show_help: bool) {
+    fn render_config_at(&self, frame: &mut ratatui::Frame<'_>, area: Rect, layout: ConfigLayout) {
         let Some(draft) = self.settings_draft.as_ref() else {
             return;
         };
@@ -1129,7 +1135,7 @@ impl App {
                     Style::default()
                 },
             ));
-            if show_help {
+            if layout == ConfigLayout::Keyboard {
                 lines.push(line);
             } else {
                 // Clip the value to its own hit region, not underneath the
@@ -1142,7 +1148,7 @@ impl App {
         let help = if self.pending_config.is_some() {
             "Saving and applying settings…"
         } else if self.discard_confirmation {
-            if show_help {
+            if layout == ConfigLayout::Keyboard {
                 "Unsaved changes · press Esc again to discard or s to save"
             } else {
                 "Unsaved changes · Cancel again to discard"
@@ -1150,7 +1156,10 @@ impl App {
         } else {
             "←/→ or Tab: switch tabs · ↑/↓: select · +/-: adjust · Enter: type · s: save · Esc: cancel"
         };
-        if show_help || self.discard_confirmation || self.pending_config.is_some() {
+        if layout == ConfigLayout::Keyboard
+            || self.discard_confirmation
+            || self.pending_config.is_some()
+        {
             lines.push(Line::from(help));
         }
         if let Some(message) = &self.message {
@@ -1173,7 +1182,7 @@ impl App {
             ),
             area,
         );
-        if !show_help {
+        if layout == ConfigLayout::Interactive {
             let geometry = ConfigGeometry::new(area, self.settings_tab.count());
             for (rect, tab) in geometry.tabs.iter().zip(SettingsTab::ALL) {
                 let label = if tab == self.settings_tab {

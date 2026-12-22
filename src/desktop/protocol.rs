@@ -82,14 +82,36 @@ pub(crate) enum FromUi {
     CancelQuit,
 }
 
+#[derive(Clone, Copy)]
+enum ConnectionRole {
+    Host,
+    Ui,
+}
+
+impl ConnectionRole {
+    fn peer(self) -> Self {
+        match self {
+            Self::Host => Self::Ui,
+            Self::Ui => Self::Host,
+        }
+    }
+
+    fn wire_value(self) -> u8 {
+        match self {
+            Self::Host => 1,
+            Self::Ui => 0,
+        }
+    }
+}
+
 pub(crate) struct HostConnection(Connection<ToUi, FromUi>);
 pub(crate) struct UiConnection(Connection<FromUi, ToUi>);
 
 macro_rules! connection_api {
-    ($name:ident, $out:ty, $input:ty, $host:expr) => {
+    ($name:ident, $out:ty, $input:ty, $role:expr) => {
         impl $name {
             pub(crate) fn new(stream: UnixStream) -> io::Result<Self> {
-                Connection::new(stream, $host).map(Self)
+                Connection::new(stream, $role).map(Self)
             }
             pub(crate) fn send(&self, message: $out) -> io::Result<()> {
                 self.0.send(message)
@@ -104,8 +126,8 @@ macro_rules! connection_api {
         }
     };
 }
-connection_api!(HostConnection, ToUi, FromUi, true);
-connection_api!(UiConnection, FromUi, ToUi, false);
+connection_api!(HostConnection, ToUi, FromUi, ConnectionRole::Host);
+connection_api!(UiConnection, FromUi, ToUi, ConnectionRole::Ui);
 
 struct Shared {
     socket: UnixStream,
@@ -174,7 +196,7 @@ struct Connection<O, I> {
 }
 
 impl<O: Message, I: Message> Connection<O, I> {
-    fn new(stream: UnixStream, host: bool) -> io::Result<Self> {
+    fn new(stream: UnixStream, role: ConnectionRole) -> io::Result<Self> {
         // Only connected, unnamed socketpair endpoints are accepted. No public
         // address, filesystem socket, listener, or network transport exists here.
         if !stream.local_addr()?.is_unnamed() || !stream.peer_addr()?.is_unnamed() {
@@ -205,7 +227,7 @@ impl<O: Message, I: Message> Connection<O, I> {
             .spawn(move || {
                 let _ = write_loop(
                     &mut writer,
-                    host,
+                    role,
                     clock,
                     outgoing_rx,
                     send_state,
@@ -220,7 +242,7 @@ impl<O: Message, I: Message> Connection<O, I> {
             .spawn(move || {
                 let _ = read_loop(
                     &mut reader,
-                    host,
+                    role,
                     clock,
                     incoming_tx,
                     receive_state,
@@ -298,7 +320,7 @@ trait Message: Sized + Send + Sync + 'static {
 
 fn write_loop<O: Message>(
     stream: &mut UnixStream,
-    host: bool,
+    role: ConnectionRole,
     clock: Clock,
     queue: Receiver<O>,
     latest: Arc<Latest<O>>,
@@ -306,7 +328,7 @@ fn write_loop<O: Message>(
 ) -> io::Result<()> {
     let mut hello = Vec::from(*MAGIC);
     hello.extend(PROTOCOL_VERSION.to_be_bytes());
-    hello.push(u8::from(host));
+    hello.push(role.wire_value());
     hello.extend(clock.wall_nanos.to_be_bytes());
     write_all(stream, &hello, shared)?;
     let deadline = Instant::now() + FRAME_TIMEOUT;
@@ -337,7 +359,7 @@ fn write_loop<O: Message>(
 
 fn read_loop<I: Message>(
     stream: &mut UnixStream,
-    host: bool,
+    role: ConnectionRole,
     clock: Clock,
     queue: SyncSender<I>,
     latest: Arc<Latest<I>>,
@@ -352,7 +374,7 @@ fn read_loop<I: Message>(
     )?;
     if &hello[..8] != MAGIC
         || u32::from_be_bytes(hello[8..12].try_into().unwrap()) != PROTOCOL_VERSION
-        || hello[12] != u8::from(!host)
+        || hello[12] != role.peer().wire_value()
     {
         return Err(invalid("incompatible private UI protocol"));
     }

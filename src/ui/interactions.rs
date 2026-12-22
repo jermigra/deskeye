@@ -674,7 +674,8 @@ impl LiveUi {
             }
             Screen::Config => {
                 let config_area = centered(content, 88, 13);
-                self.app.render_config_at(frame, config_area, false);
+                self.app
+                    .render_config_at(frame, config_area, super::ConfigLayout::Interactive);
                 let geometry = ConfigGeometry::new(config_area, self.app.settings_tab.count());
                 self.hits.extend(
                     geometry

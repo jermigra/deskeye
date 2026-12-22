@@ -23,19 +23,37 @@ use crate::{
     monitor::{MonitorService, RuntimeEvent, commands::RuntimeCommand},
 };
 
-pub fn run(runtime: MonitorService, config: AppConfig) -> io::Result<()> {
-    run_with_mouse(runtime, config, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalPresentation {
+    Keyboard,
+    Interactive,
 }
 
-pub fn run_with_mouse(
+pub fn run(runtime: MonitorService, config: AppConfig) -> io::Result<()> {
+    run_with_presentation(runtime, config, TerminalPresentation::Keyboard)
+}
+
+pub fn run_with_mouse(runtime: MonitorService, config: AppConfig, mouse: bool) -> io::Result<()> {
+    let presentation = if mouse {
+        TerminalPresentation::Interactive
+    } else {
+        TerminalPresentation::Keyboard
+    };
+    run_with_presentation(runtime, config, presentation)
+}
+
+fn run_with_presentation(
     mut runtime: MonitorService,
     config: AppConfig,
-    mouse: bool,
+    presentation: TerminalPresentation,
 ) -> io::Result<()> {
-    let mut terminal = TerminalSession::enter_with_mouse(mouse)?;
+    let mut terminal = TerminalSession::enter_with_mouse(matches!(
+        presentation,
+        TerminalPresentation::Interactive
+    ))?;
     let commands = CommandClient(runtime.command_sender());
     let mut ui = LiveUi::new(config, UiHost::Standalone);
-    let result = run_loop(&runtime, &commands, &mut terminal, &mut ui, mouse);
+    let result = run_loop(&runtime, &commands, &mut terminal, &mut ui, presentation);
     runtime.stop();
     result
 }
@@ -45,7 +63,7 @@ fn run_loop(
     commands: &CommandClient,
     terminal: &mut TerminalSession,
     ui: &mut LiveUi,
-    mouse: bool,
+    presentation: TerminalPresentation,
 ) -> io::Result<()> {
     runtime
         .send(RuntimeCommand::DiscoverCameras)
@@ -86,17 +104,16 @@ fn run_loop(
             ui.app.notification_failed(error);
         }
         ui.tick(commands);
-        terminal.terminal.draw(|frame| {
-            if mouse {
-                ui.render(frame, frame.area());
-            } else {
-                ui.app.render(frame);
-            }
+        terminal.terminal.draw(|frame| match presentation {
+            TerminalPresentation::Keyboard => ui.app.render(frame),
+            TerminalPresentation::Interactive => ui.render(frame, frame.area()),
         })?;
         if event::poll(Duration::from_millis(100))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => ui.key(key, commands),
-                Event::Mouse(event) if mouse => ui.mouse(event, commands),
+                Event::Mouse(event) if presentation == TerminalPresentation::Interactive => {
+                    ui.mouse(event, commands)
+                }
                 Event::Resize(_, _) => ui.invalidate_hits(),
                 _ => {}
             }
