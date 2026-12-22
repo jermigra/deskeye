@@ -1,5 +1,4 @@
-//! Standalone runtime ownership and terminal-mode restoration. Presentation
-//! controllers never own the monitor or change the terminal's operating mode.
+//! Standalone monitor and input loop. Terminal mode is managed by `session`.
 
 use std::{
     io,
@@ -7,14 +6,10 @@ use std::{
     time::Duration,
 };
 
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
-use ratatui::{Terminal, backend::CrosstermBackend};
+use crossterm::event::{self, Event, KeyEventKind};
 
-use super::{
+use super::session::TerminalSession;
+use crate::ui::app::{
     CommandClient,
     interactions::{Effect, LiveUi, UiHost},
 };
@@ -51,7 +46,7 @@ fn run_with_presentation(
         presentation,
         TerminalPresentation::Interactive
     ))?;
-    let commands = CommandClient(runtime.command_sender());
+    let commands = CommandClient::new(runtime.command_sender());
     let mut ui = LiveUi::new(config, UiHost::Standalone);
     let result = run_loop(&runtime, &commands, &mut terminal, &mut ui, presentation);
     runtime.stop();
@@ -68,7 +63,7 @@ fn run_loop(
     runtime
         .send(RuntimeCommand::DiscoverCameras)
         .map_err(|_| io::Error::other("monitor runtime terminated unexpectedly"))?;
-    ui.app.request_history(commands);
+    ui.request_history(commands);
     let (notification_errors, received_errors) = mpsc::channel();
     let mut should_exit = false;
     while !should_exit {
@@ -87,7 +82,7 @@ fn run_loop(
                         let _ = errors.send(error);
                     }),
                 ) {
-                    ui.app.notification_failed(error);
+                    ui.notification_failed(error);
                 }
             } else {
                 ui.runtime_event(event, commands);
@@ -101,11 +96,11 @@ fn run_loop(
             break;
         }
         for error in received_errors.try_iter() {
-            ui.app.notification_failed(error);
+            ui.notification_failed(error);
         }
         ui.tick(commands);
         terminal.terminal.draw(|frame| match presentation {
-            TerminalPresentation::Keyboard => ui.app.render(frame),
+            TerminalPresentation::Keyboard => ui.render_keyboard(frame),
             TerminalPresentation::Interactive => ui.render(frame, frame.area()),
         })?;
         if event::poll(Duration::from_millis(100))? {
@@ -140,50 +135,6 @@ fn next_runtime_event(
         Err(TryRecvError::Disconnected) => {
             Err(io::Error::other("monitor runtime terminated unexpectedly"))
         }
-    }
-}
-
-pub(super) struct TerminalSession {
-    pub(super) terminal: Terminal<CrosstermBackend<io::Stdout>>,
-    mouse: bool,
-}
-
-impl TerminalSession {
-    pub(super) fn enter_with_mouse(mouse: bool) -> io::Result<Self> {
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
-            let _ = disable_raw_mode();
-            return Err(error);
-        }
-        if mouse && let Err(error) = execute!(stdout, EnableMouseCapture) {
-            let _ = execute!(stdout, DisableMouseCapture, LeaveAlternateScreen);
-            let _ = disable_raw_mode();
-            return Err(error);
-        }
-        let terminal = match Terminal::new(CrosstermBackend::new(stdout)) {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                if mouse {
-                    let _ = execute!(io::stdout(), DisableMouseCapture);
-                }
-                let _ = execute!(io::stdout(), LeaveAlternateScreen);
-                let _ = disable_raw_mode();
-                return Err(error);
-            }
-        };
-        Ok(Self { terminal, mouse })
-    }
-}
-
-impl Drop for TerminalSession {
-    fn drop(&mut self) {
-        if self.mouse {
-            let _ = execute!(self.terminal.backend_mut(), DisableMouseCapture);
-        }
-        let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
-        let _ = self.terminal.show_cursor();
     }
 }
 

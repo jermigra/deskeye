@@ -14,10 +14,10 @@ use crossterm::event::{
 };
 use ratatui::Frame;
 
-use super::{
+use super::session::TerminalSession;
+use crate::ui::app::{
     CommandClient, Screen,
     interactions::{Effect, LiveUi, UiHost},
-    terminal::TerminalSession,
 };
 use crate::{
     config::AppConfig,
@@ -112,7 +112,7 @@ impl Preview {
             })
             .collect();
         let (sender, requests) = mpsc::channel();
-        let commands = CommandClient(sender);
+        let commands = CommandClient::new(sender);
         let mut ui = LiveUi::new(config.clone(), UiHost::Embedded);
         ui.initialize(config, state, cameras(), &commands);
         let mut preview = Self {
@@ -166,7 +166,7 @@ impl Preview {
                         );
                         continue;
                     }
-                    let mut state = self.ui.app.state.clone();
+                    let mut state = self.ui.state().clone();
                     if state.camera_index != config.camera.device_index {
                         state.camera_index = config.camera.device_index;
                         state.position = None;
@@ -185,7 +185,7 @@ impl Preview {
                     .runtime_event(RuntimeEvent::CamerasDiscovered(cameras()), &self.commands),
                 RuntimeCommand::SetInitialPosition(position) => self.position(position),
                 RuntimeCommand::FlipPosition => {
-                    if let Some(position) = self.ui.app.state.position {
+                    if let Some(position) = self.ui.state().position {
                         self.position(position.opposite());
                     }
                 }
@@ -195,7 +195,7 @@ impl Preview {
     }
 
     fn position(&mut self, position: DeskPosition) {
-        let mut state = self.ui.app.state.clone();
+        let mut state = self.ui.state().clone();
         state.position = Some(position);
         state.position_since = Some(Instant::now());
         self.ui
@@ -203,7 +203,7 @@ impl Preview {
     }
 
     fn key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Char(' ') && self.ui.app.screen != Screen::Config {
+        if key.code == KeyCode::Char(' ') && self.ui.current_screen() != Screen::Config {
             let _ = self.commands.send(RuntimeCommand::FlipPosition);
         } else {
             self.ui.key(key, &self.commands);
@@ -354,20 +354,20 @@ mod tests {
     #[test]
     fn sample_settings_use_production_validation_and_acknowledgements() {
         let mut preview = Preview::new(false);
-        let original = preview.ui.app.config.clone();
+        let original = preview.ui.config().clone();
         key(&mut preview, KeyCode::F(4));
         key(&mut preview, KeyCode::Down);
         key(&mut preview, KeyCode::Char('0'));
         key(&mut preview, KeyCode::Char('s'));
-        assert_eq!(preview.ui.app.config, original);
-        assert!(preview.ui.app.error.is_some());
+        assert_eq!(preview.ui.config(), &original);
+        assert!(preview.ui.has_error());
         key(&mut preview, KeyCode::Backspace);
         key(&mut preview, KeyCode::Char('4'));
         key(&mut preview, KeyCode::Char('s'));
-        assert_eq!(preview.ui.app.config.camera.processing_fps, 4);
-        assert_eq!(preview.ui.app.screen, Screen::Dashboard);
-        assert!(preview.ui.app.pending_config.is_none());
-        assert_eq!(Preview::new(false).ui.app.config, original);
+        assert_eq!(preview.ui.config().camera.processing_fps, 4);
+        assert_eq!(preview.ui.current_screen(), Screen::Dashboard);
+        assert!(!preview.ui.configuration_pending());
+        assert_eq!(Preview::new(false).ui.config(), &original);
     }
 
     #[test]
@@ -376,11 +376,11 @@ mod tests {
         key(&mut preview, KeyCode::F(4));
         key(&mut preview, KeyCode::Char('+'));
         key(&mut preview, KeyCode::Char('s'));
-        assert_eq!(preview.ui.app.screen, Screen::Position);
-        assert_eq!(preview.ui.app.state.camera_index, Some(1));
-        assert!(preview.ui.app.state.position.is_none());
+        assert_eq!(preview.ui.current_screen(), Screen::Position);
+        assert_eq!(preview.ui.state().camera_index, Some(1));
+        assert!(preview.ui.state().position.is_none());
         key(&mut preview, KeyCode::Enter);
-        assert_eq!(preview.ui.app.state.position, Some(DeskPosition::Sitting));
+        assert_eq!(preview.ui.state().position, Some(DeskPosition::Sitting));
     }
 
     #[test]
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(preview.summaries.len(), 14);
         key(&mut preview, KeyCode::Char('y'));
         assert!(preview.summaries.is_empty());
-        assert!(preview.ui.app.history_dates.is_empty());
+        assert!(!preview.ui.has_history_dates());
         assert_eq!(Preview::new(false).summaries.len(), 14);
     }
 
@@ -399,10 +399,10 @@ mod tests {
     fn sample_shortcut_changes_position_but_never_intercepts_settings_input() {
         let mut preview = Preview::new(false);
         key(&mut preview, KeyCode::Char(' '));
-        assert_eq!(preview.ui.app.state.position, Some(DeskPosition::Standing));
+        assert_eq!(preview.ui.state().position, Some(DeskPosition::Standing));
         key(&mut preview, KeyCode::F(4));
         key(&mut preview, KeyCode::Char(' '));
-        assert_eq!(preview.ui.app.state.position, Some(DeskPosition::Standing));
+        assert_eq!(preview.ui.state().position, Some(DeskPosition::Standing));
         key(&mut preview, KeyCode::Char('q'));
         assert_eq!(preview.ui.effects.pop_front(), Some(Effect::Hide));
     }

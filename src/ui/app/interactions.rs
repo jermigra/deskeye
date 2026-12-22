@@ -28,7 +28,7 @@ use ratatui::{
 };
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Effect {
+pub(in crate::ui) enum Effect {
     Hide,
     Quit,
     QuitPending,
@@ -36,7 +36,7 @@ pub(super) enum Effect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum UiHost {
+pub(in crate::ui) enum UiHost {
     Standalone,
     Embedded,
 }
@@ -66,19 +66,19 @@ enum Action {
     QuitCancel,
 }
 
-pub(super) struct LiveUi {
-    pub(super) app: App,
+pub(in crate::ui) struct LiveUi {
+    app: App,
     host: UiHost,
     hits: Vec<(Rect, Action)>,
     area: Rect,
     queued_page: Option<Page>,
     quit_state: QuitState,
-    pub(super) effects: VecDeque<Effect>,
+    pub(in crate::ui) effects: VecDeque<Effect>,
     host_warning: Option<String>,
 }
 
 impl LiveUi {
-    pub(super) fn new(config: AppConfig, host: UiHost) -> Self {
+    pub(in crate::ui) fn new(config: AppConfig, host: UiHost) -> Self {
         Self {
             app: App::new(config),
             host,
@@ -91,10 +91,54 @@ impl LiveUi {
         }
     }
 
+    /// Request history through the shared controller rather than exposing its
+    /// application state to a runtime host.
+    pub(in crate::ui) fn request_history(&mut self, commands: &CommandClient) {
+        self.app.request_history(commands);
+    }
+
+    pub(in crate::ui) fn notification_failed(&mut self, error: std::io::Error) {
+        self.app.notification_failed(error);
+    }
+
+    pub(in crate::ui) fn render_keyboard(&self, frame: &mut Frame<'_>) {
+        self.app.render(frame);
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "linux-desktop"))]
+    pub(in crate::ui) fn config(&self) -> &AppConfig {
+        &self.app.config
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    pub(in crate::ui) fn state(&self) -> &MonitorState {
+        &self.app.state
+    }
+
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    pub(in crate::ui) fn current_screen(&self) -> Screen {
+        self.app.screen
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "linux-desktop"))]
+    pub(in crate::ui) fn has_error(&self) -> bool {
+        self.app.error.is_some()
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "linux-desktop"))]
+    pub(in crate::ui) fn configuration_pending(&self) -> bool {
+        self.app.pending_config.is_some()
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "linux-desktop"))]
+    pub(in crate::ui) fn has_history_dates(&self) -> bool {
+        !self.app.history_dates.is_empty()
+    }
+
     /// Bootstrap from the parent's current state, not the camera-selection
     /// event handler: applying a running camera would reset its known position.
     #[cfg(any(test, all(target_os = "linux", feature = "linux-desktop")))]
-    pub(super) fn initialize(
+    pub(in crate::ui) fn initialize(
         &mut self,
         config: AppConfig,
         state: MonitorState,
@@ -141,7 +185,7 @@ impl LiveUi {
     }
 
     #[cfg(any(test, all(target_os = "linux", feature = "linux-desktop")))]
-    pub(super) fn configuration(&mut self, config: AppConfig) {
+    pub(in crate::ui) fn configuration(&mut self, config: AppConfig) {
         // A clean open editor can follow external changes; a dirty editor (or
         // in-flight submission) remains exactly what the user was editing.
         if self.app.pending_config.is_none()
@@ -155,11 +199,11 @@ impl LiveUi {
     }
 
     #[cfg(any(test, all(target_os = "linux", feature = "linux-desktop")))]
-    pub(super) fn warning(&mut self, warning: Option<String>) {
+    pub(in crate::ui) fn warning(&mut self, warning: Option<String>) {
         self.host_warning = warning;
     }
 
-    pub(super) fn transport_failure(&mut self, error: String) {
+    pub(in crate::ui) fn transport_failure(&mut self, error: String) {
         if self.quit_state != QuitState::None {
             self.effects.push_back(Effect::CancelQuit);
         }
@@ -172,7 +216,7 @@ impl LiveUi {
         }
     }
 
-    pub(super) fn runtime_event(&mut self, event: RuntimeEvent, commands: &CommandClient) {
+    pub(in crate::ui) fn runtime_event(&mut self, event: RuntimeEvent, commands: &CommandClient) {
         let matched_save = matches!(&event, RuntimeEvent::ConfigurationApplied { request_id, config }
             if self.app.pending_config.as_ref().is_some_and(|pending| pending.request_id == *request_id && pending.submitted == *config));
         let rejected = matches!(&event, RuntimeEvent::ConfigurationRejected { request_id, config, .. }
@@ -202,17 +246,17 @@ impl LiveUi {
         self.invalidate_hits();
     }
 
-    pub(super) fn tick(&mut self, commands: &CommandClient) {
+    pub(in crate::ui) fn tick(&mut self, commands: &CommandClient) {
         if self.app.last_history_request.elapsed() >= Duration::from_secs(15) {
             self.app.request_history(commands);
         }
     }
 
-    pub(super) fn invalidate_hits(&mut self) {
+    pub(in crate::ui) fn invalidate_hits(&mut self) {
         self.hits.clear();
     }
 
-    pub(super) fn open_page(&mut self, page: Page, commands: &CommandClient) {
+    pub(in crate::ui) fn open_page(&mut self, page: Page, commands: &CommandClient) {
         if self.quit_state != QuitState::None || self.app.pending_config.is_some() {
             return;
         }
@@ -254,7 +298,7 @@ impl LiveUi {
                 .is_some_and(|draft| *draft != self.app.config)
     }
 
-    pub(super) fn request_quit(&mut self) {
+    pub(in crate::ui) fn request_quit(&mut self) {
         if self.quit_state != QuitState::None {
             self.effects.push_back(Effect::QuitPending);
             return;
@@ -328,7 +372,7 @@ impl LiveUi {
         self.invalidate_hits();
     }
 
-    pub(super) fn key(&mut self, key: KeyEvent, commands: &CommandClient) {
+    pub(in crate::ui) fn key(&mut self, key: KeyEvent, commands: &CommandClient) {
         if key.kind == KeyEventKind::Release {
             return;
         }
@@ -523,7 +567,7 @@ impl LiveUi {
         self.invalidate_hits();
     }
 
-    pub(super) fn mouse(&mut self, event: MouseEvent, commands: &CommandClient) {
+    pub(in crate::ui) fn mouse(&mut self, event: MouseEvent, commands: &CommandClient) {
         let point = Position::new(event.column, event.row);
         if !self.area.contains(point) {
             return;
@@ -607,7 +651,7 @@ impl LiveUi {
         }
     }
 
-    pub(super) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
+    pub(in crate::ui) fn render(&mut self, frame: &mut Frame<'_>, area: Rect) {
         self.area = area.intersection(frame.area());
         self.hits.clear();
         if self.area.is_empty() {

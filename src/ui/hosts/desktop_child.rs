@@ -10,14 +10,14 @@ use std::{
 use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::widgets::Paragraph;
 
-use super::{
-    CommandClient,
-    interactions::{Effect, LiveUi, UiHost},
-    terminal::TerminalSession,
-};
+use super::session::TerminalSession;
 use crate::{
     desktop::protocol::{FromUi, ToUi, UiConnection},
     monitor::RuntimeEvent,
+    ui::app::{
+        CommandClient,
+        interactions::{Effect, LiveUi, UiHost},
+    },
 };
 
 pub(crate) fn run_embedded(stream: UnixStream) -> io::Result<()> {
@@ -28,7 +28,7 @@ pub(crate) fn run_embedded(stream: UnixStream) -> io::Result<()> {
         let mut terminal = TerminalSession::enter_with_mouse(true)?;
         connection.send(FromUi::Ready)?;
         let (sender, received) = mpsc::channel();
-        let commands = CommandClient(sender);
+        let commands = CommandClient::new(sender);
         let mut ui: Option<LiveUi> = None;
         let mut requested_page = None;
         let mut warning = None;

@@ -1,3 +1,5 @@
+//! Shared UI state and screen behavior, independent of its runtime host.
+
 use std::{
     collections::VecDeque,
     io,
@@ -27,37 +29,31 @@ use crate::{
 
 use super::history::HistoryStatus;
 
-#[cfg(all(feature = "linux-desktop", target_os = "linux"))]
-#[path = "preview.rs"]
-pub mod preview;
-
-#[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-#[path = "embedded.rs"]
-pub(crate) mod embedded;
-#[path = "interactions.rs"]
-mod interactions;
-#[path = "terminal.rs"]
-pub(super) mod terminal;
+pub(super) mod interactions;
 
 /// A command endpoint, never the owner of a monitor or its shutdown lifecycle.
 #[derive(Clone)]
-struct CommandClient(Sender<RuntimeCommand>);
+pub(super) struct CommandClient(Sender<RuntimeCommand>);
 
 impl CommandClient {
-    fn send(
+    pub(super) fn new(sender: Sender<RuntimeCommand>) -> Self {
+        Self(sender)
+    }
+
+    pub(super) fn send(
         &self,
         command: RuntimeCommand,
     ) -> Result<(), std::sync::mpsc::SendError<RuntimeCommand>> {
         self.0.send(command)
     }
 
-    fn command_sender(&self) -> Sender<RuntimeCommand> {
+    pub(super) fn command_sender(&self) -> Sender<RuntimeCommand> {
         self.0.clone()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Screen {
+pub(super) enum Screen {
     Camera,
     Position,
     Dashboard,
