@@ -130,7 +130,6 @@ struct App {
     diagnostic_scroll: usize,
     diagnostics_frozen: Option<(MonitorState, Instant)>,
     diagnostics_details: bool,
-    quit: bool,
     today_summary: Option<DailySummary>,
     goal_achievements: Vec<StandingGoalAchievement>,
     goal_celebration_started_at: Option<Instant>,
@@ -176,7 +175,6 @@ impl App {
             diagnostic_scroll: 0,
             diagnostics_frozen: None,
             diagnostics_details: false,
-            quit: false,
             today_summary: None,
             goal_achievements: Vec::new(),
             goal_celebration_started_at: None,
@@ -265,7 +263,7 @@ impl App {
                 self.handle_goal_achieved(achievement, runtime);
             }
             RuntimeEvent::HistoryLoaded(result) => self.handle_history_loaded(result),
-            RuntimeEvent::Stopped => self.quit = true,
+            RuntimeEvent::Stopped => {}
         }
     }
 
@@ -411,32 +409,28 @@ impl App {
         })
     }
 
-    fn handle_key(&mut self, key: KeyEvent, runtime: &CommandClient) {
+    fn handle_key(&mut self, key: KeyEvent, runtime: &CommandClient) -> bool {
         if (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
             || key.code == KeyCode::Char('q')
         {
-            self.quit = true;
-            return;
+            return true;
         }
         if key.code == KeyCode::Esc {
             match self.screen {
                 Screen::Diagnostics => {
                     self.screen = Screen::Dashboard;
-                    return;
+                    return false;
                 }
                 Screen::Config => {}
                 Screen::History if self.clear_history_confirmation => {
                     self.clear_history_confirmation = false;
-                    return;
+                    return false;
                 }
                 Screen::History => {
                     self.screen = Screen::Dashboard;
-                    return;
+                    return false;
                 }
-                _ => {
-                    self.quit = true;
-                    return;
-                }
+                _ => return true,
             }
         }
         match self.screen {
@@ -447,6 +441,7 @@ impl App {
             Screen::History => self.handle_history_key(key, runtime),
             Screen::Config => self.handle_config_key(key, &runtime.command_sender()),
         }
+        false
     }
 
     fn handle_camera_key(&mut self, key: KeyEvent, runtime: &CommandClient) {
@@ -1370,7 +1365,6 @@ mod tests {
             app.error.as_deref(),
             Some("Could not deliver sitting reminder notification: session bus unavailable")
         );
-        assert!(!app.quit);
     }
 
     #[test]

@@ -16,7 +16,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 
 use super::{
     CommandClient,
-    interactions::{Effect, LiveUi},
+    interactions::{Effect, LiveUi, UiHost},
 };
 use crate::{
     config::AppConfig,
@@ -34,7 +34,7 @@ pub fn run_with_mouse(
 ) -> io::Result<()> {
     let mut terminal = TerminalSession::enter_with_mouse(mouse)?;
     let commands = CommandClient(runtime.command_sender());
-    let mut ui = LiveUi::new(config, false);
+    let mut ui = LiveUi::new(config, UiHost::Standalone);
     let result = run_loop(&runtime, &commands, &mut terminal, &mut ui, mouse);
     runtime.stop();
     result
@@ -52,7 +52,8 @@ fn run_loop(
         .map_err(|_| io::Error::other("monitor runtime terminated unexpectedly"))?;
     ui.app.request_history(commands);
     let (notification_errors, received_errors) = mpsc::channel();
-    while !ui.app.quit {
+    let mut should_exit = false;
+    while !should_exit {
         while let Some(event) = next_runtime_event(runtime.try_recv())? {
             if let RuntimeEvent::ReminderNotificationRequested {
                 reminder_id,
@@ -73,11 +74,12 @@ fn run_loop(
             } else {
                 ui.runtime_event(event, commands);
             }
-            if ui.app.quit {
+            if drain_exit_effects(ui) {
+                should_exit = true;
                 break;
             }
         }
-        if ui.app.quit {
+        if should_exit {
             break;
         }
         for error in received_errors.try_iter() {
@@ -99,14 +101,17 @@ fn run_loop(
                 _ => {}
             }
         }
-        while let Some(effect) = ui.effects.pop_front() {
-            match effect {
-                Effect::Quit | Effect::Hide => ui.app.quit = true,
-                Effect::QuitPending | Effect::CancelQuit => {}
-            }
-        }
+        should_exit = drain_exit_effects(ui);
     }
     Ok(())
+}
+
+fn drain_exit_effects(ui: &mut LiveUi) -> bool {
+    let mut should_exit = false;
+    while let Some(effect) = ui.effects.pop_front() {
+        should_exit |= matches!(effect, Effect::Quit | Effect::Hide);
+    }
+    should_exit
 }
 
 fn next_runtime_event(

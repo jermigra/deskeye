@@ -36,6 +36,12 @@ pub(super) enum Effect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UiHost {
+    Standalone,
+    Embedded,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuitState {
     None,
     Confirm,
@@ -62,7 +68,7 @@ enum Action {
 
 pub(super) struct LiveUi {
     pub(super) app: App,
-    embedded: bool,
+    host: UiHost,
     hits: Vec<(Rect, Action)>,
     area: Rect,
     queued_page: Option<Page>,
@@ -72,10 +78,10 @@ pub(super) struct LiveUi {
 }
 
 impl LiveUi {
-    pub(super) fn new(config: AppConfig, embedded: bool) -> Self {
+    pub(super) fn new(config: AppConfig, host: UiHost) -> Self {
         Self {
             app: App::new(config),
-            embedded,
+            host,
             hits: Vec::new(),
             area: Rect::default(),
             queued_page: None,
@@ -173,9 +179,11 @@ impl LiveUi {
             if self.app.pending_config.as_ref().is_some_and(|pending| pending.request_id == *request_id && pending.submitted == *config));
         let stopped = matches!(event, RuntimeEvent::Stopped);
         self.app.handle_runtime_event(event, commands);
-        if stopped && self.embedded {
-            self.app.quit = false;
-            self.transport_failure("Monitor runtime stopped".into());
+        if stopped {
+            match self.host {
+                UiHost::Standalone => self.effects.push_back(Effect::Quit),
+                UiHost::Embedded => self.transport_failure("Monitor runtime stopped".into()),
+            }
         }
         if rejected {
             if self.quit_state != QuitState::None {
@@ -325,12 +333,12 @@ impl LiveUi {
             return;
         }
         self.invalidate_hits();
-        if !self.embedded
+        if self.host == UiHost::Standalone
             && (key.code == KeyCode::Char('q')
                 || (key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL)))
         {
-            self.app.quit = true;
+            self.effects.push_back(Effect::Quit);
             return;
         }
         if self.quit_state != QuitState::None {
@@ -348,12 +356,12 @@ impl LiveUi {
             .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
             && matches!(key.code, KeyCode::Char('q' | 'Q'))
         {
-            if self.embedded {
+            if self.host == UiHost::Embedded {
                 self.request_quit();
             } else {
                 // The keyboard-only standalone renderer has no quit modal;
                 // retain its normal q/Ctrl+C exit behavior.
-                self.app.quit = true;
+                self.effects.push_back(Effect::Quit);
             }
             return;
         }
@@ -369,7 +377,7 @@ impl LiveUi {
             );
             return;
         }
-        if self.embedded
+        if self.host == UiHost::Embedded
             && (key.code == KeyCode::Char('q')
                 || (key.code == KeyCode::Char('c')
                     && key.modifiers.contains(KeyModifiers::CONTROL)))
@@ -377,7 +385,7 @@ impl LiveUi {
             self.effects.push_back(Effect::Hide);
             return;
         }
-        if self.embedded
+        if self.host == UiHost::Embedded
             && key.code == KeyCode::Esc
             && !matches!(
                 self.app.screen,
@@ -436,7 +444,9 @@ impl LiveUi {
                 _ => {}
             }
         }
-        self.app.handle_key(key, commands);
+        if self.app.handle_key(key, commands) {
+            self.effects.push_back(Effect::Quit);
+        }
     }
 
     fn reselect(&mut self, commands: &CommandClient) {
@@ -476,10 +486,10 @@ impl LiveUi {
         }
         match action {
             Action::Hide => {
-                if self.embedded {
+                if self.host == UiHost::Embedded {
                     self.effects.push_back(Effect::Hide);
                 } else {
-                    self.app.quit = true;
+                    self.effects.push_back(Effect::Quit);
                 }
             }
             Action::Quit => self.request_quit(),
@@ -624,7 +634,7 @@ impl LiveUi {
             (" F3 Diagnostics ", Action::Page(Page::Diagnostics)),
             (" F4 Settings ", Action::Page(Page::Settings)),
         ];
-        if !self.embedded {
+        if self.host == UiHost::Standalone {
             navigation.extend([("[Exit]", Action::Hide), ("[Quit]", Action::Quit)]);
         }
         self.controls(frame, rows[4], &navigation);
@@ -940,7 +950,14 @@ mod tests {
     fn fixture(embedded: bool) -> (LiveUi, CommandClient, Receiver<RuntimeCommand>) {
         let (sender, received) = mpsc::channel();
         (
-            LiveUi::new(AppConfig::default(), embedded),
+            LiveUi::new(
+                AppConfig::default(),
+                if embedded {
+                    UiHost::Embedded
+                } else {
+                    UiHost::Standalone
+                },
+            ),
             CommandClient(sender),
             received,
         )
@@ -1389,7 +1406,6 @@ mod tests {
         );
         assert_eq!(ui.effects.pop_front(), Some(Effect::Hide));
         assert!(ui.app.pending_config.is_some());
-        assert!(!ui.app.quit);
         assert!(received.try_recv().is_err());
     }
 
@@ -1436,9 +1452,27 @@ mod tests {
             assert!(ui.app.pending_config.is_some());
 
             ui.key(exit, &commands);
-            assert!(ui.app.quit);
+            assert_eq!(ui.effects.pop_front(), Some(Effect::Quit));
             assert!(ui.app.pending_config.is_some());
             assert_eq!(ui.quit_state, QuitState::None);
+        }
+    }
+
+    #[test]
+    fn stopped_runtime_exits_standalone_but_reports_embedded_failure() {
+        for host in [UiHost::Standalone, UiHost::Embedded] {
+            let (mut ui, commands, _received) = fixture(host == UiHost::Embedded);
+            ui.runtime_event(RuntimeEvent::Stopped, &commands);
+            match host {
+                UiHost::Standalone => {
+                    assert_eq!(ui.effects.pop_front(), Some(Effect::Quit));
+                    assert!(ui.app.error.is_none());
+                }
+                UiHost::Embedded => {
+                    assert!(ui.effects.is_empty());
+                    assert_eq!(ui.app.error.as_deref(), Some("Monitor runtime stopped"));
+                }
+            }
         }
     }
 
@@ -1460,9 +1494,8 @@ mod tests {
             ),
             &commands,
         );
-        assert!(ui.app.quit);
+        assert_eq!(ui.effects.pop_front(), Some(Effect::Quit));
         assert_eq!(ui.quit_state, QuitState::None);
-        assert!(ui.effects.is_empty());
     }
 
     #[test]
@@ -1471,8 +1504,10 @@ mod tests {
             let (mut ui, commands, received) = fixture(embedded);
             running(&mut ui, &commands);
             key(&mut ui, &commands, KeyCode::Esc);
-            assert_eq!(ui.app.quit, !embedded);
-            assert_eq!(ui.effects.pop_front(), embedded.then_some(Effect::Hide));
+            assert_eq!(
+                ui.effects.pop_front(),
+                Some(if embedded { Effect::Hide } else { Effect::Quit })
+            );
             assert!(
                 received
                     .try_iter()
@@ -1564,7 +1599,6 @@ mod tests {
                             assert_eq!(ui.app.clear_history_confirmation, confirming);
                             assert!(received.try_recv().is_err());
                             assert!(ui.effects.is_empty());
-                            assert!(!ui.app.quit);
                         }
                     }
                 }

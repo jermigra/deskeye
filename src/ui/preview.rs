@@ -16,7 +16,7 @@ use ratatui::Frame;
 
 use super::{
     CommandClient, Screen,
-    interactions::{Effect, LiveUi},
+    interactions::{Effect, LiveUi, UiHost},
     terminal::TerminalSession,
 };
 use crate::{
@@ -113,7 +113,7 @@ impl Preview {
             .collect();
         let (sender, requests) = mpsc::channel();
         let commands = CommandClient(sender);
-        let mut ui = LiveUi::new(config.clone(), true);
+        let mut ui = LiveUi::new(config.clone(), UiHost::Embedded);
         ui.initialize(config, state, cameras(), &commands);
         let mut preview = Self {
             ui,
@@ -405,6 +405,5 @@ mod tests {
         assert_eq!(preview.ui.app.state.position, Some(DeskPosition::Standing));
         key(&mut preview, KeyCode::Char('q'));
         assert_eq!(preview.ui.effects.pop_front(), Some(Effect::Hide));
-        assert!(!preview.ui.app.quit);
     }
 }

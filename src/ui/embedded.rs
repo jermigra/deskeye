@@ -12,7 +12,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{
     CommandClient,
-    interactions::{Effect, LiveUi},
+    interactions::{Effect, LiveUi, UiHost},
     terminal::TerminalSession,
 };
 use crate::{
@@ -47,7 +47,7 @@ pub(crate) fn run_embedded(stream: UnixStream) -> io::Result<()> {
                             ui.configuration(config);
                             ui.runtime_event(RuntimeEvent::StateChanged(state), &commands);
                         } else {
-                            let mut controller = LiveUi::new(config.clone(), true);
+                            let mut controller = LiveUi::new(config.clone(), UiHost::Embedded);
                             if let Some(page) = requested_page.take() {
                                 controller.open_page(page, &commands);
                             }
