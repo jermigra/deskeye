@@ -2,7 +2,8 @@
 # Run as root inside a fresh Ubuntu 24.04 environment, not a development host.
 set -euo pipefail
 
-package=$(realpath -- "${1:?usage: test-deb.sh PACKAGE.deb}")
+package=$(realpath -- "${1:?usage: test-deb.sh PACKAGE.deb EXPECTED_VERSION}")
+expected_version=${2:?usage: test-deb.sh PACKAGE.deb EXPECTED_VERSION}
 # shellcheck source=/dev/null
 source /etc/os-release
 if [[ $ID != ubuntu || $VERSION_ID != 24.04 || $(dpkg --print-architecture) != amd64 ]]; then
@@ -22,6 +23,14 @@ done
 
 package_name=$(dpkg-deb --field "$package" Package)
 test "$(dpkg-deb --field "$package" Architecture)" = amd64
+package_version=$(dpkg-deb --field "$package" Version)
+case "$package_version" in
+    "$expected_version"|"$expected_version"-*) ;;
+    *)
+        echo "Package version $package_version does not match Cargo version $expected_version." >&2
+        exit 1
+        ;;
+esac
 case "$package_name" in
     deskeye)
         variant=terminal
@@ -137,7 +146,12 @@ help_output=$(env -u DISPLAY -u WAYLAND_DISPLAY deskeye --help)
 grep -Fq -- '--tui' <<< "$help_output"
 grep -Fq -- '--mouse' <<< "$help_output"
 printf '%s\n' "$help_output"
-env -u DISPLAY -u WAYLAND_DISPLAY deskeye --version
+app_version=$(env -u DISPLAY -u WAYLAND_DISPLAY deskeye --version)
+if [[ $app_version != "deskeye $expected_version" ]]; then
+    echo "Application version '$app_version' does not match Cargo version $expected_version." >&2
+    exit 1
+fi
+printf '%s\n' "$app_version"
 if [[ $variant == desktop ]]; then
     if headless_error=$(env -u DISPLAY -u WAYLAND_DISPLAY deskeye 2>&1); then
         echo 'Desktop launch unexpectedly succeeded without a display.' >&2

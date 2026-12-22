@@ -92,12 +92,14 @@ jobs:
           sha256sum --check SHA256SUMS
 
       - name: Test installation without development tools
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           for package in dist/*.deb; do
             docker run --rm --pull always \
               --mount "type=bind,source=$PWD/dist,target=/packages,readonly" \
               --mount "type=bind,source=$PWD/scripts/test-deb.sh,target=/test-deb.sh,readonly" \
-              ubuntu:24.04 bash /test-deb.sh "/packages/$(basename "$package")"
+              ubuntu:24.04 bash /test-deb.sh "/packages/$(basename "$package")" "$VERSION"
           done
 
       - name: Save verified release assets
