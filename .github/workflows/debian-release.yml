@@ -87,9 +87,113 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  windows-build:
+    name: Windows Server 2025 / x64 MSVC
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}\vcpkg
+      VCPKGRS_TRIPLET: x64-windows-static
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: microsoft/vcpkg
+          ref: b7166029df99aac036d2051d084c681fd313215b
+          path: vcpkg
+          persist-credentials: false
+
+      - name: Install pinned LLVM for libclang
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install llvm --version=22.1.7 --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$env:LIBCLANG_PATH\libclang.dll")) {
+            throw "libclang.dll was not found under $env:LIBCLANG_PATH"
+          }
+          $clangVersion = (& "$env:LIBCLANG_PATH\clang.exe" --version | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($clangVersion -notmatch 'clang version (\d+)\.' -or [int]$Matches[1] -lt 22) {
+            throw "Clang 22 or newer is required; found: $clangVersion"
+          }
+
+      - name: Bootstrap pinned vcpkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:VCPKG_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Cache OpenCV native dependencies
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: vcpkg/installed
+          key: vcpkg-windows-2025-x64-${{ hashFiles('vcpkg.json') }}-llvm22.1.7
+
+      - name: Install pinned OpenCV dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-install-root "$env:VCPKG_ROOT\installed"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$env:VCPKG_ROOT\installed\x64-windows-static\include\opencv4\opencv2\core.hpp")) {
+            throw 'The pinned OpenCV package did not install its headers.'
+          }
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action
+        with:
+          toolchain: 1.100.1
+          target: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Check and build Windows workspace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-CargoCheck([string[]] $Arguments) {
+            cargo @Arguments
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Invoke-CargoCheck @('fmt', '--all', '--', '--check')
+          Invoke-CargoCheck @('clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings')
+          Invoke-CargoCheck @('test', '--locked', '--workspace')
+          Invoke-CargoCheck @('build', '--release', '--locked', '--bin', 'deskeye', '--target', 'x86_64-pc-windows-msvc')
+
+      - name: Read package version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content 'Cargo.toml' -Raw
+          $match = [regex]::Match($manifest, '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$')
+          if (-not $match.Success) { throw 'Could not read package version from Cargo.toml.' }
+          "version=$($match.Groups[1].Value)" >> $env:GITHUB_OUTPUT
+
+      - name: Package and smoke-test Windows ZIP
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/package-windows.ps1 -Version $env:VERSION
+
+      - name: Save verified Windows release asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deskeye-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     name: Prepare draft release
-    needs: build
+    needs: [build, windows-build]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -99,11 +203,19 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: deskeye-ubuntu24.04-amd64
-          path: dist
+          path: dist/debian
 
-      - name: Verify downloaded assets
-        working-directory: dist
-        run: sha256sum --check SHA256SUMS
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: deskeye-windows-x64
+          path: dist/windows
+
+      - name: Create and verify checksums for all platform assets
+        run: |
+          cp dist/debian/*.deb dist/windows/*.zip dist/
+          cd dist
+          sha256sum ./*.deb ./*.zip > SHA256SUMS
+          sha256sum --check SHA256SUMS
 
       - name: Create draft with tested downloads
         env:
@@ -111,12 +223,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist/*.deb dist/SHA256SUMS \
+          gh release create "$TAG" dist/*.deb dist/*.zip dist/SHA256SUMS \
             --draft --verify-tag --title "DeskEye $TAG" --generate-notes \
             --notes-file - <<'NOTES'
-          For Ubuntu 24.04 on x86-64 (amd64), with an X11 or Wayland session and a desk-mounted camera.
+          For Ubuntu 24.04 on x86-64 (amd64), with an X11 or Wayland session, or Windows 11 on x86-64, with a desk-mounted camera.
 
-          Install the downloaded package with `sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb`, then run `deskeye`.
+          On Ubuntu, install with `sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb`, then run `deskeye`. On Windows, extract the ZIP and run `deskeye.exe` from Windows Terminal or another terminal.
 
-          Before publishing: verify SHA256SUMS and manually test camera detection, X11 idle tracking, GNOME Wayland idle tracking, ext-idle-notify Wayland tracking, and notifications. Replace this checklist with your release highlights.
+          Before publishing: verify SHA256SUMS and manually test camera detection, X11 and Wayland idle tracking, and notifications on Ubuntu, plus camera capture on Windows 11. Windows desktop notifications are not included; reminders remain in the terminal.
           NOTES
