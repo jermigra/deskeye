@@ -165,11 +165,12 @@ bash tests/share-camera.sh
 ```
 
 Linux builds are terminal-only by default; enable the optional `linux-desktop`
-feature for the desktop window and tray. The Linux desktop parent owns
-monitoring, history, notifications, and the tray.
-Its TUI-only helper exchanges bounded messages over a private inherited Unix
-socket pair; hiding controls does not stop the parent, and failed controls can
-be reopened without resetting monitoring. Outside Nix, desktop builds require
+feature for the desktop window and tray. The desktop application coordinates the
+window, tray, notifications, and `MonitorService`; the service's background
+worker owns camera monitoring, activity tracking, and history. Its terminal UI
+child exchanges bounded messages over a private inherited Unix socket pair;
+hiding controls does not stop the application, and failed controls can be
+reopened without resetting monitoring. Outside Nix, desktop builds require
 GTK4 and GTK4 VTE development files (`libgtk-4-dev` and
 `libvte-2.91-gtk4-dev` on Ubuntu 24.04); terminal-only builds do not.
 
