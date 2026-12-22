@@ -12,15 +12,7 @@ use super::{
 pub(crate) struct LinuxNotifier;
 
 impl Notifier for LinuxNotifier {
-    fn show(&self, request: ReminderNotification, on_action: ActionHandler) -> io::Result<()> {
-        self.show_with_error(
-            request,
-            on_action,
-            Box::new(|error| eprintln!("could not deliver sitting reminder: {error}")),
-        )
-    }
-
-    fn show_with_error(
+    fn show(
         &self,
         request: ReminderNotification,
         on_action: ActionHandler,

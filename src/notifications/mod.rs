@@ -36,7 +36,7 @@ pub(crate) fn show_with_notifier(
     request: ReminderNotification,
     on_error: DeliveryErrorHandler,
 ) -> io::Result<()> {
-    notifier.show_with_error(
+    notifier.show(
         request,
         Box::new(move |action| match action {
             NotificationAction::Snooze => {
@@ -62,11 +62,7 @@ mod tests {
     }
 
     impl Notifier for FakeNotifier {
-        fn show(&self, request: ReminderNotification, on_action: ActionHandler) -> io::Result<()> {
-            self.show_with_error(request, on_action, Box::new(|_| {}))
-        }
-
-        fn show_with_error(
+        fn show(
             &self,
             request: ReminderNotification,
             on_action: ActionHandler,

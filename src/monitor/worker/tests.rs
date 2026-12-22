@@ -216,11 +216,7 @@ struct DeferredNotifier {
 }
 
 impl Notifier for DeferredNotifier {
-    fn show(&self, request: ReminderNotification, action: ActionHandler) -> io::Result<()> {
-        self.show_with_error(request, action, Box::new(|_| {}))
-    }
-
-    fn show_with_error(
+    fn show(
         &self,
         _: ReminderNotification,
         action: ActionHandler,

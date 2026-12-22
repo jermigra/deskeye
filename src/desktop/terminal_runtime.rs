@@ -424,10 +424,8 @@ impl DesktopRuntime {
                     self.refresh_warning();
                 }
                 TrayAction::TrayUnavailable => {
-                    let newly_missing = !matches!(
-                        &self.tray_availability,
-                        TrayAvailability::Unavailable(_)
-                    );
+                    let newly_missing =
+                        !matches!(&self.tray_availability, TrayAvailability::Unavailable(_));
                     self.tray_availability = TrayAvailability::Unavailable(
                         "Panel indicator unavailable. Use Applications to reopen DeskEye.".into(),
                     );

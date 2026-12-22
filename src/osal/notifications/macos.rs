@@ -20,15 +20,7 @@ use super::{
 pub(crate) struct MacNotifier;
 
 impl Notifier for MacNotifier {
-    fn show(&self, request: ReminderNotification, on_action: ActionHandler) -> io::Result<()> {
-        self.show_with_error(
-            request,
-            on_action,
-            Box::new(|error| eprintln!("could not deliver sitting reminder: {error}")),
-        )
-    }
-
-    fn show_with_error(
+    fn show(
         &self,
         _request: ReminderNotification,
         _on_action: ActionHandler,
