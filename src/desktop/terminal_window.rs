@@ -26,7 +26,8 @@ pub(super) enum WindowAction {
     ForceQuit,
     CancelQuit,
     Restart,
-    CorrectPosition(bool),
+    CorrectPosition,
+    CancelCorrection,
     NotificationFailed(String),
     Exited { generation: u64, status: i32 },
     SpawnFailed { generation: u64, message: String },
@@ -239,9 +240,12 @@ impl TerminalWindow {
             .buttons(gtk4::ButtonsType::OkCancel)
             .build();
         dialog.connect_response(move |dialog, response| {
-            let _ = sender.send(WindowAction::CorrectPosition(
-                response == gtk4::ResponseType::Ok,
-            ));
+            let action = if response == gtk4::ResponseType::Ok {
+                WindowAction::CorrectPosition
+            } else {
+                WindowAction::CancelCorrection
+            };
+            let _ = sender.send(action);
             dialog.close();
         });
         dialog.present();

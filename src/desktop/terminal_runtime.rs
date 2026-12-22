@@ -215,6 +215,35 @@ impl QuitRequest {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ActiveDialog {
+    #[default]
+    None,
+    CorrectPosition,
+    ForcedQuit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TrayAvailability {
+    Starting,
+    Available,
+    Unavailable(String),
+}
+
+impl TrayAvailability {
+    fn warning(&self) -> Option<&str> {
+        match self {
+            Self::Unavailable(message) => Some(message),
+            Self::Starting | Self::Available => None,
+        }
+    }
+}
+
+enum Lifecycle {
+    Running(mpsc::Sender<ShutdownResources>),
+    ShuttingDown,
+}
+
 struct DesktopRuntime {
     application: gtk4::Application,
     hold: Option<gio::ApplicationHoldGuard>,
@@ -229,8 +258,7 @@ struct DesktopRuntime {
     page: Page,
     requests: ConfigRequests,
     tray: Option<TrayController>,
-    tray_available: bool,
-    tray_warning: Option<String>,
+    tray_availability: TrayAvailability,
     notification_warning: Option<String>,
     monitor_warning: Option<String>,
     last_tray_status: Option<TrayStatus>,
@@ -238,10 +266,9 @@ struct DesktopRuntime {
     sender: mpsc::Sender<WindowAction>,
     tray_actions: Receiver<TrayAction>,
     quit: QuitRequest,
-    dialog_open: bool,
-    shutdown: Option<mpsc::Sender<ShutdownResources>>,
+    dialog: ActiveDialog,
+    lifecycle: Lifecycle,
     stopped: Receiver<()>,
-    shutting_down: bool,
 }
 
 impl DesktopRuntime {
@@ -257,11 +284,11 @@ impl DesktopRuntime {
         let (sender, actions) = mpsc::channel();
         let (tray_sender, tray_actions) = mpsc::channel();
         let window = TerminalWindow::build(application, sender.clone());
-        let (tray, tray_warning) = match TrayController::spawn(tray_sender) {
-            Ok(tray) => (Some(tray), None),
+        let (tray, tray_availability) = match TrayController::spawn(tray_sender) {
+            Ok(tray) => (Some(tray), TrayAvailability::Starting),
             Err(error) => (
                 None,
-                Some(format!(
+                TrayAvailability::Unavailable(format!(
                     "Panel indicator unavailable: {error}. Reopen DeskEye from Applications."
                 )),
             ),
@@ -283,8 +310,7 @@ impl DesktopRuntime {
             page: Page::Dashboard,
             requests: ConfigRequests::default(),
             tray,
-            tray_available: false,
-            tray_warning,
+            tray_availability,
             notification_warning: None,
             monitor_warning: None,
             last_tray_status: None,
@@ -292,10 +318,9 @@ impl DesktopRuntime {
             sender,
             tray_actions,
             quit: QuitRequest::Idle,
-            dialog_open: false,
-            shutdown: Some(shutdown),
+            dialog: ActiveDialog::None,
+            lifecycle: Lifecycle::Running(shutdown),
             stopped,
-            shutting_down: false,
         }));
         {
             let mut active = runtime.borrow_mut();
@@ -317,7 +342,7 @@ impl DesktopRuntime {
     }
 
     fn open_page(&mut self, page: Page) {
-        if self.shutting_down {
+        if self.is_shutting_down() {
             return;
         }
         self.page = page;
@@ -340,7 +365,7 @@ impl DesktopRuntime {
     }
 
     fn reopen(&mut self) {
-        if self.shutting_down {
+        if self.is_shutting_down() {
             return;
         }
         if self.controls.connection().is_none() {
@@ -387,22 +412,23 @@ impl DesktopRuntime {
                 TrayAction::OpenPage(Page::Dashboard) => self.reopen(),
                 TrayAction::OpenPage(page) => self.open_page(page),
                 TrayAction::CorrectPosition
-                    if self.state.position.is_some() && !self.dialog_open =>
+                    if self.state.position.is_some() && self.dialog == ActiveDialog::None =>
                 {
-                    self.dialog_open = true;
+                    self.dialog = ActiveDialog::CorrectPosition;
                     self.window.confirm_correction(self.sender.clone());
                 }
                 TrayAction::CorrectPosition => {}
                 TrayAction::Quit => self.request_quit(),
                 TrayAction::TrayAvailable => {
-                    self.tray_available = true;
-                    self.tray_warning = None;
+                    self.tray_availability = TrayAvailability::Available;
                     self.refresh_warning();
                 }
                 TrayAction::TrayUnavailable => {
-                    let newly_missing = self.tray_available || self.tray_warning.is_none();
-                    self.tray_available = false;
-                    self.tray_warning = Some(
+                    let newly_missing = !matches!(
+                        &self.tray_availability,
+                        TrayAvailability::Unavailable(_)
+                    );
+                    self.tray_availability = TrayAvailability::Unavailable(
                         "Panel indicator unavailable. Use Applications to reopen DeskEye.".into(),
                     );
                     self.refresh_warning();
@@ -428,7 +454,7 @@ impl DesktopRuntime {
             match result {
                 Some(Ok(event)) => self.runtime_event(event),
                 Some(Err(TryRecvError::Disconnected)) => {
-                    if !self.shutting_down && self.monitor_warning.is_none() {
+                    if !self.is_shutting_down() && self.monitor_warning.is_none() {
                         self.monitor_warning = Some(
                             "The monitor stopped. Quit and relaunch DeskEye to recover.".into(),
                         );
@@ -443,12 +469,12 @@ impl DesktopRuntime {
         if self.controls.expired(Instant::now()) {
             self.client_failed("The controls did not start in time".into());
         }
-        if self.quit.expired(Instant::now()) && !self.dialog_open {
+        if self.quit.expired(Instant::now()) && self.dialog == ActiveDialog::None {
             self.quit = QuitRequest::Pending;
-            self.dialog_open = true;
+            self.dialog = ActiveDialog::ForcedQuit;
             self.window.confirm_forced_quit(self.sender.clone());
         }
-        if self.shutting_down {
+        if self.is_shutting_down() {
             match self.stopped.try_recv() {
                 Ok(()) | Err(TryRecvError::Disconnected) => {
                     self.hold.take();
@@ -463,7 +489,7 @@ impl DesktopRuntime {
     }
 
     fn process_ui_message(&mut self, message: FromUi) {
-        if self.shutting_down {
+        if self.is_shutting_down() {
             return;
         }
         match message {
@@ -581,7 +607,7 @@ impl DesktopRuntime {
                 self.refresh_warning();
                 return; // The child must never deliver a duplicate notification.
             }
-            RuntimeEvent::Stopped if !self.shutting_down => {
+            RuntimeEvent::Stopped if !self.is_shutting_down() => {
                 self.monitor_warning =
                     Some("The monitor stopped. Quit and relaunch DeskEye.".into());
                 self.refresh_warning();
@@ -596,12 +622,12 @@ impl DesktopRuntime {
     fn window_action(&mut self, action: WindowAction) {
         match action {
             WindowAction::Quit => self.request_quit(),
-            WindowAction::ForceQuit => {
-                self.dialog_open = false;
+            WindowAction::ForceQuit if self.dialog == ActiveDialog::ForcedQuit => {
+                self.dialog = ActiveDialog::None;
                 self.begin_shutdown();
             }
-            WindowAction::CancelQuit => {
-                self.dialog_open = false;
+            WindowAction::CancelQuit if self.dialog == ActiveDialog::ForcedQuit => {
+                self.dialog = ActiveDialog::None;
                 self.quit = QuitRequest::Idle;
             }
             WindowAction::Restart => {
@@ -610,14 +636,14 @@ impl DesktopRuntime {
                 }
             }
             WindowAction::Exited { generation, status }
-                if generation == self.generation && !self.shutting_down =>
+                if generation == self.generation && !self.is_shutting_down() =>
             {
                 self.client_failed(format!("The controls exited (status {status})"));
             }
             WindowAction::SpawnFailed {
                 generation,
                 message,
-            } if generation == self.generation && !self.shutting_down => {
+            } if generation == self.generation && !self.is_shutting_down() => {
                 self.client_failed(format!("Could not start controls: {message}"));
             }
             WindowAction::NotificationFailed(message) => {
@@ -625,23 +651,26 @@ impl DesktopRuntime {
                     Some(format!("Sitting reminder notification failed: {message}"));
                 self.refresh_warning();
             }
-            WindowAction::CorrectPosition(confirmed) => {
-                self.dialog_open = false;
-                if confirmed && self.state.position.is_some() {
+            WindowAction::CorrectPosition if self.dialog == ActiveDialog::CorrectPosition => {
+                self.dialog = ActiveDialog::None;
+                if self.state.position.is_some() {
                     self.send_monitor(RuntimeCommand::FlipPosition);
                 }
+            }
+            WindowAction::CancelCorrection if self.dialog == ActiveDialog::CorrectPosition => {
+                self.dialog = ActiveDialog::None;
             }
             _ => {}
         }
     }
 
     fn request_quit(&mut self) {
-        if self.shutting_down || self.dialog_open {
+        if self.is_shutting_down() || self.dialog != ActiveDialog::None {
             return;
         }
         if self.controls.is_ready() {
             if self.quit != QuitRequest::Idle {
-                self.dialog_open = true;
+                self.dialog = ActiveDialog::ForcedQuit;
                 self.window.confirm_forced_quit(self.sender.clone());
             } else {
                 self.quit = QuitRequest::AwaitingUi(Instant::now());
@@ -655,12 +684,12 @@ impl DesktopRuntime {
 
     fn refresh_warning(&mut self) {
         let messages: Vec<&str> = [
-            &self.monitor_warning,
-            &self.notification_warning,
-            &self.tray_warning,
+            self.monitor_warning.as_deref(),
+            self.notification_warning.as_deref(),
+            self.tray_availability.warning(),
         ]
         .into_iter()
-        .filter_map(|message| message.as_deref())
+        .flatten()
         .collect();
         let warning = (!messages.is_empty()).then(|| messages.join(" · "));
         if self.controls.is_ready() {
@@ -684,10 +713,10 @@ impl DesktopRuntime {
     }
 
     fn begin_shutdown(&mut self) {
-        if self.shutting_down {
+        let lifecycle = std::mem::replace(&mut self.lifecycle, Lifecycle::ShuttingDown);
+        let Lifecycle::Running(shutdown) = lifecycle else {
             return;
-        }
-        self.shutting_down = true;
+        };
         self.window.window.set_visible(false);
         self.controls.close();
         if let Some(monitor) = &self.monitor {
@@ -697,14 +726,16 @@ impl DesktopRuntime {
             monitor: self.monitor.take(),
             tray: self.tray.take(),
         };
-        if let Some(shutdown) = self.shutdown.take()
-            && let Err(error) = shutdown.send(resources)
-        {
+        if let Err(error) = shutdown.send(resources) {
             // Do not synchronously drop/join a blocked native worker on GTK.
             std::mem::forget(error.0);
             self.hold.take();
             self.application.quit();
         }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        matches!(&self.lifecycle, Lifecycle::ShuttingDown)
     }
 }
 
