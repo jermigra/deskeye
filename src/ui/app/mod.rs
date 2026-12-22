@@ -1,19 +1,15 @@
+//! Shared UI state and screen behavior, independent of its runtime host.
+
 use std::{
     collections::VecDeque,
     io,
-    sync::mpsc::{Sender, TryRecvError},
+    sync::mpsc::Sender,
     time::{Duration, Instant},
 };
 
 use chrono::{Local, NaiveDate};
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    Terminal,
-    backend::CrosstermBackend,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -25,65 +21,39 @@ use crate::{
     domain::{DeskPosition, MotionStatus},
     history::{DailySummary, StandingGoalAchievement},
     monitor::{
-        HistoryLoadError, HistorySnapshot, MonitorService, MonitorState, RuntimeEvent,
-        WarningCategory, commands::RuntimeCommand,
+        HistoryLoadError, HistorySnapshot, MonitorState, RuntimeEvent, WarningCategory,
+        commands::RuntimeCommand,
     },
     osal::camera::CameraDevice,
 };
 
 use super::history::HistoryStatus;
 
-pub fn run(mut runtime: MonitorService, config: AppConfig) -> io::Result<()> {
-    let mut terminal = TerminalSession::enter()?;
-    let mut app = App::new(config);
-    runtime
-        .send(RuntimeCommand::DiscoverCameras)
-        .map_err(|_| io::Error::other("monitor runtime terminated unexpectedly"))?;
-    app.request_history(&runtime);
+pub(super) mod interactions;
 
-    while !app.quit {
-        while let Some(event) = next_runtime_event(runtime.try_recv())? {
-            app.handle_runtime_event(event, &runtime);
-            if app.quit {
-                break;
-            }
-        }
-        if app.quit {
-            break;
-        }
-        if app.last_history_request.elapsed() >= Duration::from_secs(15) {
-            if app.screen == Screen::History {
-                app.load_selected_history(&runtime);
-            } else {
-                app.request_history(&runtime);
-            }
-        }
-        terminal.terminal.draw(|frame| app.render(frame))?;
-        if event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key, &runtime);
-        }
+/// A command endpoint, never the owner of a monitor or its shutdown lifecycle.
+#[derive(Clone)]
+pub(super) struct CommandClient(Sender<RuntimeCommand>);
+
+impl CommandClient {
+    pub(super) fn new(sender: Sender<RuntimeCommand>) -> Self {
+        Self(sender)
     }
-    runtime.stop();
-    Ok(())
-}
 
-fn next_runtime_event(
-    received: Result<RuntimeEvent, TryRecvError>,
-) -> io::Result<Option<RuntimeEvent>> {
-    match received {
-        Ok(event) => Ok(Some(event)),
-        Err(TryRecvError::Empty) => Ok(None),
-        Err(TryRecvError::Disconnected) => {
-            Err(io::Error::other("monitor runtime terminated unexpectedly"))
-        }
+    pub(super) fn send(
+        &self,
+        command: RuntimeCommand,
+    ) -> Result<(), std::sync::mpsc::SendError<RuntimeCommand>> {
+        self.0.send(command)
+    }
+
+    pub(super) fn command_sender(&self) -> Sender<RuntimeCommand> {
+        self.0.clone()
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Screen {
+pub(super) enum Screen {
     Camera,
     Position,
     Dashboard,
@@ -104,6 +74,12 @@ enum SettingsTab {
 enum ConfigRequestPurpose {
     Settings,
     CameraSelection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConfigLayout {
+    Keyboard,
+    Interactive,
 }
 
 #[derive(Clone, Debug)]
@@ -156,7 +132,6 @@ struct App {
     diagnostic_scroll: usize,
     diagnostics_frozen: Option<(MonitorState, Instant)>,
     diagnostics_details: bool,
-    quit: bool,
     today_summary: Option<DailySummary>,
     goal_achievements: Vec<StandingGoalAchievement>,
     goal_celebration_started_at: Option<Instant>,
@@ -168,6 +143,7 @@ struct App {
     last_history_request: Instant,
     history_status: HistoryStatus,
     has_successful_history: bool,
+    auto_select_saved_camera: bool,
 }
 
 impl App {
@@ -201,7 +177,6 @@ impl App {
             diagnostic_scroll: 0,
             diagnostics_frozen: None,
             diagnostics_details: false,
-            quit: false,
             today_summary: None,
             goal_achievements: Vec::new(),
             goal_celebration_started_at: None,
@@ -213,27 +188,34 @@ impl App {
             last_history_request: Instant::now(),
             history_status: HistoryStatus::Loading,
             has_successful_history: false,
+            auto_select_saved_camera: true,
         }
     }
 
-    fn handle_runtime_event(&mut self, event: RuntimeEvent, runtime: &MonitorService) {
+    fn handle_runtime_event(&mut self, event: RuntimeEvent, runtime: &CommandClient) {
         match event {
             RuntimeEvent::CamerasDiscovered(discovery) => {
                 self.cameras = discovery.devices;
-                if let Some(error) = discovery.error {
-                    self.error = Some(error);
-                }
-                let saved = self.config.camera.device_index;
-                if let Some(index) = saved {
-                    self.select_camera(index, runtime);
-                } else {
-                    self.screen = Screen::Camera;
-                    self.selected_camera = 0;
-                    self.error = if self.cameras.is_empty() {
-                        Some("No cameras found. Press r to search again.".into())
+                self.selected_camera = self
+                    .selected_camera
+                    .min(self.cameras.len().saturating_sub(1));
+                self.error = discovery.error;
+                if self.auto_select_saved_camera
+                    && self.state.camera_index.is_none()
+                    && let Some(index) = self.config.camera.device_index
+                {
+                    if self.cameras.iter().any(|camera| camera.index == index) {
+                        self.auto_select_saved_camera = false;
+                        self.select_camera(index, runtime);
                     } else {
-                        None
-                    };
+                        self.error.get_or_insert_with(|| {
+                            "Saved camera unavailable. Select a camera or rescan.".into()
+                        });
+                    }
+                }
+                if self.cameras.is_empty() && self.screen == Screen::Camera {
+                    self.error
+                        .get_or_insert_with(|| "No cameras found. Press r to search again.".into());
                 }
             }
             RuntimeEvent::StateChanged(state) => {
@@ -277,22 +259,20 @@ impl App {
             RuntimeEvent::WarningChanged { category, message } => {
                 self.state.warnings.set(category, message);
             }
-            RuntimeEvent::ReminderNotificationRequested {
-                reminder_id,
-                snooze_minutes,
-            } => {
-                crate::notifications::show_sitting_reminder(
-                    runtime.command_sender(),
-                    reminder_id,
-                    snooze_minutes,
-                );
-            }
+            // Delivery belongs to the owner of the monitor, not presentation.
+            RuntimeEvent::ReminderNotificationRequested { .. } => {}
             RuntimeEvent::GoalAchieved(achievement) => {
                 self.handle_goal_achieved(achievement, runtime);
             }
             RuntimeEvent::HistoryLoaded(result) => self.handle_history_loaded(result),
-            RuntimeEvent::Stopped => self.quit = true,
+            RuntimeEvent::Stopped => {}
         }
+    }
+
+    fn notification_failed(&mut self, error: io::Error) {
+        self.error = Some(format!(
+            "Could not deliver sitting reminder notification: {error}"
+        ));
     }
 
     fn handle_configuration_applied(&mut self, request_id: u64, config: AppConfig) {
@@ -342,14 +322,30 @@ impl App {
     fn handle_history_loaded(&mut self, result: Result<HistorySnapshot, HistoryLoadError>) {
         match result {
             Ok(snapshot) => {
+                let selected_date = self.history_dates.get(self.history_selected).copied();
                 self.today_summary = Some(snapshot.today);
                 self.goal_achievements = snapshot.achievements;
                 self.history_dates = snapshot.dates;
                 self.history_summaries = snapshot.summaries;
-                if self.history_selected >= self.history_dates.len() {
-                    self.history_selected = 0;
-                }
-                self.selected_summary = snapshot.selected;
+                self.history_selected = selected_date
+                    .and_then(|date| {
+                        self.history_dates
+                            .iter()
+                            .position(|candidate| *candidate == date)
+                    })
+                    .unwrap_or(0);
+                let selected_date = self.history_dates.get(self.history_selected).copied();
+                // Loads have no request ID: a late reply must not label another
+                // day's detail as the currently selected date.
+                self.selected_summary = snapshot
+                    .selected
+                    .filter(|summary| Some(summary.date) == selected_date)
+                    .or_else(|| {
+                        self.history_summaries
+                            .iter()
+                            .copied()
+                            .find(|summary| Some(summary.date) == selected_date)
+                    });
                 self.history_status = if self.history_dates.is_empty() {
                     HistoryStatus::Empty
                 } else {
@@ -380,7 +376,7 @@ impl App {
     fn handle_goal_achieved(
         &mut self,
         achievement: StandingGoalAchievement,
-        runtime: &MonitorService,
+        runtime: &CommandClient,
     ) {
         self.goal_achievements.retain(|existing| {
             existing.date != achievement.date || existing.goal_minutes != achievement.goal_minutes
@@ -415,32 +411,28 @@ impl App {
         })
     }
 
-    fn handle_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
+    fn handle_key(&mut self, key: KeyEvent, runtime: &CommandClient) -> bool {
         if (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
             || key.code == KeyCode::Char('q')
         {
-            self.quit = true;
-            return;
+            return true;
         }
         if key.code == KeyCode::Esc {
             match self.screen {
                 Screen::Diagnostics => {
                     self.screen = Screen::Dashboard;
-                    return;
+                    return false;
                 }
                 Screen::Config => {}
                 Screen::History if self.clear_history_confirmation => {
                     self.clear_history_confirmation = false;
-                    return;
+                    return false;
                 }
                 Screen::History => {
                     self.screen = Screen::Dashboard;
-                    return;
+                    return false;
                 }
-                _ => {
-                    self.quit = true;
-                    return;
-                }
+                _ => return true,
             }
         }
         match self.screen {
@@ -451,9 +443,10 @@ impl App {
             Screen::History => self.handle_history_key(key, runtime),
             Screen::Config => self.handle_config_key(key, &runtime.command_sender()),
         }
+        false
     }
 
-    fn handle_camera_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
+    fn handle_camera_key(&mut self, key: KeyEvent, runtime: &CommandClient) {
         match key.code {
             KeyCode::Up if !self.cameras.is_empty() => {
                 self.selected_camera = self.selected_camera.saturating_sub(1);
@@ -474,7 +467,7 @@ impl App {
         }
     }
 
-    fn handle_position_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
+    fn handle_position_key(&mut self, key: KeyEvent, runtime: &CommandClient) {
         match key.code {
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
                 self.selected_position = self.selected_position.opposite();
@@ -487,7 +480,7 @@ impl App {
         }
     }
 
-    fn handle_dashboard_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
+    fn handle_dashboard_key(&mut self, key: KeyEvent, runtime: &CommandClient) {
         match key.code {
             KeyCode::Char('h') => {
                 self.screen = Screen::History;
@@ -510,7 +503,7 @@ impl App {
         }
     }
 
-    fn handle_history_key(&mut self, key: KeyEvent, runtime: &MonitorService) {
+    fn handle_history_key(&mut self, key: KeyEvent, runtime: &CommandClient) {
         if self.clear_history_confirmation {
             match key.code {
                 KeyCode::Char('y') => {
@@ -539,7 +532,7 @@ impl App {
         }
     }
 
-    fn request_history(&mut self, runtime: &MonitorService) {
+    fn request_history(&mut self, runtime: &CommandClient) {
         let selected = (self.screen == Screen::History)
             .then(|| self.history_dates.get(self.history_selected).copied())
             .flatten();
@@ -547,7 +540,7 @@ impl App {
         self.last_history_request = Instant::now();
     }
 
-    fn load_selected_history(&mut self, runtime: &MonitorService) {
+    fn load_selected_history(&mut self, runtime: &CommandClient) {
         let selected = self.history_dates.get(self.history_selected).copied();
         let _ = runtime.send(RuntimeCommand::LoadHistory(selected));
         self.last_history_request = Instant::now();
@@ -587,6 +580,10 @@ impl App {
     }
 
     fn open_config(&mut self) {
+        if self.settings_draft.is_some() {
+            self.screen = Screen::Config;
+            return;
+        }
         if self.pending_config.is_some() {
             return;
         }
@@ -613,7 +610,10 @@ impl App {
                     let value = input.parse::<u64>().ok();
                     self.numeric_input = None;
                     if let Some(value) = value {
+                        self.message = None;
                         self.set_numeric_setting(value);
+                    } else {
+                        self.message = Some("Enter a whole number".into());
                     }
                 }
                 KeyCode::Esc => self.numeric_input = None,
@@ -643,6 +643,12 @@ impl App {
             }
             KeyCode::Char('+') => self.adjust_setting(true),
             KeyCode::Char('-') => self.adjust_setting(false),
+            KeyCode::Char(value)
+                if value.is_ascii_digit()
+                    && !(self.settings_tab == SettingsTab::Camera && self.settings_row == 0) =>
+            {
+                self.numeric_input = Some(value.to_string());
+            }
             _ => {}
         }
     }
@@ -810,6 +816,10 @@ impl App {
             return;
         };
         let submitted = draft.clone();
+        if let Err(error) = submitted.validate() {
+            self.error = Some(error);
+            return;
+        }
         if self.send_config_request(commands, submitted, ConfigRequestPurpose::Settings) {
             self.message = Some("Saving and applying settings…".into());
         } else {
@@ -864,10 +874,11 @@ impl App {
         self.screen = Screen::Dashboard;
     }
 
-    fn select_camera(&mut self, index: i32, runtime: &MonitorService) {
+    fn select_camera(&mut self, index: i32, runtime: &CommandClient) {
         if self.pending_config.is_some() {
             return;
         }
+        self.auto_select_saved_camera = false;
         let mut submitted = self.config.clone();
         submitted.camera.device_index = Some(index);
         if self.send_config_request(
@@ -897,6 +908,7 @@ impl App {
                     history_status: Some(&self.history_status),
                     goal_achievement: self.today_goal_achievement(),
                     goal_celebration_started_at: self.goal_celebration_started_at,
+                    show_live_status: true,
                 },
             ),
             Screen::Diagnostics => self.render_diagnostics(frame),
@@ -1014,6 +1026,10 @@ impl App {
 
     fn render_config(&self, frame: &mut ratatui::Frame<'_>) {
         let area = centered(frame.area(), 88, 24);
+        self.render_config_at(frame, area, ConfigLayout::Keyboard);
+    }
+
+    fn render_config_at(&self, frame: &mut ratatui::Frame<'_>, area: Rect, layout: ConfigLayout) {
         let Some(draft) = self.settings_draft.as_ref() else {
             return;
         };
@@ -1088,6 +1104,7 @@ impl App {
                 ),
             ],
         };
+        let mut field_lines = Vec::new();
         for (index, (label, value)) in settings.into_iter().enumerate() {
             let selected = index == self.settings_row;
             let value = if selected {
@@ -1104,7 +1121,7 @@ impl App {
                 label,
                 value
             );
-            lines.push(Line::from(Span::styled(
+            let line = Line::from(Span::styled(
                 line,
                 if selected {
                     Style::default()
@@ -1113,17 +1130,34 @@ impl App {
                 } else {
                     Style::default()
                 },
-            )));
+            ));
+            if layout == ConfigLayout::Keyboard {
+                lines.push(line);
+            } else {
+                // Clip the value to its own hit region, not underneath the
+                // adjustment buttons when a camera name is very long.
+                field_lines.push(line);
+                lines.push(Line::from(""));
+            }
         }
         lines.push(Line::from(""));
         let help = if self.pending_config.is_some() {
             "Saving and applying settings…"
         } else if self.discard_confirmation {
-            "Unsaved changes · press Esc again to discard or s to save"
+            if layout == ConfigLayout::Keyboard {
+                "Unsaved changes · press Esc again to discard or s to save"
+            } else {
+                "Unsaved changes · Cancel again to discard"
+            }
         } else {
             "←/→ or Tab: switch tabs · ↑/↓: select · +/-: adjust · Enter: type · s: save · Esc: cancel"
         };
-        lines.push(Line::from(help));
+        if layout == ConfigLayout::Keyboard
+            || self.discard_confirmation
+            || self.pending_config.is_some()
+        {
+            lines.push(Line::from(help));
+        }
         if let Some(message) = &self.message {
             lines.push(Line::from(Span::styled(
                 message,
@@ -1144,6 +1178,93 @@ impl App {
             ),
             area,
         );
+        if layout == ConfigLayout::Interactive {
+            let geometry = ConfigGeometry::new(area, self.settings_tab.count());
+            for (rect, tab) in geometry.tabs.iter().zip(SettingsTab::ALL) {
+                let label = if tab == self.settings_tab {
+                    format!("[ {} ]", tab.title())
+                } else {
+                    format!("  {}  ", tab.title())
+                };
+                frame.render_widget(
+                    Paragraph::new(label).style(if tab == self.settings_tab {
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    }),
+                    *rect,
+                );
+            }
+            for (row, line) in geometry.rows.iter().zip(field_lines) {
+                frame.render_widget(Paragraph::new(line), row.0);
+                for (rect, label) in [(row.1, "[-]"), (row.2, "[+]")] {
+                    frame.render_widget(
+                        Paragraph::new(label).style(Style::default().fg(Color::Cyan)),
+                        rect,
+                    );
+                }
+            }
+            for (rect, label) in [(geometry.save, "[Save]"), (geometry.cancel, "[Cancel]")] {
+                frame.render_widget(
+                    Paragraph::new(label).style(Style::default().fg(Color::Cyan)),
+                    rect,
+                );
+            }
+        }
+    }
+}
+
+/// Compact rendering and mouse input share these exact cells.
+struct ConfigGeometry {
+    tabs: Vec<Rect>,
+    rows: Vec<(Rect, Rect, Rect)>,
+    save: Rect,
+    cancel: Rect,
+}
+
+impl ConfigGeometry {
+    fn new(area: Rect, count: usize) -> Self {
+        let inner = Block::default().borders(Borders::ALL).inner(area);
+        let cell = |x: u16, y: u16, width: u16| {
+            Rect::new(
+                inner.x.saturating_add(x),
+                inner.y.saturating_add(y),
+                width,
+                1,
+            )
+            .intersection(inner)
+        };
+        let mut x = 0;
+        let tabs = SettingsTab::ALL
+            .iter()
+            .map(|tab| {
+                let width = tab.title().len() as u16 + 4;
+                let rect = cell(x, 0, width);
+                x += width;
+                rect
+            })
+            .collect();
+        let rows = (0..count)
+            .map(|row| {
+                let y = row as u16 + 2;
+                let controls = inner.width.saturating_sub(8);
+                (
+                    cell(0, y, controls),
+                    cell(controls, y, 3),
+                    cell(controls + 4, y, 3),
+                )
+            })
+            .collect();
+        // Keep the existing message/validation lines above the action buttons.
+        let y = inner.height.saturating_sub(1);
+        Self {
+            tabs,
+            rows,
+            save: cell(0, y, 13),
+            cancel: cell(16, y, 8),
+        }
     }
 }
 
@@ -1235,43 +1356,21 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
         .split(vertical)[0]
 }
 
-struct TerminalSession {
-    terminal: Terminal<CrosstermBackend<io::Stdout>>,
-}
-
-impl TerminalSession {
-    fn enter() -> io::Result<Self> {
-        enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        if let Err(error) = execute!(stdout, EnterAlternateScreen) {
-            let _ = disable_raw_mode();
-            return Err(error);
-        }
-        let backend = CrosstermBackend::new(stdout);
-        let terminal = match Terminal::new(backend) {
-            Ok(terminal) => terminal,
-            Err(error) => {
-                let _ = execute!(io::stdout(), LeaveAlternateScreen);
-                let _ = disable_raw_mode();
-                return Err(error);
-            }
-        };
-        Ok(Self { terminal })
-    }
-}
-
-impl Drop for TerminalSession {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        let _ = execute!(self.terminal.backend_mut(), LeaveAlternateScreen);
-        let _ = self.terminal.show_cursor();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::Terminal;
     use std::sync::mpsc;
+
+    #[test]
+    fn notification_errors_are_retained_for_the_terminal_renderer() {
+        let mut app = App::new(AppConfig::default());
+        app.notification_failed(io::Error::other("session bus unavailable"));
+        assert_eq!(
+            app.error.as_deref(),
+            Some("Could not deliver sitting reminder notification: session bus unavailable")
+        );
+    }
 
     #[test]
     fn setting_steps_are_clamped_to_valid_ranges() {
@@ -1574,13 +1673,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn unexpected_runtime_termination_is_reported_as_an_io_failure() {
-        let error = next_runtime_event(Err(TryRecvError::Disconnected)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert_eq!(error.to_string(), "monitor runtime terminated unexpectedly");
     }
 
     #[test]

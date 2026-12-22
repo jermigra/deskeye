@@ -11,19 +11,32 @@ use std::{
     thread,
 };
 
-use super::{ActionHandler, Notifier, REMINDER_BODY, REMINDER_SUMMARY, ReminderNotification};
+use super::{
+    ActionHandler, DeliveryErrorHandler, Notifier, REMINDER_BODY, REMINDER_SUMMARY,
+    ReminderNotification,
+};
 
 /// Notifications are fire-and-forget, so there is no Snooze action on macOS.
 pub(crate) struct MacNotifier;
 
 impl Notifier for MacNotifier {
-    fn show(&self, _request: ReminderNotification, _on_action: ActionHandler) -> io::Result<()> {
+    fn show(
+        &self,
+        _request: ReminderNotification,
+        _on_action: ActionHandler,
+        on_error: DeliveryErrorHandler,
+    ) -> io::Result<()> {
         thread::Builder::new()
             .name("deskeye-notification".into())
-            .spawn(|| {
-                // Delivery is optional; the TUI banner remains available when
-                // it fails. Waiting reaps the child process.
-                let _ = notification_command().status();
+            .spawn(move || {
+                // Waiting reaps the child process and reports a failed delivery.
+                match notification_command().status() {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => on_error(io::Error::other(format!(
+                        "osascript exited with status {status}"
+                    ))),
+                    Err(error) => on_error(error),
+                }
             })
             .map(|_| ())
     }

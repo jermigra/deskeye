@@ -43,7 +43,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang libclang-dev libopencv-dev pkg-config dpkg-dev liblzma-dev
+            build-essential clang libclang-dev libopencv-dev libgtk-4-dev libvte-2.91-gtk4-dev pkg-config dpkg-dev liblzma-dev \
+            desktop-file-utils xvfb xauth dbus-x11 fonts-dejavu-core
+
+      - name: Validate desktop entry
+        run: desktop-file-validate packaging/io.github.jermigra.DeskEye.desktop
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action
         with:
@@ -53,10 +57,25 @@ jobs:
       - name: Check workspace
         run: |
           cargo fmt --all -- --check
-          cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --workspace --all-targets --no-default-features --features linux-desktop -- -D warnings
+          cargo test --locked --workspace --all-targets --no-default-features
+          cargo test --locked --workspace --all-targets --no-default-features --features linux-desktop
           bash tests/share-camera.sh
           python3 -m unittest discover -s tests -p 'test_*.py'
+
+      - name: Check embedded controls and rendered preview
+        env:
+          GDK_BACKEND: x11
+          GSK_RENDERER: cairo
+          GTK_A11Y: none
+        run: |
+          cargo build --locked --bin deskeye --features linux-desktop
+          DESKEYE_TEST_BINARY="$PWD/target/debug/deskeye" \
+            xvfb-run -a dbus-run-session -- cargo test --locked --features linux-desktop \
+              --lib embedded_process_uses_live_protocol -- --ignored --test-threads=1
+          xvfb-run -a dbus-run-session -- cargo run --locked --features linux-desktop \
+            --example terminal-preview -- --capture-dir target/terminal-preview
 
       - name: Build Debian package and checksums
         env:
@@ -66,16 +85,22 @@ jobs:
           mkdir -p dist
           cargo deb --locked -p deskeye \
             --output "dist/deskeye_${VERSION}_ubuntu24.04_amd64.deb"
+          cargo deb --locked -p deskeye --variant desktop \
+            --output "dist/deskeye-desktop_${VERSION}_ubuntu24.04_amd64.deb"
           cd dist
           sha256sum ./*.deb > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Test installation without development tools
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          docker run --rm --pull always \
-            --mount "type=bind,source=$PWD/dist,target=/packages,readonly" \
-            --mount "type=bind,source=$PWD/scripts/test-deb.sh,target=/test-deb.sh,readonly" \
-            ubuntu:24.04 bash -euc 'bash /test-deb.sh /packages/*.deb'
+          for package in dist/*.deb; do
+            docker run --rm --pull always \
+              --mount "type=bind,source=$PWD/dist,target=/packages,readonly" \
+              --mount "type=bind,source=$PWD/scripts/test-deb.sh,target=/test-deb.sh,readonly" \
+              ubuntu:24.04 bash /test-deb.sh "/packages/$(basename "$package")" "$VERSION"
+          done
 
       - name: Save verified release assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -114,9 +139,12 @@ jobs:
           gh release create "$TAG" dist/*.deb dist/SHA256SUMS \
             --draft --verify-tag --title "DeskEye $TAG" --generate-notes \
             --notes-file - <<'NOTES'
-          For Ubuntu 24.04 on x86-64 (amd64), with an X11 or Wayland session and a desk-mounted camera.
+          Choose one Ubuntu 24.04 x86-64 (amd64) package:
 
-          Install the downloaded package with `sudo apt install ./deskeye_*_ubuntu24.04_amd64.deb`, then run `deskeye`.
+          - `deskeye_*_ubuntu24.04_amd64.deb`: terminal UI only; suitable for headless Linux.
+          - `deskeye-desktop_*_ubuntu24.04_amd64.deb`: desktop window and tray; requires an X11 or Wayland session.
+
+          The packages are alternatives and both install the `deskeye` command. Install one with `sudo apt install ./PACKAGE.deb`, then run `deskeye`.
 
           Before publishing: verify SHA256SUMS and manually test camera detection, X11 idle tracking, GNOME Wayland idle tracking, ext-idle-notify Wayland tracking, and notifications. Replace this checklist with your release highlights.
           NOTES

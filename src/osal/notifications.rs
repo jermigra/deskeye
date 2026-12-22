@@ -20,7 +20,15 @@ pub enum NotificationAction {
 }
 
 pub type ActionHandler = Box<dyn Fn(NotificationAction) + Send + 'static>;
+pub type DeliveryErrorHandler = Box<dyn FnOnce(io::Error) + Send + 'static>;
 
 pub trait Notifier: Send + Sync {
-    fn show(&self, request: ReminderNotification, on_action: ActionHandler) -> io::Result<()>;
+    /// Return scheduling errors directly and report later delivery failures via
+    /// `on_error`; both callbacks may run on a notifier-owned worker thread.
+    fn show(
+        &self,
+        request: ReminderNotification,
+        on_action: ActionHandler,
+        on_error: DeliveryErrorHandler,
+    ) -> io::Result<()>;
 }

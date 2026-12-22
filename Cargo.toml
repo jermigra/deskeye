@@ -2,24 +2,63 @@
 name = "deskeye"
 version = "0.1.2"
 edition = "2024"
-description = "Terminal-based sit/stand desk motion monitor"
+description = "Sit/stand desk motion monitor"
 license = "MIT"
 repository = "https://github.com/jermigra/deskeye"
 readme = "README.md"
+
+[features]
+default = []
+linux-desktop = ["dep:gtk4", "dep:ksni", "dep:vte4", "dep:serde_json", "dep:libc"]
+
+[[example]]
+name = "terminal-preview"
+path = "examples/terminal-preview.rs"
+required-features = ["linux-desktop"]
 
 [package.metadata.deb]
 maintainer = "jermigra <71725268+jermigra@users.noreply.github.com>"
 copyright = "2026 jermigra"
 license-file = ["LICENSE", "0"]
-extended-description = "A terminal companion that uses a desk-mounted camera to track sit/stand desk position locally. Supports Linux X11 and Wayland sessions; idle tracking depends on desktop support."
+extended-description = "A terminal application that uses a desk-mounted camera to track sit/stand desk position locally. Activity tracking uses supported Linux desktop sessions when available."
 depends = "$auto"
+default-features = false
 section = "utils"
 priority = "optional"
+conflicts = ["deskeye-desktop"]
+replaces = ["deskeye-desktop"]
 assets = [
     ["target/release/deskeye", "usr/bin/deskeye", "755"],
     ["README.md", "usr/share/doc/deskeye/README.md", "644"],
     ["docs/reference.md", "usr/share/doc/deskeye/docs/reference.md", "644"],
     ["docs/camera-sharing.md", "usr/share/doc/deskeye/docs/camera-sharing.md", "644"],
+]
+
+[package.metadata.deb.variants.desktop]
+name = "deskeye-desktop"
+extended-description = "A Linux desktop app that uses a desk-mounted camera to track sit/stand desk position locally. Supports X11 and Wayland sessions; idle tracking depends on desktop support."
+features = ["linux-desktop"]
+default-features = false
+conflicts = ["deskeye"]
+replaces = ["deskeye"]
+merge-assets.append = [
+    ["packaging/io.github.jermigra.DeskEye.desktop", "usr/share/applications/io.github.jermigra.DeskEye.desktop", "644"],
+    ["assets/icons/source/app.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye.svg", "644"],
+    ["assets/icons/source/sitting.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-sitting.svg", "644"],
+    ["assets/icons/source/standing.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-standing.svg", "644"],
+    ["assets/icons/source/sitting-away.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-sitting-away.svg", "644"],
+    ["assets/icons/source/standing-away.svg", "usr/share/icons/hicolor/scalable/apps/io.github.jermigra.DeskEye-standing-away.svg", "644"],
+    ["assets/icons/hicolor/16x16/apps/*.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["assets/icons/hicolor/22x22/apps/*.png", "usr/share/icons/hicolor/22x22/apps/", "644"],
+    ["assets/icons/hicolor/24x24/apps/*.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["assets/icons/hicolor/32x32/apps/*.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["assets/icons/hicolor/48x48/apps/*.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["assets/icons/hicolor/128x128/apps/*.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+]
+merge-assets.by.src = [
+    ["README.md", "usr/share/doc/deskeye-desktop/README.md", "644"],
+    ["docs/reference.md", "usr/share/doc/deskeye-desktop/docs/reference.md", "644"],
+    ["docs/camera-sharing.md", "usr/share/doc/deskeye-desktop/docs/camera-sharing.md", "644"],
 ]
 
 [workspace]
@@ -53,6 +92,11 @@ serde.workspace = true
 toml.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+serde_json = { workspace = true, optional = true }
+gtk4 = { version = "0.10", default-features = false, optional = true }
+vte4 = { version = "0.9", default-features = false, features = ["v0_76"], optional = true }
+ksni = { version = "=0.3.9", default-features = false, features = ["blocking", "async-io"], optional = true }
 futures-lite.workspace = true
 notify-rust = "4.19"
 wayland-client.workspace = true

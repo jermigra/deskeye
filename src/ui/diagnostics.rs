@@ -44,7 +44,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &MonitorState, options: 
     let chunks = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
-        Constraint::Length(2),
+        Constraint::Length(if footer_hint == Some("") { 0 } else { 2 }),
     ])
     .split(area);
     render_header(frame, chunks[0], frozen);

@@ -1,0 +1,39 @@
+{
+  "inputs": {
+    "scripts/generate-icons.py": "4e128b682236e29f7c62e55f8bb6d30476552e43607987c9d607625c6ea3fa4e",
+    "source/app.svg": "34a4134bc1d8a348f0648667f61dabc0a27786ffa56a5d0b1ceab0ebde102d6b",
+    "source/sitting-away.svg": "124b5e6b20114f85b42b021d725ce1e3c5cfdbe5ebdadd0b92efa9ef91927d52",
+    "source/sitting.svg": "f6e1c8ae08a6fbb622035b55acc0aca7fec07abc535f5da308e27f440d00818e",
+    "source/standing-away.svg": "019aa6c0111430d6c81b18a0739cc6df4bc1c11e8eeceaec6e0a2bdd325cd740",
+    "source/standing.svg": "a2ffcbc5d41db0570c303f652fca233aba1b58708a628ea229c3403b5f7c8e44"
+  },
+  "pngs": {
+    "hicolor/128x128/apps/io.github.jermigra.DeskEye.png": "0757dc36e959d6c75490f66217e19d90c04b59b1cf9bc68009102f38467272ae",
+    "hicolor/16x16/apps/io.github.jermigra.DeskEye-sitting-away.png": "6eb2bc5d6dc17ae4d07ba897c2bfedbc94af08eaf840701f94d0af147fb7b0d0",
+    "hicolor/16x16/apps/io.github.jermigra.DeskEye-sitting.png": "abcb4b6175b66e6eb1f7f3ffcf4250ce4f3d793085e847660ea725c154ef3cf8",
+    "hicolor/16x16/apps/io.github.jermigra.DeskEye-standing-away.png": "6903ae7f89751664db753b01e66f9e3edae402829781f959b371fbaf279ed6ec",
+    "hicolor/16x16/apps/io.github.jermigra.DeskEye-standing.png": "31a02950601e6dd0a1fc3d7f75cf6e34d64479e71f605e9e18cbf69c4512d6ca",
+    "hicolor/16x16/apps/io.github.jermigra.DeskEye.png": "e3e7c00b234438a2ccfc913f93082468ab66807af75576d0414aac4537cddbdd",
+    "hicolor/22x22/apps/io.github.jermigra.DeskEye-sitting-away.png": "5770026e4a4911ab68a90f7cf4e231ea27fa9a7837d34fea2b16dde2e510678b",
+    "hicolor/22x22/apps/io.github.jermigra.DeskEye-sitting.png": "3aa4024c6c0bac1405e4ef8a31a96b96f83feaaa41d0b0ce4ed98edf3b822b20",
+    "hicolor/22x22/apps/io.github.jermigra.DeskEye-standing-away.png": "69589e4be651ed23fec0a2271798fcfa899cea5fec008843d32fde71d9e71de4",
+    "hicolor/22x22/apps/io.github.jermigra.DeskEye-standing.png": "ae8de338e67eeb21931db199292aa9d6a012926621dbc714aa2c1ddd626d1d75",
+    "hicolor/22x22/apps/io.github.jermigra.DeskEye.png": "3011733df0f77a0dc52b3a5b6d98630f3cb719c3c6f10e5129d8ab4ec5bf14db",
+    "hicolor/24x24/apps/io.github.jermigra.DeskEye-sitting-away.png": "948eee58834d6eb62e2dc698109b377c38111153f36cee20348e6db6752bcca0",
+    "hicolor/24x24/apps/io.github.jermigra.DeskEye-sitting.png": "b3185128ef6dddad7a581b1a480abbd07f2245134ed5828db1d0b08c1e81085f",
+    "hicolor/24x24/apps/io.github.jermigra.DeskEye-standing-away.png": "6a0844b1f5197f3df596dc2836a448786afecea825b625c9a697313921e5c9fa",
+    "hicolor/24x24/apps/io.github.jermigra.DeskEye-standing.png": "4a3c0f2810ff57b2af63fa36c5ab140f8baced17d4e3198bd08a1e9c356373ab",
+    "hicolor/24x24/apps/io.github.jermigra.DeskEye.png": "90cacf1612465e31d19ef5b2edbab3b0412d4715c613050385ace470ac799a15",
+    "hicolor/32x32/apps/io.github.jermigra.DeskEye-sitting-away.png": "b5496374bb91add5600775f48c9e7515f1104e885a197e24172524a6545b452d",
+    "hicolor/32x32/apps/io.github.jermigra.DeskEye-sitting.png": "9320289d97086e648f08c08cab6d18635df4c22227aec0d238b85dda7df6b3c9",
+    "hicolor/32x32/apps/io.github.jermigra.DeskEye-standing-away.png": "c11ad9387c03ffa498c3ed83d877f2ddb0285193c5bbde1b475c7e6a53fbc4b1",
+    "hicolor/32x32/apps/io.github.jermigra.DeskEye-standing.png": "f67ce4f20588e73c5e6f868043fd8a5acd194b30a22014cb04c6e3bdfc704200",
+    "hicolor/32x32/apps/io.github.jermigra.DeskEye.png": "fd45eeaecbcf547bf2a58621e0d1704b7ed2ab85ced5a372fe420f9d719120a0",
+    "hicolor/48x48/apps/io.github.jermigra.DeskEye-sitting-away.png": "e8c58accbdc8236ab8305706e4a58f93f24dd27b6fb53ec10c3ec2631cbac179",
+    "hicolor/48x48/apps/io.github.jermigra.DeskEye-sitting.png": "e997b9a6dfee15af06bc1b975d9b56d715de15e4815c2a0d077794ea785c450f",
+    "hicolor/48x48/apps/io.github.jermigra.DeskEye-standing-away.png": "a72dd5b94962f8fac29cfa9bd69b962e6e8c1a89e84279a38ab9bb69ef27c353",
+    "hicolor/48x48/apps/io.github.jermigra.DeskEye-standing.png": "f2f8e7cd08336b80e506ccde0ae7f36e12a1b09d51380997bfed2f1fe40c084b",
+    "hicolor/48x48/apps/io.github.jermigra.DeskEye.png": "8d1187cd43f0467391e07de49965e919816ca0d954c633b389439b7dc5ae3c75"
+  },
+  "renderer": "0.51.0"
+}

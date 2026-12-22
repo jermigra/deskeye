@@ -10,7 +10,9 @@ use std::sync::{
 use crate::osal::{
     activity::ActivitySource,
     camera,
-    notifications::{ActionHandler, NotificationAction, Notifier, ReminderNotification},
+    notifications::{
+        ActionHandler, DeliveryErrorHandler, NotificationAction, Notifier, ReminderNotification,
+    },
 };
 use chrono::TimeZone;
 
@@ -214,7 +216,12 @@ struct DeferredNotifier {
 }
 
 impl Notifier for DeferredNotifier {
-    fn show(&self, _: ReminderNotification, action: ActionHandler) -> io::Result<()> {
+    fn show(
+        &self,
+        _: ReminderNotification,
+        action: ActionHandler,
+        _on_error: DeliveryErrorHandler,
+    ) -> io::Result<()> {
         if self.fail {
             Err(io::Error::other("fake delivery failure"))
         } else {
