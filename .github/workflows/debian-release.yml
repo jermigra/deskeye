@@ -137,7 +137,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-install-root "$env:VCPKG_ROOT\installed"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path "$env:VCPKG_ROOT\installed\x64-windows-static\include\opencv2\core.hpp")) {
+          if (-not (Test-Path "$env:VCPKG_ROOT\installed\x64-windows-static\include\opencv4\opencv2\core.hpp")) {
             throw 'The pinned OpenCV package did not install its headers.'
           }
 
