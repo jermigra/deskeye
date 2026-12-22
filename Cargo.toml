@@ -10,12 +10,11 @@ readme = "README.md"
 [features]
 default = []
 linux-desktop = ["dep:gtk4", "dep:ksni", "dep:vte4", "dep:serde_json", "dep:libc"]
-terminal-preview = ["linux-desktop"]
 
 [[example]]
 name = "terminal-preview"
 path = "examples/terminal-preview.rs"
-required-features = ["terminal-preview"]
+required-features = ["linux-desktop"]
 
 [package.metadata.deb]
 maintainer = "jermigra <71725268+jermigra@users.noreply.github.com>"

@@ -25,7 +25,7 @@
               settings = {
                 offline = false;
                 extraArgs = "--locked --workspace --all-targets"
-                  + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux " --features terminal-preview";
+                  + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux " --features linux-desktop";
                 denyWarnings = true;
               };
             };

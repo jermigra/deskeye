@@ -58,9 +58,9 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
-          cargo clippy --locked --workspace --all-targets --no-default-features --features terminal-preview -- -D warnings
+          cargo clippy --locked --workspace --all-targets --no-default-features --features linux-desktop -- -D warnings
           cargo test --locked --workspace --all-targets --no-default-features
-          cargo test --locked --workspace --all-targets --no-default-features --features terminal-preview
+          cargo test --locked --workspace --all-targets --no-default-features --features linux-desktop
           bash tests/share-camera.sh
           python3 -m unittest discover -s tests -p 'test_*.py'
 
@@ -74,7 +74,7 @@ jobs:
           DESKEYE_TEST_BINARY="$PWD/target/debug/deskeye" \
             xvfb-run -a dbus-run-session -- cargo test --locked --features linux-desktop \
               --lib embedded_process_uses_live_protocol -- --ignored --test-threads=1
-          xvfb-run -a dbus-run-session -- cargo run --locked --features terminal-preview \
+          xvfb-run -a dbus-run-session -- cargo run --locked --features linux-desktop \
             --example terminal-preview -- --capture-dir target/terminal-preview
 
       - name: Build Debian package and checksums

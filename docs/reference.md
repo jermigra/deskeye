@@ -159,8 +159,8 @@ Run the project checks with:
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets --features terminal-preview -- -D warnings
-cargo test --locked --workspace --all-targets --features terminal-preview
+cargo clippy --locked --workspace --all-targets --features linux-desktop -- -D warnings
+cargo test --locked --workspace --all-targets --features linux-desktop
 bash tests/share-camera.sh
 ```
 
@@ -188,7 +188,7 @@ icons for source launches as well as installed builds.
 An isolated sample-data preview of the embedded interface remains available:
 
 ```sh
-nix develop -c cargo run --locked --features terminal-preview --example terminal-preview
+nix develop -c cargo run --locked --features linux-desktop --example terminal-preview
 ```
 
 It uses the production UI controller, input mapping, and renderers with an

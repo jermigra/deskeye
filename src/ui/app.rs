@@ -27,7 +27,7 @@ use crate::{
 
 use super::history::HistoryStatus;
 
-#[cfg(all(feature = "terminal-preview", target_os = "linux"))]
+#[cfg(all(feature = "linux-desktop", target_os = "linux"))]
 #[path = "preview.rs"]
 pub mod preview;
 

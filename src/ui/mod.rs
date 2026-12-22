@@ -19,6 +19,6 @@ pub(crate) enum Page {
 
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub(crate) use app::embedded::run_embedded;
-#[cfg(all(feature = "terminal-preview", target_os = "linux"))]
+#[cfg(all(feature = "linux-desktop", target_os = "linux"))]
 pub use app::preview;
 pub use app::terminal::{run, run_with_mouse};
