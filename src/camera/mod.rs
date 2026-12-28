@@ -68,6 +68,10 @@ impl CameraCaptureWorker {
         lock(&self.latest).take()
     }
 
+    pub fn discard_latest(&self) {
+        lock(&self.latest).take();
+    }
+
     pub fn status(&self) -> CameraCaptureStatus {
         lock(&self.status).clone()
     }

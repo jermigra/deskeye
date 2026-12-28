@@ -43,6 +43,42 @@ fn detected_suspend_closes_history_at_checkpoint_and_starts_a_new_interval() {
 }
 
 #[test]
+fn windows_resume_excludes_sleep_from_position_and_reminder_timers() {
+    let (_tx, commands) = mpsc::channel();
+    let (events, _received) = event_channel();
+    let mut worker = test_worker(
+        AppConfig::default(),
+        ConfigStore::new("unused.toml".into()),
+        commands,
+        events,
+    );
+    worker
+        .history
+        .set_suspend_detector_for_test(Box::new(ReportWindowsSuspend));
+    let resumed = Instant::now();
+    worker.state.position = Some(crate::domain::DeskPosition::Sitting);
+    worker.state.position_since = Some(resumed - Duration::from_secs(60));
+    worker.sitting_reminder.since = Some(resumed - Duration::from_secs(45));
+    let resets = worker.state.capture.tracking_resets;
+
+    worker.observe_suspend(resumed, SystemTime::now());
+
+    assert_eq!(
+        worker.state.position_since,
+        Some(resumed - Duration::from_secs(48))
+    );
+    assert_eq!(
+        worker.sitting_reminder.since,
+        Some(resumed - Duration::from_secs(33))
+    );
+    assert_eq!(worker.state.capture.tracking_resets, resets + 1);
+    assert_eq!(
+        worker.state.position_elapsed(resumed),
+        Some(Duration::from_secs(48))
+    );
+}
+
+#[test]
 fn reached_standing_goal_is_persisted_and_announced_only_once() {
     let (_commands, command_rx) = mpsc::channel();
     let (events, received) = event_channel();
