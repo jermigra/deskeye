@@ -200,6 +200,25 @@ jobs:
           target: x86_64-pc-windows-msvc
           components: clippy, rustfmt
 
+      - name: Instrument OpenCV generated-type write diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo fetch --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $registryRoots = Get-ChildItem (Join-Path $env:USERPROFILE '.cargo\registry\src') -Directory
+          $generatorSource = $registryRoots |
+            ForEach-Object { Join-Path $_.FullName 'opencv-binding-generator-0.98.1\src\writer\rust_native\mod.rs' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if (-not $generatorSource) { throw 'Could not locate opencv-binding-generator 0.98.1 source.' }
+          $source = [System.IO.File]::ReadAllText($generatorSource)
+          $original = 'Err(e) if e.kind() == ErrorKind::PermissionDenied => { /* happens sporadically on Windows */ }'
+          $instrumented = 'Err(e) if e.kind() == ErrorKind::PermissionDenied => { eprintln!("=== OpenCV generated type write denied for {typ} at {}: {e}", path.display()); }'
+          if (-not $source.Contains($original)) { throw 'Could not find the expected ignored PermissionDenied branch.' }
+          $source = $source.Replace($original, $instrumented)
+          [System.IO.File]::WriteAllText($generatorSource, $source, [System.Text.UTF8Encoding]::new($false))
+
       - name: Check and build Windows workspace
         id: windows-check
         env:
