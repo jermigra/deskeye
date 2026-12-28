@@ -202,6 +202,8 @@ jobs:
 
       - name: Check and build Windows workspace
         id: windows-check
+        env:
+          CARGO_BUILD_JOBS: 1
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -217,6 +219,8 @@ jobs:
       - name: Capture verbose OpenCV build log
         if: failure() && steps.windows-check.outcome == 'failure'
         continue-on-error: true
+        env:
+          CARGO_BUILD_JOBS: 1
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
