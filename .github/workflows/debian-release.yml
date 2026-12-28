@@ -219,14 +219,14 @@ jobs:
         with:
           name: opencv-windows-binding-diagnostics
           path: |
-            target/debug/build/opencv-*/stderr
-            target/debug/build/opencv-*/output
-            target/debug/build/opencv-*/out/opencv/core.rs
-            target/debug/build/opencv-*/out/opencv/types.rs
-            target/debug/build/opencv-*/out/opencv/dnn.rs
-            target/debug/build/opencv-*/out/opencv/imgproc.rs
-            target/debug/build/opencv-*/out/opencv/video.rs
-            target/debug/build/opencv-*/out/opencv/videoio.rs
+            target/debug/build/opencv/*/stderr
+            target/debug/build/opencv/*/output
+            target/debug/build/opencv/*/out/opencv/core.rs
+            target/debug/build/opencv/*/out/opencv/types.rs
+            target/debug/build/opencv/*/out/opencv/dnn.rs
+            target/debug/build/opencv/*/out/opencv/imgproc.rs
+            target/debug/build/opencv/*/out/opencv/video.rs
+            target/debug/build/opencv/*/out/opencv/videoio.rs
           if-no-files-found: warn
           retention-days: 7
 
