@@ -201,6 +201,7 @@ jobs:
           components: clippy, rustfmt
 
       - name: Check and build Windows workspace
+        id: windows-check
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -213,12 +214,25 @@ jobs:
           Invoke-CargoCheck @('test', '--locked', '--workspace')
           Invoke-CargoCheck @('build', '--release', '--locked', '--bin', 'deskeye', '--target', 'x86_64-pc-windows-msvc')
 
+      - name: Capture verbose OpenCV build log
+        if: failure() && steps.windows-check.outcome == 'failure'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo clean -p opencv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $logPath = Join-Path $env:GITHUB_WORKSPACE 'opencv-build-verbose.log'
+          cargo check --locked --workspace --all-targets -vv 2>&1 | Tee-Object -FilePath $logPath
+          Write-Host "Verbose cargo check exit code: $LASTEXITCODE"
+
       - name: Save OpenCV binding diagnostics
-        if: failure()
+        if: always() && steps.windows-check.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: opencv-windows-binding-diagnostics
           path: |
+            opencv-build-verbose.log
             target/debug/build/opencv/*/stderr
             target/debug/build/opencv/*/output
             target/debug/build/opencv/*/out/opencv/core.rs
